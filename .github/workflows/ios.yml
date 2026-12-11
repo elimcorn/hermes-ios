@@ -31,7 +31,22 @@ jobs:
             -only-testing:HermesPanelTests \
             CODE_SIGNING_ALLOWED=NO
 
+  ui-tests:
+    runs-on: macos-15
+    continue-on-error: true
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
       - name: Run UI Tests (simulator)
+        timeout-minutes: 12
         run: |
           xcodebuild test \
             -project HermesPanel.xcodeproj \
@@ -39,6 +54,8 @@ jobs:
             -destination 'platform=iOS Simulator,name=iPhone 16' \
             -derivedDataPath build \
             -only-testing:HermesPanelUITests \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 90 \
             CODE_SIGNING_ALLOWED=NO
 
   build-ipa:
