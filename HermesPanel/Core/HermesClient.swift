@@ -1,0 +1,263 @@
+import Foundation
+
+struct ChatEndpoint {
+    let url: URL
+    let token: String
+    let provider: String?
+    let model: String
+    let sessionKey: String
+}
+
+enum HermesError: LocalizedError {
+    case badURL
+    case server(status: Int, message: String)
+    case transport(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .badURL:
+            return "API 地址格式不正确"
+        case let .server(status, message):
+            let detail = message.isEmpty ? "请求失败" : message
+            return "服务器返回 \(status)：\(detail)"
+        case let .transport(message):
+            return message
+        }
+    }
+
+    var message: String { errorDescription ?? "请求失败" }
+}
+
+struct ModelOptionsProvider: Decodable {
+    let slug: String
+    let models: [String]?
+    let isCurrent: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case slug
+        case models
+        case isCurrent = "is_current"
+    }
+}
+
+private struct ModelOptionsResponse: Decodable {
+    let providers: [ModelOptionsProvider]
+}
+
+private struct ModelsResponse: Decodable {
+    struct Entry: Decodable { let id: String }
+    let data: [Entry]
+}
+
+/// Tracks the last frame that actually carried work (content, tool progress, finish).
+final class ActivityClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last = Date()
+
+    func touch() {
+        lock.lock(); last = Date(); lock.unlock()
+    }
+
+    var idle: TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        return Date().timeIntervalSince(last)
+    }
+}
+
+final class HermesClient {
+    /// Mobile links stall while the gateway runs tools, and a 60s default request
+    /// timeout kills long streams. Keep the resource timeout well above one turn.
+    private let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 300
+        config.timeoutIntervalForResource = 3600
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config)
+    }()
+
+    static func describe(_ error: Error) -> String {
+        if let urlError = error as? URLError {
+            let suffix = "（\(urlError.code.rawValue)）"
+            switch urlError.code {
+            case .notConnectedToInternet:
+                return "设备当前没有网络" + suffix
+            case .cannotFindHost, .dnsLookupFailed:
+                return "找不到服务器地址" + suffix
+            case .cannotConnectToHost:
+                return "连不上服务器，检查地址和端口" + suffix
+            case .networkConnectionLost:
+                return "连接中断，可点重试" + suffix
+            case .timedOut:
+                return "请求超时" + suffix
+            case .secureConnectionFailed, .serverCertificateUntrusted:
+                return "HTTPS 证书校验失败" + suffix
+            default:
+                return "网络错误" + suffix
+            }
+        }
+        return error.localizedDescription
+    }
+
+    static func endpointURL(base: String, path: String) -> URL? {
+        var text = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        while text.hasSuffix("/") { text.removeLast() }
+        guard !text.isEmpty else { return nil }
+        var root = text
+        if root.lowercased().hasSuffix("/v1") { root = String(root.dropLast(3)) }
+        guard let url = URL(string: root + path), url.host != nil else { return nil }
+        return url
+    }
+
+    static func chatURL(base: String) -> URL? {
+        var text = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        while text.hasSuffix("/") { text.removeLast() }
+        if text.lowercased().hasSuffix("/chat/completions") { return URL(string: text) }
+        return endpointURL(base: text, path: "/v1/chat/completions")
+    }
+
+    private func request(url: URL, token: String, method: String = "GET", body: Data? = nil) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        request.timeoutInterval = 30
+        return request
+    }
+
+    private func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        do {
+            return try JSONDecoder().decode(type, from: data)
+        } catch {
+            throw HermesError.transport("响应格式无法解析")
+        }
+    }
+
+    /// Validates a gateway URL/key pair and returns one entry per configured provider.
+    func fetchModelOptions(base: String, token: String) async throws -> [ModelEntry] {
+        guard let url = Self.endpointURL(base: base, path: "/api/model/options") else {
+            throw HermesError.badURL
+        }
+        let (data, response) = try await session.data(for: request(url: url, token: token))
+        guard let http = response as? HTTPURLResponse else { throw HermesError.transport("无响应") }
+        guard (200...299).contains(http.statusCode) else {
+            throw HermesError.server(status: http.statusCode,
+                                     message: String(data: data, encoding: .utf8)?.prefix(200).description ?? "")
+        }
+        let decoded = try decode(ModelOptionsResponse.self, from: data)
+        let current = decoded.providers.filter { $0.isCurrent ?? false }
+        let rest = decoded.providers.filter { !($0.isCurrent ?? false) }
+        return (current + rest).compactMap { provider -> ModelEntry? in
+            let models = (provider.models ?? []).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            guard let first = models.first else { return nil }
+            let chosen = models.first { ModelDisplay.pretty($0) == "DeepSeek V4.1" } ?? first
+            return .seeded(provider: provider.slug, model: chosen, displayName: ModelDisplay.pretty(chosen))
+        }
+    }
+
+    /// Cheap reachability/auth check for the server settings screen.
+    func probeConnection(base: String, token: String) async throws -> Int {
+        guard let url = Self.endpointURL(base: base, path: "/v1/models") else { throw HermesError.badURL }
+        var probe = request(url: url, token: token)
+        probe.timeoutInterval = 20
+        let (data, response) = try await session.data(for: probe)
+        guard let http = response as? HTTPURLResponse else { throw HermesError.transport("无响应") }
+        guard (200...299).contains(http.statusCode) else {
+            throw HermesError.server(status: http.statusCode,
+                                     message: String(data: data, encoding: .utf8)?.prefix(160).description ?? "")
+        }
+        return http.statusCode
+    }
+
+    /// Fallback for gateways without /api/model/options.
+    func fetchModels(base: String, token: String) async throws -> [ModelEntry] {
+        guard let url = Self.endpointURL(base: base, path: "/v1/models") else { throw HermesError.badURL }
+        let (data, response) = try await session.data(for: request(url: url, token: token))
+        guard let http = response as? HTTPURLResponse else { throw HermesError.transport("无响应") }
+        guard (200...299).contains(http.statusCode) else {
+            throw HermesError.server(status: http.statusCode,
+                                     message: String(data: data, encoding: .utf8)?.prefix(200).description ?? "")
+        }
+        let decoded = try decode(ModelsResponse.self, from: data)
+        return decoded.data.map { .seeded(provider: "hermes", model: $0.id, displayName: ModelDisplay.pretty($0.id)) }
+    }
+
+    func streamChat(endpoint: ChatEndpoint, messages: [[String: Any]]) -> AsyncThrowingStream<StreamEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    var body: [String: Any] = [
+                        "model": endpoint.model,
+                        "stream": true,
+                        "messages": messages
+                    ]
+                    if let provider = endpoint.provider, !provider.isEmpty {
+                        body["provider"] = provider
+                    }
+                    var request = self.request(url: endpoint.url,
+                                               token: endpoint.token,
+                                               method: "POST",
+                                               body: try JSONSerialization.data(withJSONObject: body))
+                    request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                    request.setValue(endpoint.sessionKey, forHTTPHeaderField: "X-Hermes-Session-Key")
+                    request.timeoutInterval = 600
+
+                    let (bytes, response) = try await self.session.bytes(for: request)
+                    if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                        var text = ""
+                        for try await line in bytes.lines { text += line }
+                        throw HermesError.server(status: http.statusCode,
+                                                 message: String(text.prefix(300)))
+                    }
+
+                    let clock = ActivityClock()
+                    let reader = Task {
+                        var parser = SSEParser()
+                        for try await line in bytes.lines {
+                            if line.contains("\"tool\"") || line.contains("\"choices\"") {
+                                clock.touch()
+                            }
+                            for event in parser.feed(line + "\n") {
+                                continuation.yield(event)
+                            }
+                        }
+                        for event in parser.flush() { continuation.yield(event) }
+                    }
+                    // A gateway stuck retrying a 429 upstream sends keepalives but no work;
+                    // abort so the caller can fail over instead of hanging for 10+ minutes.
+                    let watchdog = Task {
+                        while !Task.isCancelled {
+                            try? await Task.sleep(nanoseconds: 5_000_000_000)
+                            if clock.idle > 100 {
+                                reader.cancel()
+                                continuation.finish(throwing: HermesError.transport("等待模型响应超时（100 秒）"))
+                                return
+                            }
+                        }
+                    }
+                    defer { watchdog.cancel() }
+                    do {
+                        try await reader.value
+                    } catch is CancellationError {
+                        return
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch let error as HermesError {
+                    continuation.finish(throwing: error)
+                } catch {
+                    if Task.isCancelled {
+                        continuation.finish()
+                    } else {
+                        continuation.finish(throwing: HermesError.transport(Self.describe(error)))
+                    }
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}

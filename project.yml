@@ -1,0 +1,63 @@
+name: HermesPanel
+options:
+  bundleIdPrefix: com.trainstone
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "1.2"
+    CURRENT_PROJECT_VERSION: "12"
+    TARGETED_DEVICE_FAMILY: "1"
+    SUPPORTS_MACCATALYST: NO
+targets:
+  HermesPanel:
+    type: application
+    platform: iOS
+    sources:
+      - path: HermesPanel
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.trainstone.hermespanel
+        INFOPLIST_FILE: HermesPanel/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ENABLE_PREVIEWS: YES
+        CODE_SIGN_STYLE: Automatic
+  HermesPanelTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: HermesPanelTests
+    dependencies:
+      - target: HermesPanel
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.trainstone.hermespanel.tests
+        GENERATE_INFOPLIST_FILE: YES
+  HermesPanelUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: HermesPanelUITests
+    dependencies:
+      - target: HermesPanel
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.trainstone.hermespanel.uitests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  HermesPanel:
+    build:
+      targets:
+        HermesPanel: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - HermesPanelTests
+        - HermesPanelUITests

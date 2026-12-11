@@ -1,0 +1,157 @@
+name: Build iOS IPA
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - "README.md"
+      - "*.md"
+  workflow_dispatch:
+
+jobs:
+  unit-tests:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Run Unit Tests (simulator)
+        run: |
+          xcodebuild test \
+            -project HermesPanel.xcodeproj \
+            -scheme HermesPanel \
+            -destination 'platform=iOS Simulator,name=iPhone 16' \
+            -derivedDataPath build \
+            -only-testing:HermesPanelTests \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Run UI Tests (simulator)
+        run: |
+          xcodebuild test \
+            -project HermesPanel.xcodeproj \
+            -scheme HermesPanel \
+            -destination 'platform=iOS Simulator,name=iPhone 16' \
+            -derivedDataPath build \
+            -only-testing:HermesPanelUITests \
+            CODE_SIGNING_ALLOWED=NO
+
+  build-ipa:
+    runs-on: macos-15
+    needs: unit-tests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Build Unsigned Release App
+        run: |
+          xcodebuild \
+            -project HermesPanel.xcodeproj \
+            -scheme HermesPanel \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+
+      - name: Package Unsigned IPA
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/HermesPanel.app Payload/
+          zip -r HermesPanel-unsigned.ipa Payload
+          ls -lh HermesPanel-unsigned.ipa
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HermesPanel-IPA
+          path: HermesPanel-unsigned.ipa
+
+  ui-screenshots:
+    runs-on: macos-15
+    needs: unit-tests
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Build for simulator
+        run: |
+          xcodebuild \
+            -project HermesPanel.xcodeproj \
+            -scheme HermesPanel \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'platform=iOS Simulator,name=iPhone 16' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Capture screenshots
+        run: |
+          DEVICE=$(xcrun simctl list devices available | grep -m1 "iPhone 16 (" | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
+          echo "device=$DEVICE"
+          xcrun simctl boot "$DEVICE" || true
+          xcrun simctl bootstatus "$DEVICE" -b
+          APP=build/Build/Products/Debug-iphonesimulator/HermesPanel.app
+          xcrun simctl install "$DEVICE" "$APP"
+          xcrun simctl launch "$DEVICE" com.trainstone.hermespanel -uiDemo 1
+          sleep 6
+          xcrun simctl io "$DEVICE" screenshot main.png
+          xcrun simctl terminate "$DEVICE" com.trainstone.hermespanel
+          xcrun simctl launch "$DEVICE" com.trainstone.hermespanel -uiDemo 1 -uiDemoPicker 1
+          sleep 5
+          xcrun simctl io "$DEVICE" screenshot model-picker.png
+          xcrun simctl terminate "$DEVICE" com.trainstone.hermespanel
+          xcrun simctl launch "$DEVICE" com.trainstone.hermespanel -uiDemo 1 -uiDemoSettings 1
+          sleep 5
+          xcrun simctl io "$DEVICE" screenshot settings.png
+          xcrun simctl terminate "$DEVICE" com.trainstone.hermespanel
+          xcrun simctl launch "$DEVICE" com.trainstone.hermespanel -uiDemo 1 -uiDemoMenu 1
+          sleep 5
+          xcrun simctl io "$DEVICE" screenshot menu.png
+          xcrun simctl terminate "$DEVICE" com.trainstone.hermespanel
+          xcrun simctl launch "$DEVICE" com.trainstone.hermespanel -uiDemo 1 -uiDemoSettings 1 -uiDemoArchive 1
+          sleep 5
+          xcrun simctl io "$DEVICE" screenshot archive.png
+          xcrun simctl terminate "$DEVICE" com.trainstone.hermespanel
+          xcrun simctl launch "$DEVICE" com.trainstone.hermespanel -uiDemo 1 -uiDemoSettings 1 -uiDemoModels 1
+          sleep 5
+          xcrun simctl io "$DEVICE" screenshot model-management.png
+          xcrun simctl terminate "$DEVICE" com.trainstone.hermespanel
+          xcrun simctl ui "$DEVICE" appearance light
+          xcrun simctl launch "$DEVICE" com.trainstone.hermespanel -uiDemo 1
+          sleep 5
+          xcrun simctl io "$DEVICE" screenshot main-light.png
+          xcrun simctl terminate "$DEVICE" com.trainstone.hermespanel
+          xcrun simctl launch "$DEVICE" com.trainstone.hermespanel -uiDemo 1 -uiDemoSettings 1
+          sleep 5
+          xcrun simctl io "$DEVICE" screenshot settings-light.png
+          xcrun simctl ui "$DEVICE" appearance dark || true
+          ls -lh *.png
+
+      - name: Upload screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: HermesPanel-screenshots
+          path: "*.png"
