@@ -23,10 +23,12 @@ jobs:
 
       - name: Run Unit Tests (simulator)
         run: |
+          SIM=$(xcrun simctl list devices available | grep -E '^[[:space:]]+iPhone' | head -1 | sed -E 's/^[[:space:]]+//; s/ \([0-9A-F-]{36}\).*//')
+          echo "simulator=$SIM"
           xcodebuild test \
             -project HermesPanel.xcodeproj \
             -scheme HermesPanel \
-            -destination 'platform=iOS Simulator,name=iPhone 16' \
+            -destination "platform=iOS Simulator,name=$SIM" \
             -derivedDataPath build \
             -only-testing:HermesPanelTests \
             CODE_SIGNING_ALLOWED=NO
@@ -48,10 +50,12 @@ jobs:
       - name: Run UI Tests (simulator)
         timeout-minutes: 12
         run: |
+          SIM=$(xcrun simctl list devices available | grep -E '^[[:space:]]+iPhone' | head -1 | sed -E 's/^[[:space:]]+//; s/ \([0-9A-F-]{36}\).*//')
+          echo "simulator=$SIM"
           xcodebuild test \
             -project HermesPanel.xcodeproj \
             -scheme HermesPanel \
-            -destination 'platform=iOS Simulator,name=iPhone 16' \
+            -destination "platform=iOS Simulator,name=$SIM" \
             -derivedDataPath build \
             -only-testing:HermesPanelUITests \
             -test-timeouts-enabled YES \
@@ -60,7 +64,6 @@ jobs:
 
   build-ipa:
     runs-on: macos-15
-    needs: unit-tests
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -119,14 +122,14 @@ jobs:
             -scheme HermesPanel \
             -configuration Debug \
             -sdk iphonesimulator \
-            -destination 'platform=iOS Simulator,name=iPhone 16' \
+            -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             build
 
       - name: Capture screenshots
         run: |
-          DEVICE=$(xcrun simctl list devices available | grep -m1 "iPhone 16 (" | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
+          DEVICE=$(xcrun simctl list devices available | grep -E '^[[:space:]]+iPhone' | head -1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
           echo "device=$DEVICE"
           xcrun simctl boot "$DEVICE" || true
           xcrun simctl bootstatus "$DEVICE" -b
