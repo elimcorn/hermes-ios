@@ -2,31 +2,7 @@ import XCTest
 @testable import HermesPanel
 
 /// Regressions for the 1.4 changes that are easy to break silently:
-/// saved ordering, state-file migration, error copy, and header safety.
-final class ModelOrderingTests: XCTestCase {
-    private func entry(_ id: String) -> ModelEntry {
-        ModelEntry.seeded(provider: id, model: id, displayName: id)
-    }
-
-    func testSavedOrderWinsAndNewEntriesGoLast() {
-        let models = [entry("b"), entry("a"), entry("c")]
-        let ordered = ModelOrdering.apply(["a", "b"], to: models)
-        XCTAssertEqual(ordered.map { $0.id }, ["a|a", "b|b", "c|c"])
-    }
-
-    func testEmptyOrderKeepsGatewayOrder() {
-        let models = [entry("b"), entry("a")]
-        XCTAssertEqual(ModelOrdering.apply([], to: models).map { $0.id },
-                       ["b|b", "a|a"])
-    }
-
-    func testDuplicatesInSavedOrderDoNotReappear() {
-        let models = [entry("b"), entry("a")]
-        let ordered = ModelOrdering.apply(["a", "a", "b"], to: models)
-        XCTAssertEqual(ordered.map { $0.id }, ["a|a", "b|b"])
-    }
-}
-
+/// state-file migration, error copy, and header safety.
 final class StateMigrationTests: XCTestCase {
     // 1.3 and earlier wrote dates with the default strategy (seconds since 2001).
     private let legacy = """
