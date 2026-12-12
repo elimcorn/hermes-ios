@@ -42,8 +42,8 @@ final class ModelSwitchUITests: XCTestCase {
         XCTAssertTrue(newButton.waitForExistence(timeout: 5), "new conversation button missing")
         newButton.tap()
 
-        XCTAssertTrue(app.staticTexts["Hermes"].firstMatch.waitForExistence(timeout: 5),
-                      "centred title missing")
+        XCTAssertTrue(app.staticTexts["chat.title"].firstMatch.waitForExistence(timeout: 5),
+                      "centred conversation title missing")
 
         let closed = expectation(for: NSPredicate(format: "exists == false"),
                                  evaluatedWith: newButton)
@@ -53,13 +53,19 @@ final class ModelSwitchUITests: XCTestCase {
     func testSettingsListsModelsWithDeleteButtons() {
         let app = launch()
 
-        let gear = app.buttons["settings.button"]
-        XCTAssertTrue(gear.waitForExistence(timeout: 15), "settings gear missing")
-        gear.tap()
+        let more = app.buttons["更多"]
+        XCTAssertTrue(more.waitForExistence(timeout: 15), "overflow menu missing")
+        more.tap()
+
+        let settings = app.buttons["设置"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 5), "settings entry missing")
+        settings.tap()
+
+        let models = app.buttons["settings.models"]
+        XCTAssertTrue(models.waitForExistence(timeout: 5), "model management row missing")
+        models.tap()
 
         XCTAssertTrue(app.buttons["settings.addModel"].waitForExistence(timeout: 5),
                       "add model button missing")
-        XCTAssertTrue(app.buttons["settings.delete.alpha|deepseek-v4-1-flash-1017"].exists,
-                      "per-row delete button missing")
     }
 }

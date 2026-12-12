@@ -54,7 +54,19 @@ final class AppStore: ObservableObject {
         ProcessInfo.processInfo.arguments.contains("-uiDemo")
     }
 
+    private var turnObserver: NSObjectProtocol?
+
     init() {
+        turnObserver = NotificationCenter.default.addObserver(
+            forName: BackgroundTurnRunner.finished,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let info = note.userInfo ?? [:]
+            Task { @MainActor [weak self] in
+                self?.applyBackgroundTurn(info)
+            }
+        }
         if Self.isDemoMode {
             loadDemo()
             return
@@ -610,6 +622,7 @@ final class AppStore: ObservableObject {
     func handleScenePhase(_ phase: ScenePhase) {
         switch phase {
         case .background:
+            handOffToBackground()
             beginBackgroundWork()
         case .active:
             endBackgroundWork()
@@ -617,6 +630,53 @@ final class AppStore: ObservableObject {
         default:
             break
         }
+    }
+
+    /// iOS suspends the process a few seconds after it leaves the foreground, and a
+    /// streaming data task dies with it. When a turn has produced nothing yet, retry
+    /// it as a background upload task: the system keeps that running while suspended
+    /// and wakes the app with the finished answer, so leaving the app no longer
+    /// truncates the answer. Partial answers are left alone rather than regenerated.
+    private func handOffToBackground() {
+        guard !Self.isDemoMode else { return }
+        for id in streaming {
+            guard let index = conversations.firstIndex(where: { $0.id == id }) else { continue }
+            let partial = conversations[index].messages.last
+                .map { $0.role == .assistant && !$0.text.isEmpty } ?? false
+            guard !partial else { continue }
+            let history = payloadMessages(conversations[index].messages)
+            guard let entry = model(for: conversations[index]),
+                  let endpoint = endpoint(for: entry, conversation: conversations[index]),
+                  let built = try? client.backgroundRequest(endpoint: endpoint, messages: history),
+                  BackgroundTurnRunner.shared.submit(request: built.request,
+                                                     body: built.body,
+                                                     conversationID: id,
+                                                     messageID: "",
+                                                     model: entry.model)
+            else { continue }
+            cancelStream(id)
+            notice = "已转到后台继续生成，完成后会通知"
+        }
+    }
+
+    /// Called when a background upload finishes, possibly after the app was relaunched.
+    private func applyBackgroundTurn(_ info: [AnyHashable: Any]) {
+        guard let conversationID = info["conversation"] as? String,
+              let index = conversations.firstIndex(where: { $0.id == conversationID })
+        else { return }
+        let text = (info["text"] as? String) ?? ""
+        let failure = info["failure"] as? String
+        guard !text.isEmpty || failure != nil else { return }
+        var message = ChatMessage(role: .assistant, text: text)
+        message.servedModel = info["model"] as? String
+        if let failure {
+            message.failed = true
+            message.failureReason = failure
+            lastError = failure
+        }
+        conversations[index].messages.append(message)
+        conversations[index].updatedAt = Date()
+        persist()
     }
 
     /// iOS suspends sockets in the background; ask for the extra ~30s so short

@@ -228,6 +228,25 @@ final class HermesClient {
         }
     }
 
+    /// Non-streaming twin of `streamChat`, used when the turn has to survive the
+    /// app being suspended: a background URLSession can keep an upload alive.
+    func backgroundRequest(endpoint: ChatEndpoint,
+                           messages: [[String: Any]]) throws -> (request: URLRequest, body: Data) {
+        var payload: [String: Any] = [
+            "model": endpoint.model,
+            "stream": false,
+            "messages": messages
+        ]
+        if let provider = endpoint.provider, !provider.isEmpty {
+            payload["provider"] = provider
+        }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        var request = self.request(url: endpoint.url, token: endpoint.token, method: "POST", body: body)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(endpoint.sessionKey, forHTTPHeaderField: "X-Hermes-Session-Key")
+        return (request, body)
+    }
+
     func streamChat(endpoint: ChatEndpoint, messages: [[String: Any]]) -> AsyncThrowingStream<StreamEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {

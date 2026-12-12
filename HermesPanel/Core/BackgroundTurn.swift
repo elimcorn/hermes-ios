@@ -1,0 +1,147 @@
+import Foundation
+import UIKit
+import UserNotifications
+
+/// Runs a single non-streaming turn in a background `URLSession`.
+///
+/// iOS suspends an app shortly after it leaves the foreground and a data task
+/// streaming SSE dies with it. Upload/download tasks in a background session are
+/// the one exception: the system keeps them running while the app is suspended,
+/// wakes the app to hand over the response, and even relaunches it after
+/// termination. That is how the answer is still there when the user comes back.
+///
+/// Streaming is not possible here — the turn is re-issued with `stream: false` and
+/// the finished text is appended to the conversation when the download completes.
+final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate {
+    static let shared = BackgroundTurnRunner()
+    static let sessionIdentifier = "com.example.hermespanel.turns"
+    static let finished = Notification.Name("HermesPanel.backgroundTurnFinished")
+
+    private var session: URLSession?
+    private var jobs: [Int: [String: String]] = [:]
+    /// Set by the app delegate when iOS relaunches the app for background events.
+    var completionHandler: (() -> Void)?
+
+    func activate() {
+        guard session == nil else { return }
+        let config = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
+        config.sessionSendsLaunchEvents = true
+        config.isDiscretionary = false
+        config.waitsForConnectivity = true
+        config.timeoutIntervalForRequest = 600
+        config.timeoutIntervalForResource = 900
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        session = URLSession(configuration: config, delegate: self, delegateQueue: queue)
+    }
+
+    /// Hands one turn to the system. Returns false when the body cannot be staged,
+    /// in which case the caller keeps its normal foreground behaviour.
+    @discardableResult
+    func submit(request: URLRequest,
+                body: Data,
+                conversationID: String,
+                messageID: String,
+                model: String) -> Bool {
+        activate()
+        guard let session else { return false }
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("turn-\(UUID().uuidString).json")
+        do {
+            try body.write(to: file, options: .atomic)
+        } catch {
+            return false
+        }
+        let task = session.uploadTask(with: request, fromFile: file)
+        task.taskDescription = "\(conversationID)|\(messageID)|\(model)"
+        jobs[task.taskIdentifier] = ["conversation": conversationID,
+                                     "message": messageID,
+                                     "model": model]
+        task.resume()
+        return true
+    }
+
+    // MARK: - URLSessionDownloadDelegate
+
+    func urlSession(_ session: URLSession,
+                    downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        let info = jobs.removeValue(forKey: downloadTask.taskIdentifier) ?? Self.describe(downloadTask)
+        let data = (try? Data(contentsOf: location)) ?? Data()
+        let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+        if let text = Self.answer(from: data), !text.isEmpty {
+            deliver(text: text, failure: nil, info: info)
+        } else if status >= 400 {
+            deliver(text: nil, failure: Self.message(from: data) ?? "服务器返回 \(status)", info: info)
+        } else {
+            deliver(text: nil, failure: Self.message(from: data) ?? "模型没有返回内容", info: info)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let error else { return }
+        if (error as? URLError)?.code == .cancelled { return }
+        let info = jobs.removeValue(forKey: task.taskIdentifier) ?? Self.describe(task)
+        deliver(text: nil, failure: error.localizedDescription, info: info)
+    }
+
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        DispatchQueue.main.async { [weak self] in
+            self?.completionHandler?()
+            self?.completionHandler = nil
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func deliver(text: String?, failure: String?, info: [String: String]) {
+        guard !info.isEmpty else { return }
+        var payload = info
+        if let text { payload["text"] = text }
+        if let failure { payload["failure"] = failure }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Self.finished, object: nil, userInfo: payload)
+            Self.notifyUser(text: text, failure: failure)
+        }
+    }
+
+    private static func describe(_ task: URLSessionTask) -> [String: String] {
+        let parts = (task.taskDescription ?? "").split(separator: "|").map(String.init)
+        guard parts.count >= 3 else { return [:] }
+        return ["conversation": parts[0], "message": parts[1], "model": parts[2]]
+    }
+
+    private static func answer(from data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = object["choices"] as? [[String: Any]],
+              let message = choices.first?["message"] as? [String: Any],
+              let content = message["content"] as? String
+        else { return nil }
+        return content.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func message(from data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return String(data: data.prefix(200), encoding: .utf8)
+        }
+        if let error = object["error"] as? [String: Any], let text = error["message"] as? String {
+            return text
+        }
+        return nil
+    }
+
+    private static func notifyUser(text: String?, failure: String?) {
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "Hermes"
+            content.body = failure.map { "回复失败：\($0)" } ?? "回复已完成"
+            content.sound = .default
+            let request = UNNotificationRequest(identifier: UUID().uuidString,
+                                                content: content,
+                                                trigger: nil)
+            center.add(request)
+        }
+    }
+}

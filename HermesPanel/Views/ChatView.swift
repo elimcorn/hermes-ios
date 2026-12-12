@@ -161,9 +161,13 @@ struct ChatView: View {
         ZStack {
             VStack(spacing: 2) {
                 AvatarView(size: 30)
-                Text("Hermes")
+                Text(conversation?.title ?? "新对话")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .truncationMode(.tail)
+                    .accessibilityIdentifier("chat.title")
                 Text(usageLine)
                     .font(.system(size: 10))
                     .foregroundStyle(Theme.textSecondary)
@@ -358,43 +362,25 @@ struct ChatView: View {
             if !pending.isEmpty { pendingStrip }
 
             HStack(alignment: .bottom, spacing: 8) {
-                // Gear sits directly above the plus, per the approved layout.
-                VStack(spacing: 6) {
+                Menu {
                     Button {
-                        inputFocused = false
-                        closeModelPicker()
-                        showSettings = true
+                        showPhotoPicker = true
                     } label: {
-                        Image(systemName: "gearshape.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 28, height: 28)
-                            .background(Circle().fill(Theme.gearBG))
+                        Label("照片", systemImage: "photo")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("settings.button")
-                    .accessibilityLabel("设置")
-
-                    Menu {
-                        Button {
-                            showPhotoPicker = true
-                        } label: {
-                            Label("照片", systemImage: "photo")
-                        }
-                        Button {
-                            showFilePicker = true
-                        } label: {
-                            Label("文件", systemImage: "folder")
-                        }
+                    Button {
+                        showFilePicker = true
                     } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 40, height: 40)
-                            .background(Circle().fill(Theme.accent))
+                        Label("文件", systemImage: "folder")
                     }
-                    .accessibilityLabel("添加图片或文件")
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 40)
+                        .background(Circle().fill(Theme.accent))
                 }
+                .accessibilityLabel("添加图片或文件")
 
                 TextField("消息", text: $draft, axis: .vertical)
                     .font(.system(size: 15))
