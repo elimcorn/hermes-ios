@@ -144,6 +144,12 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate {
         return nil
     }
 
+    /// Asked once at launch: a permission prompt cannot appear while the app is
+    /// already in the background, so requesting it at completion time is too late.
+    func requestNotificationPermission() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
     private static func notifyUser(text: String?, failure: String?) {
         let center = UNUserNotificationCenter.current()
         center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
