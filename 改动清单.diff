@@ -1,0 +1,1311 @@
+diff -ruN -x '*.ipa' -x '*.png' -x 审查报告.md HermesPanel/HermesPanel-1.2/HermesPanel/Core/AppStore.swift HermesPanel-1.3/HermesPanel/Core/AppStore.swift
+--- HermesPanel/HermesPanel-1.2/HermesPanel/Core/AppStore.swift	2026-12-11 16:01:24.000000000 +0800
++++ HermesPanel-1.3/HermesPanel/Core/AppStore.swift	2026-12-12 00:25:35.142994000 +0800
+@@ -14,6 +14,7 @@
+     @Published var notice: String?
+     @Published private(set) var appearance: AppAppearance = .system
+     @Published private(set) var modelHealth: [String: ModelHealth] = [:]
++    @Published private(set) var defaultModelID: String?
+ 
+     var preferredScheme: ColorScheme? {
+         switch appearance {
+@@ -32,7 +33,6 @@
+     private var tasks: [String: Task<Void, Never>] = [:]
+     private var lastActivity: [String: Date] = [:]
+     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+-    private var didSeed = false
+ 
+     private static let serverTokenAccount = "hermes.server.token"
+ 
+@@ -41,9 +41,9 @@
+         var models: [ModelEntry]
+         var serverURL: String
+         var selectedID: String?
+-        var didSeed: Bool
+         var appearance: String?
+         var modelHealth: [String: ModelHealth]?
++        var defaultModelID: String?
+     }
+ 
+     static var isDemoMode: Bool {
+@@ -86,6 +86,15 @@
+         conversations.filter { $0.archived }.sorted { $0.updatedAt > $1.updatedAt }
+     }
+ 
++    /// The model new conversations start with; falls back to the first entry when
++    /// the saved default was deleted.
++    var effectiveDefaultModel: ModelEntry? {
++        if let id = defaultModelID, let match = models.first(where: { $0.id == id }) {
++            return match
++        }
++        return models.first
++    }
++
+     func isStreaming(_ conversationID: String) -> Bool {
+         streaming.contains(conversationID)
+     }
+@@ -94,7 +103,7 @@
+         if let id = conversation.modelID, let match = models.first(where: { $0.id == id }) {
+             return match
+         }
+-        return models.first
++        return effectiveDefaultModel
+     }
+ 
+     // MARK: - Connection
+@@ -114,10 +123,7 @@
+             }
+             serverURL = address
+             hasToken = true
+-            if models.isEmpty {
+-                models = entries
+-                didSeed = true
+-            }
++            applyGatewayEntries(entries)
+             if conversations.isEmpty {
+                 startNewConversation()
+             } else if selectedID == nil {
+@@ -138,6 +144,26 @@
+         }
+     }
+ 
++    /// Reconnecting must not keep the previous server's providers around, and must
++    /// never throw away locally added endpoints.
++    private func applyGatewayEntries(_ entries: [ModelEntry]) {
++        let custom = models.filter { $0.isCustom }
++        models = entries + custom
++        let valid = Set(models.map { $0.id })
++        for index in conversations.indices {
++            if let id = conversations[index].modelID, !valid.contains(id) {
++                conversations[index].modelID = nil
++            }
++        }
++        if let id = defaultModelID, !valid.contains(id) {
++            defaultModelID = models.first?.id
++        }
++        if defaultModelID == nil {
++            defaultModelID = models.first?.id
++        }
++        modelHealth = modelHealth.filter { valid.contains($0.key) }
++    }
++
+     func testConnection(urlString: String, token: String) async -> String {
+         let address = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+         var secret = token.trimmingCharacters(in: .whitespacesAndNewlines)
+@@ -162,7 +188,7 @@
+ 
+     @discardableResult
+     func startNewConversation() -> Conversation {
+-        let conversation = Conversation(modelID: models.first?.id)
++        let conversation = Conversation(modelID: effectiveDefaultModel?.id)
+         conversations.insert(conversation, at: 0)
+         selectedID = conversation.id
+         persist()
+@@ -206,47 +232,105 @@
+         persist()
+     }
+ 
++    /// Switching the model is a per-conversation action: it never touches other
++    /// conversations, and it never interrupts the turn that is already streaming.
+     func setModel(_ entry: ModelEntry, for conversationID: String) {
+         guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
++        guard conversations[index].modelID != entry.id else { return }
+         conversations[index].modelID = entry.id
+         persist()
+     }
+ 
++    func setDefaultModel(_ entry: ModelEntry) {
++        defaultModelID = entry.id
++        persist()
++    }
++
++    func moveModelToTop(_ entry: ModelEntry) {
++        guard let index = models.firstIndex(where: { $0.id == entry.id }), index > 0 else { return }
++        let item = models.remove(at: index)
++        models.insert(item, at: 0)
++        persist()
++    }
++
+     // MARK: - Model management
+ 
+-    func addCustomModel(name: String, baseURL: String, key: String) -> String? {
++    func addCustomModel(name: String, modelID: String, baseURL: String, key: String) -> String? {
+         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
++        let model = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+         let address = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+         let secret = key.trimmingCharacters(in: .whitespacesAndNewlines)
+ 
+         guard HermesClient.chatURL(base: address) != nil else { return "API 地址格式不正确" }
+         guard !secret.isEmpty else { return "请填写 Key" }
+ 
++        // The model id is what the endpoint is asked for; the name is only a label.
++        let finalModel = model.isEmpty ? (title.isEmpty ? "default" : title) : model
++        let provider = title.isEmpty ? finalModel : title
++        let display = title.isEmpty ? ModelDisplay.pretty(finalModel) : ModelDisplay.pretty(title)
++
+         let account = "custom.\(UUID().uuidString)"
+         guard Keychain.set(secret, account: account) else { return "无法保存 Key" }
+ 
+-        // Empty name falls back to a default entry the endpoint will accept.
+-        let provider = title.isEmpty ? "自定义" : title
+-        let modelName = title.isEmpty ? "default" : title
+-        let display = title.isEmpty ? "Default" : ModelDisplay.pretty(title)
+-
+         let entry = ModelEntry(id: "custom|\(UUID().uuidString)",
+                                provider: provider,
+-                               model: modelName,
++                               model: finalModel,
+                                displayName: display,
+                                baseURL: address,
+                                keychainAccount: account)
+         models.append(entry)
++        if models.count == 1 {
++            defaultModelID = entry.id
++        }
++        persist()
++        return nil
++    }
++
++    func updateCustomModel(_ entry: ModelEntry,
++                           name: String,
++                           modelID: String,
++                           baseURL: String,
++                           key: String) -> String? {
++        guard entry.isCustom else { return "服务器下发的模型由网关管理，不能编辑" }
++        guard let index = models.firstIndex(where: { $0.id == entry.id }) else { return "这个模型已经不存在" }
++
++        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
++        let model = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
++        let address = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard HermesClient.chatURL(base: address) != nil else { return "API 地址格式不正确" }
++
++        let secret = key.trimmingCharacters(in: .whitespacesAndNewlines)
++        var account = entry.keychainAccount
++        if !secret.isEmpty {
++            let target = account ?? "custom.\(UUID().uuidString)"
++            guard Keychain.set(secret, account: target) else { return "无法保存 Key" }
++            account = target
++        }
++
++        let finalModel = model.isEmpty ? entry.model : model
++        models[index].provider = title.isEmpty ? entry.provider : title
++        models[index].model = finalModel
++        models[index].displayName = title.isEmpty ? entry.displayName : ModelDisplay.pretty(title)
++        models[index].baseURL = address
++        models[index].keychainAccount = account
+         persist()
+         return nil
+     }
+ 
+     func deleteModel(_ entry: ModelEntry) {
++        // A turn still running on this model has to stop instead of failing later.
++        for index in conversations.indices where conversations[index].modelID == entry.id {
++            let id = conversations[index].id
++            conversations[index].modelID = nil
++            cancelStream(id)
++        }
++
+         models.removeAll { $0.id == entry.id }
++        modelHealth[entry.id] = nil
+         if let account = entry.keychainAccount { Keychain.delete(account: account) }
+-        let fallback = models.first?.id
+-        for index in conversations.indices where conversations[index].modelID == entry.id {
+-            conversations[index].modelID = fallback
++
++        if defaultModelID == entry.id {
++            defaultModelID = models.first?.id
+         }
+         persist()
+     }
+@@ -293,14 +377,12 @@
+         guard let index = conversations.firstIndex(where: { $0.id == conversationID }),
+               !streaming.contains(conversationID) else { return }
+ 
+-        if let entry = model(for: conversations[index]), isUnavailable(entry),
+-           let healthy = models.first(where: { !isUnavailable($0) }) {
+-            conversations[index].modelID = healthy.id
+-            notice = "\(entry.provider) \(health(for: entry)?.label ?? "不可用")，已改用 \(healthy.label)"
+-            persist()
+-        }
+-
+-        let chain = modelChain(for: conversations[index])
++        let selected = model(for: conversations[index])
++        let chain = ModelChain.ordered(models,
++                                       current: selected,
++                                       isUnavailable: { [weak self] entry in
++                                           self?.isUnavailable(entry) ?? false
++                                       })
+         guard let first = chain.first else {
+             lastError = "尚未配置可用模型"
+             persist()
+@@ -319,6 +401,12 @@
+             return
+         }
+ 
++        // The selection itself is never mutated by a failover; the user keeps the
++        // model they picked and only sees "本次顺延" plus the served model per bubble.
++        if let selected, first.id != selected.id {
++            notice = "\(selected.displayName) 暂不可用，本次改用 \(first.displayName)"
++        }
++
+         let history = payloadMessages(conversations[index].messages)
+         let assistant = ChatMessage(role: .assistant, text: "")
+         conversations[index].messages.append(assistant)
+@@ -380,7 +468,7 @@
+ 
+                 if answered != nil || Task.isCancelled { break }
+                 if failedHere, position < candidates.count - 1 {
+-                    self.notice = "\(candidate.entry.provider) 不可用，本次改用 \(candidates[position + 1].entry.label)"
++                    self.notice = "\(candidate.entry.displayName) 不可用，本次改用 \(candidates[position + 1].entry.displayName)"
+                     continue
+                 }
+                 break
+@@ -395,6 +483,15 @@
+ 
+     // MARK: - Model health
+ 
++    /// Remembers which model actually answered the last turn, so the picker can
++    /// show what is being used right now.
++    func lastServedModel(for conversation: Conversation) -> ModelEntry? {
++        guard let name = conversation.messages.last(where: { $0.role == .assistant })?.servedModel else {
++            return nil
++        }
++        return models.first { $0.model == name || ModelDisplay.pretty($0.model) == ModelDisplay.pretty(name) }
++    }
++
+     func health(for entry: ModelEntry) -> ModelHealth? {
+         guard let health = modelHealth[entry.id] else { return nil }
+         if let until = health.until, until < Date() { return nil }
+@@ -420,11 +517,13 @@
+ 
+     private static func classify(_ message: String) -> (String, TimeInterval) {
+         let text = message.lowercased()
+-        if text.contains("429") || text.contains("at capacity")
++        if text.contains("429") || text.contains("at capacity") || text.contains("rate limit")
+             || text.contains("usage is used up") || text.contains("额度") {
+             return ("limited", 600)
+         }
+-        if text.contains("not logged") || text.contains("401") || text.contains("auth") {
++        // Only real auth failures; a bare "auth" substring also matches "author".
++        if text.contains("401") || text.contains("unauthorized") || text.contains("invalid_api_key")
++            || text.contains("invalid api key") || text.contains("not logged") {
+             return ("unauth", 3600)
+         }
+         return ("failed", 300)
+@@ -439,13 +538,18 @@
+         }
+     }
+ 
+-    /// Retry the failed turn on the first model that is not known to be rate-limited.
++    /// Retry the failed turn on the next model that is not known to be down.
+     func retryWithAvailableModel(_ conversationID: String) {
+         guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+         let current = model(for: conversations[index])
+-        if let healthy = models.first(where: { $0.id != current?.id && !isUnavailable($0) }) {
+-            conversations[index].modelID = healthy.id
+-            notice = "已改用 \(healthy.label)"
++        let chain = ModelChain.ordered(models,
++                                       current: current,
++                                       isUnavailable: { [weak self] entry in
++                                           self?.isUnavailable(entry) ?? false
++                                       })
++        if let next = chain.first(where: { $0.id != current?.id }) ?? chain.first {
++            conversations[index].modelID = next.id
++            notice = "已改用 \(next.displayName)"
+             persist()
+         }
+         retry(conversationID)
+@@ -458,17 +562,6 @@
+             || message.contains("连接中断") || message.contains("请求超时")
+     }
+ 
+-    /// Selected model first, then the rest of the list in order ("顺延"). Three tries max.
+-    private func modelChain(for conversation: Conversation) -> [ModelEntry] {
+-        guard !models.isEmpty else { return [] }
+-        guard let current = model(for: conversation),
+-              let index = models.firstIndex(where: { $0.id == current.id }) else {
+-            return Array(models.prefix(3))
+-        }
+-        let ordered = Array(models[index...]) + Array(models[..<index])
+-        return Array(ordered.prefix(3))
+-    }
+-
+     // MARK: - App lifecycle
+ 
+     func handleScenePhase(_ phase: ScenePhase) {
+@@ -585,12 +678,14 @@
+                   let token = Keychain.value(account: account),
+                   let url = HermesClient.chatURL(base: base) else { return nil }
+             return ChatEndpoint(url: url, token: token, provider: nil,
+-                                model: entry.model, sessionKey: conversation.sessionKey)
++                                model: entry.model,
++                                sessionKey: conversation.sessionKey(for: entry.id))
+         }
+         guard let token = Keychain.value(account: Self.serverTokenAccount),
+               let url = HermesClient.chatURL(base: serverURL) else { return nil }
+         return ChatEndpoint(url: url, token: token, provider: entry.provider,
+-                            model: entry.model, sessionKey: conversation.sessionKey)
++                            model: entry.model,
++                            sessionKey: conversation.sessionKey(for: entry.id))
+     }
+ 
+     private func payloadMessages(_ messages: [ChatMessage]) -> [[String: Any]] {
+@@ -639,6 +734,7 @@
+             .seeded(provider: "gamma", model: "DeepSeek-V4.1-Flash", displayName: "DeepSeek V4.1"),
+             .seeded(provider: "delta", model: "DeepSeek-V4.1-Flash", displayName: "DeepSeek V4.1")
+         ]
++        defaultModelID = models.first?.id
+         serverURL = "https://api.example.com:8443"
+         hasToken = true
+ 
+@@ -675,9 +771,9 @@
+                                    models: models,
+                                    serverURL: serverURL,
+                                    selectedID: selectedID,
+-                                   didSeed: didSeed,
+                                    appearance: appearance.rawValue,
+-                                   modelHealth: modelHealth)
++                                   modelHealth: modelHealth,
++                                   defaultModelID: defaultModelID)
+         let encoder = JSONEncoder()
+         encoder.dateEncodingStrategy = .iso8601
+         guard let data = try? encoder.encode(state) else { return }
+@@ -702,9 +798,9 @@
+         models = state.models
+         serverURL = state.serverURL
+         selectedID = state.selectedID
+-        didSeed = state.didSeed
+         appearance = AppAppearance(rawValue: state.appearance ?? "system") ?? .system
+         modelHealth = state.modelHealth ?? [:]
++        defaultModelID = state.defaultModelID
+         hasToken = Keychain.value(account: Self.serverTokenAccount) != nil
+     }
+ }
+diff -ruN -x '*.ipa' -x '*.png' -x 审查报告.md HermesPanel/HermesPanel-1.2/HermesPanel/Core/ContextLimits.swift HermesPanel-1.3/HermesPanel/Core/ContextLimits.swift
+--- HermesPanel/HermesPanel-1.2/HermesPanel/Core/ContextLimits.swift	2026-12-11 16:01:24.000000000 +0800
++++ HermesPanel-1.3/HermesPanel/Core/ContextLimits.swift	2026-12-12 00:21:28.019556000 +0800
+@@ -15,6 +15,11 @@
+         return fallback
+     }
+ 
++    /// "上下文 1,048k" — the short form used in the model picker rows.
++    static func limitText(forModel model: String) -> String {
++        "上下文 " + kValue(limit(forModel: model))
++    }
++
+     /// "上下文 12.4k / 1,048k · 1.2%"
+     static func usageText(used: Int, limit: Int) -> String {
+         let safeLimit = max(limit, 1)
+diff -ruN -x '*.ipa' -x '*.png' -x 审查报告.md HermesPanel/HermesPanel-1.2/HermesPanel/Core/HermesClient.swift HermesPanel-1.3/HermesPanel/Core/HermesClient.swift
+--- HermesPanel/HermesPanel-1.2/HermesPanel/Core/HermesClient.swift	2026-12-11 16:01:24.000000000 +0800
++++ HermesPanel-1.3/HermesPanel/Core/HermesClient.swift	2026-12-12 00:21:26.327463000 +0800
+@@ -136,7 +136,9 @@
+         }
+     }
+ 
+-    /// Validates a gateway URL/key pair and returns one entry per configured provider.
++    /// Validates a gateway URL/key pair and returns every model each provider
++    /// offers, so the picker can actually switch between them instead of being
++    /// locked to a single hard-coded name per provider.
+     func fetchModelOptions(base: String, token: String) async throws -> [ModelEntry] {
+         guard let url = Self.endpointURL(base: base, path: "/api/model/options") else {
+             throw HermesError.badURL
+@@ -150,12 +152,29 @@
+         let decoded = try decode(ModelOptionsResponse.self, from: data)
+         let current = decoded.providers.filter { $0.isCurrent ?? false }
+         let rest = decoded.providers.filter { !($0.isCurrent ?? false) }
+-        return (current + rest).compactMap { provider -> ModelEntry? in
+-            let models = (provider.models ?? []).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+-            guard let first = models.first else { return nil }
+-            let chosen = models.first { ModelDisplay.pretty($0) == "DeepSeek V4.1" } ?? first
+-            return .seeded(provider: provider.slug, model: chosen, displayName: ModelDisplay.pretty(chosen))
++
++        var seen = Set<String>()
++        var entries: [ModelEntry] = []
++        for provider in (current + rest) {
++            let names = (provider.models ?? [])
++                .map { $0.trimmingCharacters(in: .whitespaces) }
++                .filter { !$0.isEmpty }
++            guard !names.isEmpty else { continue }
++
++            // Default pick first, but keep the rest reachable.
++            let preferred = names.filter { ModelDisplay.pretty($0) == "DeepSeek V4.1" }
++            let ordered = preferred + names.filter { !preferred.contains($0) }
++
++            for name in ordered {
++                let entry = ModelEntry.seeded(provider: provider.slug,
++                                              model: name,
++                                              displayName: ModelDisplay.pretty(name))
++                if seen.insert(entry.id).inserted {
++                    entries.append(entry)
++                }
++            }
+         }
++        return entries
+     }
+ 
+     /// Cheap reachability/auth check for the server settings screen.
+diff -ruN -x '*.ipa' -x '*.png' -x 审查报告.md HermesPanel/HermesPanel-1.2/HermesPanel/Core/Models.swift HermesPanel-1.3/HermesPanel/Core/Models.swift
+--- HermesPanel/HermesPanel-1.2/HermesPanel/Core/Models.swift	2026-12-11 16:01:24.000000000 +0800
++++ HermesPanel-1.3/HermesPanel/Core/Models.swift	2026-12-12 00:25:32.629921000 +0800
+@@ -12,6 +12,11 @@
+     var isCustom: Bool { baseURL != nil }
+     var label: String { "\(provider) / \(displayName)" }
+ 
++    /// What the picker shows as the second line.
++    var subtitle: String {
++        isCustom ? "自定义 · \(model)" : "\(provider) · \(model)"
++    }
++
+     static func seeded(provider: String, model: String, displayName: String) -> ModelEntry {
+         ModelEntry(id: "\(provider)|\(model)",
+                    provider: provider,
+@@ -61,9 +66,29 @@
+     var promptTokens: Int = 0
+     var completionTokens: Int = 0
+ 
+-    var sessionKey: String { "hermespanel-\(id)" }
+     var usedTokens: Int { promptTokens + completionTokens }
+     var badge: String { String(title.prefix(2)) }
++
++    /// Gateway session key. It is scoped to the model as well as the conversation,
++    /// so switching model starts a session the gateway cannot confuse with the
++    /// previous model's state; switching back deterministically resumes the old one.
++    func sessionKey(for modelID: String?) -> String {
++        let base = "hermespanel-\(id)"
++        guard let modelID, !modelID.isEmpty else { return base }
++        return base + "-" + Self.sessionTag(modelID)
++    }
++
++    /// Readable prefix plus a short FNV-1a hash, so long provider ids stay bounded
++    /// and two near-identical ids cannot collapse into the same key.
++    static func sessionTag(_ modelID: String) -> String {
++        let canon = modelID.lowercased().filter { $0.isLetter || $0.isNumber }
++        let short = canon.count > 16 ? String(canon.prefix(16)) : canon
++        var hash: UInt32 = 2_166_136_261
++        for byte in modelID.utf8 {
++            hash = (hash ^ UInt32(byte)) &* 16_777_619
++        }
++        return short + "-" + String(hash % 0x1_0000, radix: 16)
++    }
+ }
+ 
+ struct ModelHealth: Codable, Hashable {
+@@ -102,6 +127,7 @@
+         "deepseekv41pro": "DeepSeek V4.1 Pro",
+         "deepseekv4pro": "DeepSeek V4 Pro",
+         "deepseekv4flash": "DeepSeek V4 Flash",
++        "deepseekv4": "DeepSeek V4",
+         "gpt6luna": "GPT-6 Luna",
+         "gpt6astra": "GPT-6 Astra",
+         "glm53flash": "GLM-5.3 Flash",
+@@ -112,6 +138,9 @@
+         "gemini4argon": "Gemini 4 Argon"
+     ]
+ 
++    /// Longest first: "deepseekv41pro" must not be swallowed by "deepseekv41".
++    private static let knownKeys: [String] = known.keys.sorted { $0.count > $1.count }
++
+     /// "deepseek-v4-1-flash-1017" -> "deepseekv41flash1017"
+     static func canonical(_ raw: String) -> String {
+         var text = raw
+@@ -128,7 +157,9 @@
+         }
+         let canon = canonical(text)
+         if let exact = known[canon] { return exact }
+-        for (key, value) in known where canon.hasPrefix(key) { return value }
++        for key in knownKeys where canon.hasPrefix(key) {
++            if let value = known[key] { return value }
++        }
+ 
+         let parts = text.split(whereSeparator: { $0 == "-" || $0 == "_" })
+         guard !parts.isEmpty else { return text }
+@@ -139,3 +170,27 @@
+         }.joined(separator: " ")
+     }
+ }
++
++/// Ordered list of models to try for one turn: the selected one first, then the
++/// rest of the list in user-defined order, skipping providers known to be down.
++enum ModelChain {
++    static let attempts = 3
++
++    static func ordered(_ models: [ModelEntry],
++                        current: ModelEntry?,
++                        isUnavailable: (ModelEntry) -> Bool,
++                        limit: Int = ModelChain.attempts) -> [ModelEntry] {
++        guard !models.isEmpty else { return [] }
++        let start: Int
++        if let current, let index = models.firstIndex(where: { $0.id == current.id }) {
++            start = index
++        } else {
++            start = 0
++        }
++        let rotated = Array(models[start...]) + Array(models[..<start])
++        let healthy = rotated.filter { !isUnavailable($0) }
++        // If nothing looks healthy, still try in order so the real error surfaces.
++        let usable = healthy.isEmpty ? rotated : healthy
++        return Array(usable.prefix(max(limit, 1)))
++    }
++}
+diff -ruN -x '*.ipa' -x '*.png' -x 审查报告.md HermesPanel/HermesPanel-1.2/HermesPanel/Views/AddModelView.swift HermesPanel-1.3/HermesPanel/Views/AddModelView.swift
+--- HermesPanel/HermesPanel-1.2/HermesPanel/Views/AddModelView.swift	2026-12-11 16:01:24.000000000 +0800
++++ HermesPanel-1.3/HermesPanel/Views/AddModelView.swift	2026-12-12 00:22:35.505308000 +0800
+@@ -1,17 +1,30 @@
+ import SwiftUI
+ 
++/// 添加 / 编辑一个自定义端点。编辑时 Key 留空表示沿用原钥匙串里的值。
+ struct AddModelView: View {
+     @EnvironmentObject private var store: AppStore
+     @Environment(\.dismiss) private var dismiss
+ 
+-    @State private var name = ""
+-    @State private var address = ""
+-    @State private var key = ""
++    private let editing: ModelEntry?
++
++    @State private var name: String
++    @State private var modelID: String
++    @State private var address: String
++    @State private var key: String
+     @State private var error: String?
+ 
++    init(editing: ModelEntry? = nil) {
++        self.editing = editing
++        _name = State(initialValue: editing?.provider ?? "")
++        _modelID = State(initialValue: editing?.model ?? "")
++        _address = State(initialValue: editing?.baseURL ?? "")
++        _key = State(initialValue: "")
++        _error = State(initialValue: nil)
++    }
++
+     var body: some View {
+         VStack(spacing: 0) {
+-            DarkHeader(title: "添加模型",
++            DarkHeader(title: editing == nil ? "添加模型" : "编辑模型",
+                        leadingTitle: "取消",
+                        onLeading: { dismiss() },
+                        trailingTitle: "保存",
+@@ -19,14 +32,20 @@
+ 
+             ScrollView {
+                 VStack(alignment: .leading, spacing: 14) {
+-                    DarkField(title: "名字（可选）",
+-                              placeholder: "例如 my-provider",
++                    DarkField(title: "显示名字",
++                              placeholder: "例如 DeepSeek 官方",
+                               text: $name)
++                    DarkField(title: "模型 ID",
++                              placeholder: "例如 deepseek-chat",
++                              text: $modelID)
+                     DarkField(title: "API 地址",
+                               placeholder: "https://api.example.com/v1",
+                               text: $address,
+                               keyboard: .URL)
+-                    DarkField(title: "Key", placeholder: "接口密钥", text: $key, secure: true)
++                    DarkField(title: editing == nil ? "Key" : "Key（留空不修改）",
++                              placeholder: "接口密钥",
++                              text: $key,
++                              secure: true)
+ 
+                     if let error {
+                         Text(error)
+@@ -35,7 +54,7 @@
+                             .fixedSize(horizontal: false, vertical: true)
+                     }
+ 
+-                    Text("名字同时作为调用时的模型 ID，留空则使用 default。新模型直接请求该地址的 /chat/completions，Key 只保存在本机钥匙串。")
++                    Text("模型 ID 是请求里真正发给接口的名字，单独填写后才能和显示名字区分开；留空则沿用名字。新模型直接请求该地址的 /chat/completions，Key 只保存在本机钥匙串。")
+                         .font(.system(size: 11))
+                         .foregroundStyle(Theme.textSecondary)
+                         .fixedSize(horizontal: false, vertical: true)
+@@ -47,7 +66,19 @@
+     }
+ 
+     private func save() {
+-        let failure = store.addCustomModel(name: name, baseURL: address, key: key)
++        let failure: String?
++        if let editing {
++            failure = store.updateCustomModel(editing,
++                                              name: name,
++                                              modelID: modelID,
++                                              baseURL: address,
++                                              key: key)
++        } else {
++            failure = store.addCustomModel(name: name,
++                                           modelID: modelID,
++                                           baseURL: address,
++                                           key: key)
++        }
+         if let failure {
+             error = failure
+         } else {
+diff -ruN -x '*.ipa' -x '*.png' -x 审查报告.md HermesPanel/HermesPanel-1.2/HermesPanel/Views/ChatView.swift HermesPanel-1.3/HermesPanel/Views/ChatView.swift
+--- HermesPanel/HermesPanel-1.2/HermesPanel/Views/ChatView.swift	2026-12-11 16:01:24.000000000 +0800
++++ HermesPanel-1.3/HermesPanel/Views/ChatView.swift	2026-12-12 00:22:01.761972000 +0800
+@@ -11,6 +11,7 @@
+     @State private var draft = ""
+     @FocusState private var inputFocused: Bool
+     @State private var showModelPicker = ProcessInfo.processInfo.arguments.contains("-uiDemoPicker")
++    @State private var modelQuery = ""
+     @State private var pending: [ChatAttachment] = []
+     @State private var photoItem: PhotosPickerItem?
+     @State private var showPhotoPicker = false
+@@ -23,7 +24,7 @@
+ 
+     private var activeModel: ModelEntry? {
+         if let conversation { return store.model(for: conversation) }
+-        return store.models.first
++        return store.effectiveDefaultModel
+     }
+ 
+     private var isStreaming: Bool {
+@@ -35,16 +36,38 @@
+         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pending.isEmpty
+     }
+ 
+-    /// Healthy models first so a rate-limited provider is not the default pick.
+-    private var pickerModels: [ModelEntry] {
+-        let healthy = store.models.filter { !store.isUnavailable($0) }
+-        let unhealthy = store.models.filter { store.isUnavailable($0) }
+-        return healthy + unhealthy
++    /// Picker rows: the list keeps the user's order so the "顺延" priority is visible.
++    private var filteredModels: [ModelEntry] {
++        let query = modelQuery.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !query.isEmpty else { return store.models }
++        return store.models.filter {
++            $0.provider.localizedCaseInsensitiveContains(query)
++                || $0.displayName.localizedCaseInsensitiveContains(query)
++                || $0.model.localizedCaseInsensitiveContains(query)
++        }
++    }
++
++    private var modelGroups: [ModelGroup] {
++        var order: [String] = []
++        var buckets: [String: [ModelEntry]] = [:]
++        for entry in filteredModels {
++            if buckets[entry.provider] == nil { order.append(entry.provider) }
++            buckets[entry.provider, default: []].append(entry)
++        }
++        return order.map { provider in
++            ModelGroup(id: provider, entries: buckets[provider] ?? [])
++        }
+     }
+ 
++    private var pillTitle: String {
++        guard let name = activeModel?.displayName, !name.isEmpty else { return "模型" }
++        return name.count > 11 ? String(name.prefix(11)) + "…" : name
++    }
++
++    /// Provider plus usage, because several providers can share a display name.
+     private var subtitleLine: String {
+         guard let activeModel else { return usageLine }
+-        return "\(activeModel.displayName) · \(usageLine)"
++        return "\(activeModel.provider) · \(usageLine)"
+     }
+ 
+     private var usageLine: String {
+@@ -69,6 +92,7 @@
+         .safeAreaInset(edge: .bottom, spacing: 0) { inputBar }
+         .photosPicker(isPresented: $showPhotoPicker, selection: $photoItem, matching: .images)
+         .onChange(of: photoItem) { _, item in loadPhoto(item) }
++        .onChange(of: conversation?.id) { _, _ in closeModelPicker() }
+         .fileImporter(isPresented: $showFilePicker,
+                       allowedContentTypes: [.data, .text, .image],
+                       allowsMultipleSelection: true) { result in
+@@ -218,7 +242,7 @@
+             .simultaneousGesture(
+                 TapGesture().onEnded {
+                     inputFocused = false
+-                    showModelPicker = false
++                    closeModelPicker()
+                 }
+             )
+             .onTapGesture { inputFocused = false }
+@@ -313,18 +337,21 @@
+ 
+                 Button {
+                     UISelectionFeedbackGenerator().selectionChanged()
+-                    showModelPicker.toggle()
++                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
++                    withAnimation(.easeInOut(duration: 0.16)) {
++                        showModelPicker.toggle()
++                    }
+                 } label: {
+                     HStack(spacing: 3) {
+-                        Text(activeModel?.provider ?? "模型")
+-                            .font(.system(size: 9.5, weight: .semibold))
++                        Text(pillTitle)
++                            .font(.system(size: 10, weight: .semibold))
+                             .foregroundStyle(Theme.textPrimary)
+                             .lineLimit(1)
+                         Image(systemName: showModelPicker ? "chevron.down" : "chevron.up")
+                             .font(.system(size: 7, weight: .bold))
+                             .foregroundStyle(Theme.textSecondary)
+                     }
+-                    .padding(.horizontal, 8)
++                    .padding(.horizontal, 9)
+                     .padding(.vertical, 8)
+                     .background(Capsule().fill(Theme.inputBG))
+                     .overlay(Capsule().stroke(Theme.stroke.opacity(0.06), lineWidth: 1))
+@@ -384,50 +411,31 @@
+ 
+     private var modelPicker: some View {
+         VStack(spacing: 0) {
+-            Text("选择模型")
+-                .font(.system(size: 12, weight: .medium))
+-                .foregroundStyle(Theme.textSecondary)
+-                .frame(maxWidth: .infinity, alignment: .leading)
+-                .padding(.horizontal, 14)
+-                .padding(.top, 12)
+-                .padding(.bottom, 6)
++            searchField
++            Rectangle().fill(Theme.hairline).frame(height: 1)
+ 
+             ScrollView {
+-                VStack(spacing: 0) {
+-                    ForEach(pickerModels) { entry in
+-                        Button {
+-                            if let conversation {
+-                                store.setModel(entry, for: conversation.id)
+-                            }
+-                            showModelPicker = false
+-                        } label: {
+-                            HStack(spacing: 8) {
+-                                Text(entry.label)
+-                                    .font(.system(size: 12))
+-                                    .foregroundStyle(Theme.textPrimary)
+-                                    .lineLimit(1)
+-                                    .frame(maxWidth: .infinity, alignment: .leading)
+-                                if let health = store.health(for: entry), health.state != "ok" {
+-                                    Text(health.label)
+-                                        .font(.system(size: 9))
+-                                        .foregroundStyle(store.isUnavailable(entry) ? Theme.danger : Theme.textSecondary)
+-                                }
+-                                Image(systemName: "checkmark")
+-                                    .font(.system(size: 11, weight: .bold))
+-                                    .foregroundStyle(Theme.accent)
+-                                    .opacity(entry.id == activeModel?.id ? 1 : 0)
++                LazyVStack(alignment: .leading, spacing: 0) {
++                    if modelGroups.isEmpty {
++                        Text(store.models.isEmpty ? "还没有可用模型" : "没有匹配的模型")
++                            .font(.system(size: 12))
++                            .foregroundStyle(Theme.textSecondary)
++                            .frame(maxWidth: .infinity)
++                            .padding(.vertical, 18)
++                    } else {
++                        ForEach(modelGroups) { group in
++                            groupHeader(group)
++                            ForEach(group.entries) { entry in
++                                modelRow(entry)
+                             }
+-                            .padding(.horizontal, 14)
+-                            .frame(height: 34)
+-                            .contentShape(Rectangle())
+                         }
+-                        .buttonStyle(.plain)
+-                        .accessibilityIdentifier("model.row.\(entry.id)")
+                     }
+                 }
+-                .padding(.bottom, 8)
++                .padding(.bottom, 6)
+             }
+-            .frame(maxHeight: min(CGFloat(store.models.count) * 34 + 8, 260))
++            .frame(maxHeight: 300)
++
++            pickerFooter
+         }
+         .frame(maxWidth: .infinity)
+         .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Theme.card))
+@@ -439,8 +447,131 @@
+         .padding(.horizontal, 10)
+     }
+ 
++    private var searchField: some View {
++        HStack(spacing: 6) {
++            Image(systemName: "magnifyingglass")
++                .font(.system(size: 11, weight: .semibold))
++                .foregroundStyle(Theme.textSecondary)
++            TextField("搜索模型", text: $modelQuery)
++                .font(.system(size: 12))
++                .foregroundStyle(Theme.textPrimary)
++                .autocorrectionDisabled()
++                .textInputAutocapitalization(.never)
++            if !modelQuery.isEmpty {
++                Button {
++                    modelQuery = ""
++                } label: {
++                    Image(systemName: "xmark.circle.fill")
++                        .font(.system(size: 11))
++                        .foregroundStyle(Theme.textSecondary)
++                }
++                .buttonStyle(.plain)
++            }
++        }
++        .padding(.horizontal, 10)
++        .frame(height: 34)
++        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.inputBG))
++        .padding(.horizontal, 10)
++        .padding(.top, 10)
++        .padding(.bottom, 8)
++    }
++
++    private func groupHeader(_ group: ModelGroup) -> some View {
++        HStack(spacing: 6) {
++            Text(group.id)
++                .font(.system(size: 10.5, weight: .semibold))
++                .foregroundStyle(Theme.textSecondary)
++                .lineLimit(1)
++            Text("\(group.entries.count)")
++                .font(.system(size: 9, weight: .medium))
++                .foregroundStyle(Theme.textSecondary.opacity(0.7))
++            Spacer(minLength: 0)
++        }
++        .padding(.horizontal, 14)
++        .padding(.top, 8)
++        .padding(.bottom, 3)
++    }
++
++    private func modelRow(_ entry: ModelEntry) -> some View {
++        Button {
++            if let conversation {
++                store.setModel(entry, for: conversation.id)
++            }
++            closeModelPicker()
++        } label: {
++            HStack(spacing: 8) {
++                VStack(alignment: .leading, spacing: 2) {
++                    Text(entry.displayName)
++                        .font(.system(size: 12.5))
++                        .foregroundStyle(Theme.textPrimary)
++                        .lineLimit(1)
++                    Text("\(entry.model) · \(ContextLimits.limitText(forModel: entry.model))")
++                        .font(.system(size: 9.5))
++                        .foregroundStyle(Theme.textSecondary)
++                        .lineLimit(1)
++                }
++                .frame(maxWidth: .infinity, alignment: .leading)
++
++                if store.effectiveDefaultModel?.id == entry.id {
++                    Text("默认")
++                        .font(.system(size: 9))
++                        .foregroundStyle(Theme.accent)
++                }
++
++                if let health = store.health(for: entry) {
++                    Text(health.label)
++                        .font(.system(size: 9))
++                        .foregroundStyle(store.isUnavailable(entry) ? Theme.danger : Theme.textSecondary)
++                }
++
++                Image(systemName: "checkmark")
++                    .font(.system(size: 11, weight: .bold))
++                    .foregroundStyle(Theme.accent)
++                    .opacity(entry.id == activeModel?.id ? 1 : 0)
++            }
++            .padding(.horizontal, 14)
++            .frame(minHeight: 42)
++            .contentShape(Rectangle())
++        }
++        .buttonStyle(.plain)
++        .accessibilityIdentifier("model.row.\(entry.id)")
++    }
++
++    private var pickerFooter: some View {
++        HStack(spacing: 8) {
++            Text("\(store.models.count) 个模型 · 顺序即顺延优先级")
++                .font(.system(size: 10))
++                .foregroundStyle(Theme.textSecondary)
++                .lineLimit(1)
++            Spacer(minLength: 4)
++            Button {
++                closeModelPicker()
++                showSettings = true
++            } label: {
++                HStack(spacing: 3) {
++                    Image(systemName: "slider.horizontal.3")
++                        .font(.system(size: 10, weight: .semibold))
++                    Text("管理模型")
++                        .font(.system(size: 11, weight: .medium))
++                }
++                .foregroundStyle(Theme.accent)
++            }
++            .buttonStyle(.plain)
++        }
++        .padding(.horizontal, 14)
++        .padding(.vertical, 9)
++        .overlay(alignment: .top) {
++            Rectangle().fill(Theme.hairline).frame(height: 1)
++        }
++    }
++
+     // MARK: - Actions
+ 
++    private func closeModelPicker() {
++        showModelPicker = false
++        modelQuery = ""
++    }
++
+     private func sendOrStop() {
+         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+         // Sending mid-answer cancels the running turn and starts a new one with this
+@@ -448,7 +579,7 @@
+         store.send(text: draft, attachments: pending)
+         draft = ""
+         pending = []
+-        showModelPicker = false
++        closeModelPicker()
+         inputFocused = false
+         Keyboard.dismiss()
+         DispatchQueue.main.async { Keyboard.dismiss() }
+@@ -485,6 +616,12 @@
+     }
+ }
+ 
++/// One provider's block inside the model picker.
++private struct ModelGroup: Identifiable {
++    let id: String
++    let entries: [ModelEntry]
++}
++
+ enum ImagePrep {
+     static func prepare(_ data: Data, maxBytes: Int = 1_200_000) -> Data? {
+         guard let image = UIImage(data: data) else { return nil }
+diff -ruN -x '*.ipa' -x '*.png' -x 审查报告.md HermesPanel/HermesPanel-1.2/HermesPanel/Views/ModelManagementView.swift HermesPanel-1.3/HermesPanel/Views/ModelManagementView.swift
+--- HermesPanel/HermesPanel-1.2/HermesPanel/Views/ModelManagementView.swift	2026-12-11 16:01:24.000000000 +0800
++++ HermesPanel-1.3/HermesPanel/Views/ModelManagementView.swift	2026-12-12 00:21:40.369225000 +0800
+@@ -1,11 +1,12 @@
+ import SwiftUI
+ 
+-/// 设置 → 模型管理：上面是已有模型（可删除），同级下面是添加模型入口。
++/// 设置 → 模型管理：列表顺序就是自动顺延的优先级，可设默认、编辑或删除。
+ struct ModelManagementView: View {
+     @EnvironmentObject private var store: AppStore
+     let onBack: () -> Void
+ 
+     @State private var showAdd = false
++    @State private var editing: ModelEntry?
+     @State private var pendingDelete: ModelEntry?
+ 
+     var body: some View {
+@@ -26,26 +27,7 @@
+                                 .padding(.vertical, 14)
+                         } else {
+                             ForEach(Array(store.models.enumerated()), id: \.element.id) { item in
+-                                HStack(spacing: 12) {
+-                                    Text(item.element.label)
+-                                        .font(.system(size: 13.5))
+-                                        .foregroundStyle(Theme.textPrimary)
+-                                        .lineLimit(1)
+-                                        .minimumScaleFactor(0.85)
+-
+-                                    Spacer(minLength: 8)
+-
+-                                    Button {
+-                                        pendingDelete = item.element
+-                                    } label: {
+-                                        Text("删除")
+-                                            .font(.system(size: 13.5, weight: .medium))
+-                                            .foregroundStyle(Theme.danger)
+-                                    }
+-                                    .buttonStyle(.plain)
+-                                }
+-                                .padding(.horizontal, 14)
+-                                .frame(height: 44)
++                                row(item.element)
+ 
+                                 if item.offset != store.models.count - 1 {
+                                     Rectangle()
+@@ -58,6 +40,11 @@
+                     }
+                     .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
+ 
++                    Text("列表顺序即自动顺延的优先级；“默认”用于新对话。")
++                        .font(.system(size: 11))
++                        .foregroundStyle(Theme.textSecondary)
++                        .padding(.leading, 4)
++
+                     SectionTitle("添加模型")
+                         .padding(.top, 10)
+ 
+@@ -69,7 +56,7 @@
+                                 .font(.system(size: 14))
+                                 .foregroundStyle(Theme.textPrimary)
+                             Spacer(minLength: 8)
+-                            Text("名字 / API 地址 / Key")
++                            Text("名字 / 模型 ID / 地址 / Key")
+                                 .font(.system(size: 12))
+                                 .foregroundStyle(Theme.textSecondary)
+                             Image(systemName: "chevron.right")
+@@ -92,6 +79,10 @@
+             AddModelView()
+                 .environmentObject(store)
+         }
++        .sheet(item: $editing) { entry in
++            AddModelView(editing: entry)
++                .environmentObject(store)
++        }
+         .alert("删除模型", isPresented: deleteBinding, presenting: pendingDelete) { entry in
+             Button("删除", role: .destructive) {
+                 store.deleteModel(entry)
+@@ -99,8 +90,81 @@
+             }
+             Button("取消", role: .cancel) { pendingDelete = nil }
+         } message: { entry in
+-            Text("将从列表中移除「\(entry.label)」。")
++            Text("将从列表中移除「\(entry.label)」，正在使用它的对话会回到默认模型。")
++        }
++    }
++
++    private func row(_ entry: ModelEntry) -> some View {
++        HStack(spacing: 10) {
++            VStack(alignment: .leading, spacing: 3) {
++                HStack(spacing: 6) {
++                    Text(entry.displayName)
++                        .font(.system(size: 13.5))
++                        .foregroundStyle(Theme.textPrimary)
++                        .lineLimit(1)
++                        .minimumScaleFactor(0.85)
++
++                    if store.effectiveDefaultModel?.id == entry.id {
++                        Text("默认")
++                            .font(.system(size: 9, weight: .semibold))
++                            .foregroundStyle(Theme.accent)
++                            .padding(.horizontal, 5)
++                            .padding(.vertical, 1.5)
++                            .background(Capsule().fill(Theme.accent.opacity(0.14)))
++                    }
++
++                    if let health = store.health(for: entry) {
++                        Text(health.label)
++                            .font(.system(size: 9))
++                            .foregroundStyle(store.isUnavailable(entry) ? Theme.danger : Theme.textSecondary)
++                            .padding(.horizontal, 5)
++                            .padding(.vertical, 1.5)
++                            .background(Capsule().fill(Theme.inputBG))
++                    }
++                }
++
++                Text(entry.subtitle)
++                    .font(.system(size: 10.5))
++                    .foregroundStyle(Theme.textSecondary)
++                    .lineLimit(1)
++            }
++
++            Spacer(minLength: 6)
++
++            Menu {
++                Button {
++                    store.setDefaultModel(entry)
++                } label: {
++                    Label("设为默认", systemImage: "star")
++                }
++                Button {
++                    store.moveModelToTop(entry)
++                } label: {
++                    Label("置顶（优先顺延）", systemImage: "arrow.up.to.line")
++                }
++                if entry.isCustom {
++                    Button {
++                        editing = entry
++                    } label: {
++                        Label("编辑", systemImage: "pencil")
++                    }
++                }
++                Button(role: .destructive) {
++                    pendingDelete = entry
++                } label: {
++                    Label("删除", systemImage: "trash")
++                }
++            } label: {
++                Image(systemName: "ellipsis")
++                    .font(.system(size: 15, weight: .semibold))
++                    .foregroundStyle(Theme.textSecondary)
++                    .frame(width: 32, height: 34)
++                    .contentShape(Rectangle())
++            }
++            .accessibilityLabel("\(entry.displayName) 更多操作")
+         }
++        .padding(.horizontal, 14)
++        .frame(minHeight: 56)
+     }
+ 
+     private var deleteBinding: Binding<Bool> {
+diff -ruN -x '*.ipa' -x '*.png' -x 审查报告.md HermesPanel/HermesPanel-1.2/HermesPanel/Views/SettingsView.swift HermesPanel-1.3/HermesPanel/Views/SettingsView.swift
+--- HermesPanel/HermesPanel-1.2/HermesPanel/Views/SettingsView.swift	2026-12-11 16:01:24.000000000 +0800
++++ HermesPanel-1.3/HermesPanel/Views/SettingsView.swift	2026-12-12 00:22:03.789417000 +0800
+@@ -63,6 +63,9 @@
+                     navRow(title: "模型管理",
+                            detail: "\(store.models.count)") { route = .models }
+ 
++                    navRow(title: "默认模型",
++                           detail: store.effectiveDefaultModel?.displayName ?? "未设置") { route = .models }
++
+                     SectionTitle("归档")
+                         .padding(.top, 10)
+ 
+diff -ruN -x '*.ipa' -x '*.png' -x 审查报告.md HermesPanel/HermesPanel-1.2/HermesPanelTests/PanelTests.swift HermesPanel-1.3/HermesPanelTests/PanelTests.swift
+--- HermesPanel/HermesPanel-1.2/HermesPanelTests/PanelTests.swift	2026-12-11 16:01:24.000000000 +0800
++++ HermesPanel-1.3/HermesPanelTests/PanelTests.swift	2026-12-12 00:25:39.181226000 +0800
+@@ -26,6 +26,10 @@
+     func testUnknownModelFallsBack() {
+         XCTAssertEqual(ContextLimits.limit(forModel: "some-local-model"), ContextLimits.fallback)
+     }
++
++    func testShortLimitText() {
++        XCTAssertEqual(ContextLimits.limitText(forModel: "deepseek-v4-1-flash-1017"), "上下文 1,048k")
++    }
+ }
+ 
+ final class ModelDisplayTests: XCTestCase {
+@@ -43,6 +47,78 @@
+     func testBadgeUsesTwoCharacters() {
+         XCTAssertEqual(Conversation(title: "新对话").badge, "新对")
+     }
++
++    func testProSuffixIsNotSwallowedByBaseName() {
++        XCTAssertEqual(ModelDisplay.pretty("deepseek-v4-1-pro"), "DeepSeek V4.1 Pro")
++        XCTAssertEqual(ModelDisplay.pretty("deepseek-v4-pro-1024"), "DeepSeek V4 Pro")
++        XCTAssertEqual(ModelDisplay.pretty("glm-5.3-flash"), "GLM-5.3 Flash")
++    }
++}
++
++final class SessionKeyTests: XCTestCase {
++    func testSameModelResumesSameSession() {
++        let conversation = Conversation()
++        XCTAssertEqual(conversation.sessionKey(for: "alpha|m1"),
++                       conversation.sessionKey(for: "alpha|m1"))
++    }
++
++    func testSwitchingModelStartsNewSession() {
++        let conversation = Conversation()
++        XCTAssertNotEqual(conversation.sessionKey(for: "alpha|m1"),
++                          conversation.sessionKey(for: "beta|m1"))
++        XCTAssertNotEqual(conversation.sessionKey(for: "alpha|m1"),
++                          conversation.sessionKey(for: "alpha|m2"))
++    }
++
++    func testMissingModelKeepsLegacyKey() {
++        let conversation = Conversation()
++        XCTAssertEqual(conversation.sessionKey(for: nil), "hermespanel-\(conversation.id)")
++        XCTAssertEqual(conversation.sessionKey(for: ""), "hermespanel-\(conversation.id)")
++    }
++
++    func testDifferentConversationsDoNotCollide() {
++        XCTAssertNotEqual(Conversation().sessionKey(for: "alpha|m1"),
++                          Conversation().sessionKey(for: "alpha|m1"))
++    }
++
++    func testTagStaysBoundedForLongIds() {
++        let tag = Conversation.sessionTag(String(repeating: "a", count: 80))
++        XCTAssertLessThanOrEqual(tag.count, 21)
++    }
++}
++
++final class ModelChainTests: XCTestCase {
++    private func entry(_ provider: String) -> ModelEntry {
++        .seeded(provider: provider, model: "m-\(provider)", displayName: provider)
++    }
++
++    func testSelectedModelGoesFirstThenRotation() {
++        let models = [entry("a"), entry("b"), entry("c"), entry("d")]
++        let chain = ModelChain.ordered(models, current: models[2], isUnavailable: { _ in false })
++        XCTAssertEqual(chain.map { $0.provider }, ["c", "d", "a"])
++    }
++
++    func testUnavailableModelsAreSkipped() {
++        let models = [entry("a"), entry("b"), entry("c")]
++        let chain = ModelChain.ordered(models, current: models[0], isUnavailable: { $0.provider == "a" })
++        XCTAssertEqual(chain.map { $0.provider }, ["b", "c"])
++    }
++
++    func testFallsBackToFullRotationWhenNothingIsHealthy() {
++        let models = [entry("a"), entry("b")]
++        let chain = ModelChain.ordered(models, current: models[1], isUnavailable: { _ in true })
++        XCTAssertEqual(chain.map { $0.provider }, ["b", "a"])
++    }
++
++    func testUnknownCurrentStartsFromTop() {
++        let models = [entry("a"), entry("b")]
++        let chain = ModelChain.ordered(models, current: nil, isUnavailable: { _ in false })
++        XCTAssertEqual(chain.map { $0.provider }, ["a", "b"])
++    }
++
++    func testEmptyList() {
++        XCTAssertTrue(ModelChain.ordered([], current: nil, isUnavailable: { _ in false }).isEmpty)
++    }
+ }
+ 
+ final class SSEParserTests: XCTestCase {
+diff -ruN -x '*.ipa' -x '*.png' -x 审查报告.md HermesPanel/HermesPanel-1.2/project.yml HermesPanel-1.3/project.yml
+--- HermesPanel/HermesPanel-1.2/project.yml	2026-12-11 16:07:48.000000000 +0800
++++ HermesPanel-1.3/project.yml	2026-12-12 00:25:41.895664000 +0800
+@@ -7,8 +7,8 @@
+ settings:
+   base:
+     SWIFT_VERSION: "5.9"
+-    MARKETING_VERSION: "1.2"
+-    CURRENT_PROJECT_VERSION: "12"
++    MARKETING_VERSION: "1.3"
++    CURRENT_PROJECT_VERSION: "14"
+     TARGETED_DEVICE_FAMILY: "1"
+     SUPPORTS_MACCATALYST: NO
+ targets:
+diff -ruN -x '*.ipa' -x '*.png' -x 审查报告.md HermesPanel/HermesPanel-1.2/README.md HermesPanel-1.3/README.md
+--- HermesPanel/HermesPanel-1.2/README.md	2026-12-11 16:01:24.000000000 +0800
++++ HermesPanel-1.3/README.md	2026-12-12 00:22:17.061258000 +0800
+@@ -12,7 +12,7 @@
+ 
+ 首次启动填写 Hermes API 地址（如 `https://api.example.com:8443`）与访问密钥；密钥只写入系统钥匙串，对话与设置存于 Application Support（已排除 iCloud/iTunes 备份）。
+ 
+-模型列表来自网关 `/api/model/options`（每个提供方一行，优先取 DeepSeek V4.1），"添加新模型"为本地自定义端点，直接调用其 `/chat/completions`。
++模型列表来自网关 `/api/model/options`（列出每个提供方的全部模型，DeepSeek V4.1 排最前），"添加新模型"为本地自定义端点，直接调用其 `/chat/completions`，显示名与模型 ID 可分别填写。
+ 
+ 聊天走 `POST /v1/chat/completions`，`stream: true`，带 `provider` / `model` 与 `X-Hermes-Session-Key`；每个对话独立 session key、独立模型。
+ 
+diff -ruN -x '*.ipa' -x '*.png' -x 审查报告.md "HermesPanel/HermesPanel-1.2/\350\257\264\346\230\216.md" "HermesPanel-1.3/\350\257\264\346\230\216.md"
+--- "HermesPanel/HermesPanel-1.2/\350\257\264\346\230\216.md"	2026-12-11 16:11:46.000000000 +0800
++++ "HermesPanel-1.3/\350\257\264\346\230\216.md"	2026-12-12 00:25:41.899655000 +0800
+@@ -2,7 +2,7 @@
+ 
+ 本压缩包为 Hermes Panel iOS 客户端的完整项目源码，附带预构建的未签名 IPA 和界面截图。所有内容已脱敏，不含任何真实域名、API 密钥、Token 或个人信息。
+ 
+-- 版本：1.2（Build 12）
++- 版本：1.3（Build 14）
+ - 部署目标：iOS 17.0 及以上，iPhone 竖屏（`TARGETED_DEVICE_FAMILY = 1`）
+ - 语言 / 框架：Swift 5.9 + SwiftUI，无第三方依赖
+ - 代码规模：约 3,100 行 Swift，20 个源文件
+@@ -68,12 +68,12 @@
+ 
+ | 用途 | 方法与路径 | 说明 |
+ | --- | --- | --- |
+-| 模型选项 | `GET /api/model/options` | 每个提供方一行，优先取 DeepSeek V4.1 |
++| 模型选项 | `GET /api/model/options` | 每个提供方的全部模型都会列出，DeepSeek V4.1 排最前 |
+ | 模型列表 / 健康检查 | `GET /v1/models` | 需 Bearer Token |
+ | 对话 | `POST /v1/chat/completions` | `stream: true`，带 `provider`、`model`、`X-Hermes-Session-Key` |
+-| 自定义端点 | `POST <自定义 baseURL>/chat/completions` | 本地添加的第三方端点直连 |
++| 自定义端点 | `POST <自定义 baseURL>/chat/completions` | 本地添加的第三方端点直连，显示名与模型 ID 分开配置 |
+ 
+-鉴权统一为 `Authorization: Bearer <key>`。每个对话持有独立 `sessionKey` 与独立模型，切换模型不影响其他对话。
++鉴权统一为 `Authorization: Bearer <key>`。每个对话持有独立模型；`X-Hermes-Session-Key` 由“对话 id + 模型 id”共同派生，切换模型即换一个服务端会话（切回原模型会接回原会话），因此不会出现换模型后网关仍按旧模型继续的情况。
+ 
+ ---
+ 
+@@ -90,6 +90,8 @@
+ 
+ 依赖：macOS + Xcode 15 及以上、XcodeGen（`brew install xcodegen`）。
+ 
++> 1.3 源码包未附带预构建 IPA：1.2 的 `dist/HermesPanel-unsigned.ipa` 是改造前的产物，为避免误装已移除，请按下方命令自行构建。
++
+ ```bash
+ xcodegen generate
+ xcodebuild -project HermesPanel.xcodeproj -scheme HermesPanel \
+@@ -105,7 +107,7 @@
+ zip -r HermesPanel-unsigned.ipa Payload
+ ```
+ 
+-`dist/` 里的 IPA 就是上述流程产物，未签名，必须自行签名后才能安装。
++构建产物未签名，必须自行签名后才能安装。
+ 
+ ---
+ 

@@ -136,7 +136,9 @@ final class HermesClient {
         }
     }
 
-    /// Validates a gateway URL/key pair and returns one entry per configured provider.
+    /// Validates a gateway URL/key pair and returns every model each provider
+    /// offers, so the picker can actually switch between them instead of being
+    /// locked to a single hard-coded name per provider.
     func fetchModelOptions(base: String, token: String) async throws -> [ModelEntry] {
         guard let url = Self.endpointURL(base: base, path: "/api/model/options") else {
             throw HermesError.badURL
@@ -150,12 +152,29 @@ final class HermesClient {
         let decoded = try decode(ModelOptionsResponse.self, from: data)
         let current = decoded.providers.filter { $0.isCurrent ?? false }
         let rest = decoded.providers.filter { !($0.isCurrent ?? false) }
-        return (current + rest).compactMap { provider -> ModelEntry? in
-            let models = (provider.models ?? []).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-            guard let first = models.first else { return nil }
-            let chosen = models.first { ModelDisplay.pretty($0) == "DeepSeek V4.1" } ?? first
-            return .seeded(provider: provider.slug, model: chosen, displayName: ModelDisplay.pretty(chosen))
+
+        var seen = Set<String>()
+        var entries: [ModelEntry] = []
+        for provider in (current + rest) {
+            let names = (provider.models ?? [])
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            guard !names.isEmpty else { continue }
+
+            // Default pick first, but keep the rest reachable.
+            let preferred = names.filter { ModelDisplay.pretty($0) == "DeepSeek V4.1" }
+            let ordered = preferred + names.filter { !preferred.contains($0) }
+
+            for name in ordered {
+                let entry = ModelEntry.seeded(provider: provider.slug,
+                                              model: name,
+                                              displayName: ModelDisplay.pretty(name))
+                if seen.insert(entry.id).inserted {
+                    entries.append(entry)
+                }
+            }
         }
+        return entries
     }
 
     /// Cheap reachability/auth check for the server settings screen.

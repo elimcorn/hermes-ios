@@ -2,7 +2,7 @@ import Foundation
 import Security
 
 enum Keychain {
-    private static let service = "com.trainstone.hermespanel"
+    private static let service = "com.example.hermespanel"
 
     @discardableResult
     static func set(_ value: String, account: String) -> Bool {

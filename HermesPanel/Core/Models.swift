@@ -12,6 +12,11 @@ struct ModelEntry: Identifiable, Codable, Hashable {
     var isCustom: Bool { baseURL != nil }
     var label: String { "\(provider) / \(displayName)" }
 
+    /// What the picker shows as the second line.
+    var subtitle: String {
+        isCustom ? "自定义 · \(model)" : "\(provider) · \(model)"
+    }
+
     static func seeded(provider: String, model: String, displayName: String) -> ModelEntry {
         ModelEntry(id: "\(provider)|\(model)",
                    provider: provider,
@@ -61,9 +66,29 @@ struct Conversation: Identifiable, Codable, Hashable {
     var promptTokens: Int = 0
     var completionTokens: Int = 0
 
-    var sessionKey: String { "hermespanel-\(id)" }
     var usedTokens: Int { promptTokens + completionTokens }
     var badge: String { String(title.prefix(2)) }
+
+    /// Gateway session key. It is scoped to the model as well as the conversation,
+    /// so switching model starts a session the gateway cannot confuse with the
+    /// previous model's state; switching back deterministically resumes the old one.
+    func sessionKey(for modelID: String?) -> String {
+        let base = "hermespanel-\(id)"
+        guard let modelID, !modelID.isEmpty else { return base }
+        return base + "-" + Self.sessionTag(modelID)
+    }
+
+    /// Readable prefix plus a short FNV-1a hash, so long provider ids stay bounded
+    /// and two near-identical ids cannot collapse into the same key.
+    static func sessionTag(_ modelID: String) -> String {
+        let canon = modelID.lowercased().filter { $0.isLetter || $0.isNumber }
+        let short = canon.count > 16 ? String(canon.prefix(16)) : canon
+        var hash: UInt32 = 2_166_136_261
+        for byte in modelID.utf8 {
+            hash = (hash ^ UInt32(byte)) &* 16_777_619
+        }
+        return short + "-" + String(hash % 0x1_0000, radix: 16)
+    }
 }
 
 struct ModelHealth: Codable, Hashable {
@@ -102,6 +127,7 @@ enum ModelDisplay {
         "deepseekv41pro": "DeepSeek V4.1 Pro",
         "deepseekv4pro": "DeepSeek V4 Pro",
         "deepseekv4flash": "DeepSeek V4 Flash",
+        "deepseekv4": "DeepSeek V4",
         "gpt6luna": "GPT-6 Luna",
         "gpt6astra": "GPT-6 Astra",
         "glm53flash": "GLM-5.3 Flash",
@@ -111,6 +137,9 @@ enum ModelDisplay {
         "gemini4neon": "Gemini 4 Neon",
         "gemini4argon": "Gemini 4 Argon"
     ]
+
+    /// Longest first: "deepseekv41pro" must not be swallowed by "deepseekv41".
+    private static let knownKeys: [String] = known.keys.sorted { $0.count > $1.count }
 
     /// "deepseek-v4-1-flash-1017" -> "deepseekv41flash1017"
     static func canonical(_ raw: String) -> String {
@@ -128,7 +157,9 @@ enum ModelDisplay {
         }
         let canon = canonical(text)
         if let exact = known[canon] { return exact }
-        for (key, value) in known where canon.hasPrefix(key) { return value }
+        for key in knownKeys where canon.hasPrefix(key) {
+            if let value = known[key] { return value }
+        }
 
         let parts = text.split(whereSeparator: { $0 == "-" || $0 == "_" })
         guard !parts.isEmpty else { return text }
@@ -137,5 +168,29 @@ enum ModelDisplay {
             guard let first = word.first else { return word }
             return String(first).uppercased() + word.dropFirst()
         }.joined(separator: " ")
+    }
+}
+
+/// Ordered list of models to try for one turn: the selected one first, then the
+/// rest of the list in user-defined order, skipping providers known to be down.
+enum ModelChain {
+    static let attempts = 3
+
+    static func ordered(_ models: [ModelEntry],
+                        current: ModelEntry?,
+                        isUnavailable: (ModelEntry) -> Bool,
+                        limit: Int = ModelChain.attempts) -> [ModelEntry] {
+        guard !models.isEmpty else { return [] }
+        let start: Int
+        if let current, let index = models.firstIndex(where: { $0.id == current.id }) {
+            start = index
+        } else {
+            start = 0
+        }
+        let rotated = Array(models[start...]) + Array(models[..<start])
+        let healthy = rotated.filter { !isUnavailable($0) }
+        // If nothing looks healthy, still try in order so the real error surfaces.
+        let usable = healthy.isEmpty ? rotated : healthy
+        return Array(usable.prefix(max(limit, 1)))
     }
 }

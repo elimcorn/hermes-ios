@@ -26,6 +26,10 @@ final class ContextLimitsTests: XCTestCase {
     func testUnknownModelFallsBack() {
         XCTAssertEqual(ContextLimits.limit(forModel: "some-local-model"), ContextLimits.fallback)
     }
+
+    func testShortLimitText() {
+        XCTAssertEqual(ContextLimits.limitText(forModel: "deepseek-v4-1-flash-1017"), "上下文 1,048k")
+    }
 }
 
 final class ModelDisplayTests: XCTestCase {
@@ -42,6 +46,78 @@ final class ModelDisplayTests: XCTestCase {
 
     func testBadgeUsesTwoCharacters() {
         XCTAssertEqual(Conversation(title: "新对话").badge, "新对")
+    }
+
+    func testProSuffixIsNotSwallowedByBaseName() {
+        XCTAssertEqual(ModelDisplay.pretty("deepseek-v4-1-pro"), "DeepSeek V4.1 Pro")
+        XCTAssertEqual(ModelDisplay.pretty("deepseek-v4-pro-1024"), "DeepSeek V4 Pro")
+        XCTAssertEqual(ModelDisplay.pretty("glm-5.3-flash"), "GLM-5.3 Flash")
+    }
+}
+
+final class SessionKeyTests: XCTestCase {
+    func testSameModelResumesSameSession() {
+        let conversation = Conversation()
+        XCTAssertEqual(conversation.sessionKey(for: "alpha|m1"),
+                       conversation.sessionKey(for: "alpha|m1"))
+    }
+
+    func testSwitchingModelStartsNewSession() {
+        let conversation = Conversation()
+        XCTAssertNotEqual(conversation.sessionKey(for: "alpha|m1"),
+                          conversation.sessionKey(for: "beta|m1"))
+        XCTAssertNotEqual(conversation.sessionKey(for: "alpha|m1"),
+                          conversation.sessionKey(for: "alpha|m2"))
+    }
+
+    func testMissingModelKeepsLegacyKey() {
+        let conversation = Conversation()
+        XCTAssertEqual(conversation.sessionKey(for: nil), "hermespanel-\(conversation.id)")
+        XCTAssertEqual(conversation.sessionKey(for: ""), "hermespanel-\(conversation.id)")
+    }
+
+    func testDifferentConversationsDoNotCollide() {
+        XCTAssertNotEqual(Conversation().sessionKey(for: "alpha|m1"),
+                          Conversation().sessionKey(for: "alpha|m1"))
+    }
+
+    func testTagStaysBoundedForLongIds() {
+        let tag = Conversation.sessionTag(String(repeating: "a", count: 80))
+        XCTAssertLessThanOrEqual(tag.count, 21)
+    }
+}
+
+final class ModelChainTests: XCTestCase {
+    private func entry(_ provider: String) -> ModelEntry {
+        .seeded(provider: provider, model: "m-\(provider)", displayName: provider)
+    }
+
+    func testSelectedModelGoesFirstThenRotation() {
+        let models = [entry("a"), entry("b"), entry("c"), entry("d")]
+        let chain = ModelChain.ordered(models, current: models[2], isUnavailable: { _ in false })
+        XCTAssertEqual(chain.map { $0.provider }, ["c", "d", "a"])
+    }
+
+    func testUnavailableModelsAreSkipped() {
+        let models = [entry("a"), entry("b"), entry("c")]
+        let chain = ModelChain.ordered(models, current: models[0], isUnavailable: { $0.provider == "a" })
+        XCTAssertEqual(chain.map { $0.provider }, ["b", "c"])
+    }
+
+    func testFallsBackToFullRotationWhenNothingIsHealthy() {
+        let models = [entry("a"), entry("b")]
+        let chain = ModelChain.ordered(models, current: models[1], isUnavailable: { _ in true })
+        XCTAssertEqual(chain.map { $0.provider }, ["b", "a"])
+    }
+
+    func testUnknownCurrentStartsFromTop() {
+        let models = [entry("a"), entry("b")]
+        let chain = ModelChain.ordered(models, current: nil, isUnavailable: { _ in false })
+        XCTAssertEqual(chain.map { $0.provider }, ["a", "b"])
+    }
+
+    func testEmptyList() {
+        XCTAssertTrue(ModelChain.ordered([], current: nil, isUnavailable: { _ in false }).isEmpty)
     }
 }
 

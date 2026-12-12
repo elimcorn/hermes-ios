@@ -14,6 +14,7 @@ final class AppStore: ObservableObject {
     @Published var notice: String?
     @Published private(set) var appearance: AppAppearance = .system
     @Published private(set) var modelHealth: [String: ModelHealth] = [:]
+    @Published private(set) var defaultModelID: String?
 
     var preferredScheme: ColorScheme? {
         switch appearance {
@@ -32,7 +33,6 @@ final class AppStore: ObservableObject {
     private var tasks: [String: Task<Void, Never>] = [:]
     private var lastActivity: [String: Date] = [:]
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
-    private var didSeed = false
 
     private static let serverTokenAccount = "hermes.server.token"
 
@@ -41,9 +41,9 @@ final class AppStore: ObservableObject {
         var models: [ModelEntry]
         var serverURL: String
         var selectedID: String?
-        var didSeed: Bool
         var appearance: String?
         var modelHealth: [String: ModelHealth]?
+        var defaultModelID: String?
     }
 
     static var isDemoMode: Bool {
@@ -86,6 +86,15 @@ final class AppStore: ObservableObject {
         conversations.filter { $0.archived }.sorted { $0.updatedAt > $1.updatedAt }
     }
 
+    /// The model new conversations start with; falls back to the first entry when
+    /// the saved default was deleted.
+    var effectiveDefaultModel: ModelEntry? {
+        if let id = defaultModelID, let match = models.first(where: { $0.id == id }) {
+            return match
+        }
+        return models.first
+    }
+
     func isStreaming(_ conversationID: String) -> Bool {
         streaming.contains(conversationID)
     }
@@ -94,7 +103,7 @@ final class AppStore: ObservableObject {
         if let id = conversation.modelID, let match = models.first(where: { $0.id == id }) {
             return match
         }
-        return models.first
+        return effectiveDefaultModel
     }
 
     // MARK: - Connection
@@ -114,10 +123,7 @@ final class AppStore: ObservableObject {
             }
             serverURL = address
             hasToken = true
-            if models.isEmpty {
-                models = entries
-                didSeed = true
-            }
+            applyGatewayEntries(entries)
             if conversations.isEmpty {
                 startNewConversation()
             } else if selectedID == nil {
@@ -136,6 +142,26 @@ final class AppStore: ObservableObject {
         } catch {
             return try await client.fetchModels(base: base, token: token)
         }
+    }
+
+    /// Reconnecting must not keep the previous server's providers around, and must
+    /// never throw away locally added endpoints.
+    private func applyGatewayEntries(_ entries: [ModelEntry]) {
+        let custom = models.filter { $0.isCustom }
+        models = entries + custom
+        let valid = Set(models.map { $0.id })
+        for index in conversations.indices {
+            if let id = conversations[index].modelID, !valid.contains(id) {
+                conversations[index].modelID = nil
+            }
+        }
+        if let id = defaultModelID, !valid.contains(id) {
+            defaultModelID = models.first?.id
+        }
+        if defaultModelID == nil {
+            defaultModelID = models.first?.id
+        }
+        modelHealth = modelHealth.filter { valid.contains($0.key) }
     }
 
     func testConnection(urlString: String, token: String) async -> String {
@@ -162,7 +188,7 @@ final class AppStore: ObservableObject {
 
     @discardableResult
     func startNewConversation() -> Conversation {
-        let conversation = Conversation(modelID: models.first?.id)
+        let conversation = Conversation(modelID: effectiveDefaultModel?.id)
         conversations.insert(conversation, at: 0)
         selectedID = conversation.id
         persist()
@@ -206,47 +232,105 @@ final class AppStore: ObservableObject {
         persist()
     }
 
+    /// Switching the model is a per-conversation action: it never touches other
+    /// conversations, and it never interrupts the turn that is already streaming.
     func setModel(_ entry: ModelEntry, for conversationID: String) {
         guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        guard conversations[index].modelID != entry.id else { return }
         conversations[index].modelID = entry.id
+        persist()
+    }
+
+    func setDefaultModel(_ entry: ModelEntry) {
+        defaultModelID = entry.id
+        persist()
+    }
+
+    func moveModelToTop(_ entry: ModelEntry) {
+        guard let index = models.firstIndex(where: { $0.id == entry.id }), index > 0 else { return }
+        let item = models.remove(at: index)
+        models.insert(item, at: 0)
         persist()
     }
 
     // MARK: - Model management
 
-    func addCustomModel(name: String, baseURL: String, key: String) -> String? {
+    func addCustomModel(name: String, modelID: String, baseURL: String, key: String) -> String? {
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         let address = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let secret = key.trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard HermesClient.chatURL(base: address) != nil else { return "API 地址格式不正确" }
         guard !secret.isEmpty else { return "请填写 Key" }
 
+        // The model id is what the endpoint is asked for; the name is only a label.
+        let finalModel = model.isEmpty ? (title.isEmpty ? "default" : title) : model
+        let provider = title.isEmpty ? finalModel : title
+        let display = title.isEmpty ? ModelDisplay.pretty(finalModel) : ModelDisplay.pretty(title)
+
         let account = "custom.\(UUID().uuidString)"
         guard Keychain.set(secret, account: account) else { return "无法保存 Key" }
 
-        // Empty name falls back to a default entry the endpoint will accept.
-        let provider = title.isEmpty ? "自定义" : title
-        let modelName = title.isEmpty ? "default" : title
-        let display = title.isEmpty ? "Default" : ModelDisplay.pretty(title)
-
         let entry = ModelEntry(id: "custom|\(UUID().uuidString)",
                                provider: provider,
-                               model: modelName,
+                               model: finalModel,
                                displayName: display,
                                baseURL: address,
                                keychainAccount: account)
         models.append(entry)
+        if models.count == 1 {
+            defaultModelID = entry.id
+        }
+        persist()
+        return nil
+    }
+
+    func updateCustomModel(_ entry: ModelEntry,
+                           name: String,
+                           modelID: String,
+                           baseURL: String,
+                           key: String) -> String? {
+        guard entry.isCustom else { return "服务器下发的模型由网关管理，不能编辑" }
+        guard let index = models.firstIndex(where: { $0.id == entry.id }) else { return "这个模型已经不存在" }
+
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let address = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard HermesClient.chatURL(base: address) != nil else { return "API 地址格式不正确" }
+
+        let secret = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        var account = entry.keychainAccount
+        if !secret.isEmpty {
+            let target = account ?? "custom.\(UUID().uuidString)"
+            guard Keychain.set(secret, account: target) else { return "无法保存 Key" }
+            account = target
+        }
+
+        let finalModel = model.isEmpty ? entry.model : model
+        models[index].provider = title.isEmpty ? entry.provider : title
+        models[index].model = finalModel
+        models[index].displayName = title.isEmpty ? entry.displayName : ModelDisplay.pretty(title)
+        models[index].baseURL = address
+        models[index].keychainAccount = account
         persist()
         return nil
     }
 
     func deleteModel(_ entry: ModelEntry) {
-        models.removeAll { $0.id == entry.id }
-        if let account = entry.keychainAccount { Keychain.delete(account: account) }
-        let fallback = models.first?.id
+        // A turn still running on this model has to stop instead of failing later.
         for index in conversations.indices where conversations[index].modelID == entry.id {
-            conversations[index].modelID = fallback
+            let id = conversations[index].id
+            conversations[index].modelID = nil
+            cancelStream(id)
+        }
+
+        models.removeAll { $0.id == entry.id }
+        modelHealth[entry.id] = nil
+        if let account = entry.keychainAccount { Keychain.delete(account: account) }
+
+        if defaultModelID == entry.id {
+            defaultModelID = models.first?.id
         }
         persist()
     }
@@ -293,14 +377,12 @@ final class AppStore: ObservableObject {
         guard let index = conversations.firstIndex(where: { $0.id == conversationID }),
               !streaming.contains(conversationID) else { return }
 
-        if let entry = model(for: conversations[index]), isUnavailable(entry),
-           let healthy = models.first(where: { !isUnavailable($0) }) {
-            conversations[index].modelID = healthy.id
-            notice = "\(entry.provider) \(health(for: entry)?.label ?? "不可用")，已改用 \(healthy.label)"
-            persist()
-        }
-
-        let chain = modelChain(for: conversations[index])
+        let selected = model(for: conversations[index])
+        let chain = ModelChain.ordered(models,
+                                       current: selected,
+                                       isUnavailable: { [weak self] entry in
+                                           self?.isUnavailable(entry) ?? false
+                                       })
         guard let first = chain.first else {
             lastError = "尚未配置可用模型"
             persist()
@@ -317,6 +399,12 @@ final class AppStore: ObservableObject {
             lastError = first.isCustom ? "该模型的 Key 已丢失，请重新添加" : "尚未连接 Hermes 服务器"
             persist()
             return
+        }
+
+        // The selection itself is never mutated by a failover; the user keeps the
+        // model they picked and only sees "本次顺延" plus the served model per bubble.
+        if let selected, first.id != selected.id {
+            notice = "\(selected.displayName) 暂不可用，本次改用 \(first.displayName)"
         }
 
         let history = payloadMessages(conversations[index].messages)
@@ -380,7 +468,7 @@ final class AppStore: ObservableObject {
 
                 if answered != nil || Task.isCancelled { break }
                 if failedHere, position < candidates.count - 1 {
-                    self.notice = "\(candidate.entry.provider) 不可用，本次改用 \(candidates[position + 1].entry.label)"
+                    self.notice = "\(candidate.entry.displayName) 不可用，本次改用 \(candidates[position + 1].entry.displayName)"
                     continue
                 }
                 break
@@ -394,6 +482,15 @@ final class AppStore: ObservableObject {
     }
 
     // MARK: - Model health
+
+    /// Remembers which model actually answered the last turn, so the picker can
+    /// show what is being used right now.
+    func lastServedModel(for conversation: Conversation) -> ModelEntry? {
+        guard let name = conversation.messages.last(where: { $0.role == .assistant })?.servedModel else {
+            return nil
+        }
+        return models.first { $0.model == name || ModelDisplay.pretty($0.model) == ModelDisplay.pretty(name) }
+    }
 
     func health(for entry: ModelEntry) -> ModelHealth? {
         guard let health = modelHealth[entry.id] else { return nil }
@@ -420,11 +517,13 @@ final class AppStore: ObservableObject {
 
     private static func classify(_ message: String) -> (String, TimeInterval) {
         let text = message.lowercased()
-        if text.contains("429") || text.contains("at capacity")
+        if text.contains("429") || text.contains("at capacity") || text.contains("rate limit")
             || text.contains("usage is used up") || text.contains("额度") {
             return ("limited", 600)
         }
-        if text.contains("not logged") || text.contains("401") || text.contains("auth") {
+        // Only real auth failures; a bare "auth" substring also matches "author".
+        if text.contains("401") || text.contains("unauthorized") || text.contains("invalid_api_key")
+            || text.contains("invalid api key") || text.contains("not logged") {
             return ("unauth", 3600)
         }
         return ("failed", 300)
@@ -439,13 +538,18 @@ final class AppStore: ObservableObject {
         }
     }
 
-    /// Retry the failed turn on the first model that is not known to be rate-limited.
+    /// Retry the failed turn on the next model that is not known to be down.
     func retryWithAvailableModel(_ conversationID: String) {
         guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
         let current = model(for: conversations[index])
-        if let healthy = models.first(where: { $0.id != current?.id && !isUnavailable($0) }) {
-            conversations[index].modelID = healthy.id
-            notice = "已改用 \(healthy.label)"
+        let chain = ModelChain.ordered(models,
+                                       current: current,
+                                       isUnavailable: { [weak self] entry in
+                                           self?.isUnavailable(entry) ?? false
+                                       })
+        if let next = chain.first(where: { $0.id != current?.id }) ?? chain.first {
+            conversations[index].modelID = next.id
+            notice = "已改用 \(next.displayName)"
             persist()
         }
         retry(conversationID)
@@ -456,17 +560,6 @@ final class AppStore: ObservableObject {
         let message = (error as? HermesError)?.message ?? error.localizedDescription
         return message.contains("-1005") || message.contains("-1001")
             || message.contains("连接中断") || message.contains("请求超时")
-    }
-
-    /// Selected model first, then the rest of the list in order ("顺延"). Three tries max.
-    private func modelChain(for conversation: Conversation) -> [ModelEntry] {
-        guard !models.isEmpty else { return [] }
-        guard let current = model(for: conversation),
-              let index = models.firstIndex(where: { $0.id == current.id }) else {
-            return Array(models.prefix(3))
-        }
-        let ordered = Array(models[index...]) + Array(models[..<index])
-        return Array(ordered.prefix(3))
     }
 
     // MARK: - App lifecycle
@@ -585,12 +678,14 @@ final class AppStore: ObservableObject {
                   let token = Keychain.value(account: account),
                   let url = HermesClient.chatURL(base: base) else { return nil }
             return ChatEndpoint(url: url, token: token, provider: nil,
-                                model: entry.model, sessionKey: conversation.sessionKey)
+                                model: entry.model,
+                                sessionKey: conversation.sessionKey(for: entry.id))
         }
         guard let token = Keychain.value(account: Self.serverTokenAccount),
               let url = HermesClient.chatURL(base: serverURL) else { return nil }
         return ChatEndpoint(url: url, token: token, provider: entry.provider,
-                            model: entry.model, sessionKey: conversation.sessionKey)
+                            model: entry.model,
+                            sessionKey: conversation.sessionKey(for: entry.id))
     }
 
     private func payloadMessages(_ messages: [ChatMessage]) -> [[String: Any]] {
@@ -639,6 +734,7 @@ final class AppStore: ObservableObject {
             .seeded(provider: "gamma", model: "DeepSeek-V4.1-Flash", displayName: "DeepSeek V4.1"),
             .seeded(provider: "delta", model: "DeepSeek-V4.1-Flash", displayName: "DeepSeek V4.1")
         ]
+        defaultModelID = models.first?.id
         serverURL = "https://api.example.com:8443"
         hasToken = true
 
@@ -675,9 +771,9 @@ final class AppStore: ObservableObject {
                                    models: models,
                                    serverURL: serverURL,
                                    selectedID: selectedID,
-                                   didSeed: didSeed,
                                    appearance: appearance.rawValue,
-                                   modelHealth: modelHealth)
+                                   modelHealth: modelHealth,
+                                   defaultModelID: defaultModelID)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(state) else { return }
@@ -702,9 +798,9 @@ final class AppStore: ObservableObject {
         models = state.models
         serverURL = state.serverURL
         selectedID = state.selectedID
-        didSeed = state.didSeed
         appearance = AppAppearance(rawValue: state.appearance ?? "system") ?? .system
         modelHealth = state.modelHealth ?? [:]
+        defaultModelID = state.defaultModelID
         hasToken = Keychain.value(account: Self.serverTokenAccount) != nil
     }
 }

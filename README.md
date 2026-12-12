@@ -12,7 +12,7 @@
 
 首次启动填写 Hermes API 地址（如 `https://api.example.com:8443`）与访问密钥；密钥只写入系统钥匙串，对话与设置存于 Application Support（已排除 iCloud/iTunes 备份）。
 
-模型列表来自网关 `/api/model/options`（每个提供方一行，优先取 DeepSeek V4.1），"添加新模型"为本地自定义端点，直接调用其 `/chat/completions`。
+模型列表来自网关 `/api/model/options`（列出每个提供方的全部模型，DeepSeek V4.1 排最前），"添加新模型"为本地自定义端点，直接调用其 `/chat/completions`，显示名与模型 ID 可分别填写。
 
 聊天走 `POST /v1/chat/completions`，`stream: true`，带 `provider` / `model` 与 `X-Hermes-Session-Key`；每个对话独立 session key、独立模型。
 

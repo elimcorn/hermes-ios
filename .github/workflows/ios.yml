@@ -135,36 +135,36 @@ jobs:
           xcrun simctl bootstatus "$DEVICE" -b
           APP=build/Build/Products/Debug-iphonesimulator/HermesPanel.app
           xcrun simctl install "$DEVICE" "$APP"
-          xcrun simctl launch "$DEVICE" com.trainstone.hermespanel -uiDemo 1
+          xcrun simctl launch "$DEVICE" com.example.hermespanel -uiDemo 1
           sleep 6
           xcrun simctl io "$DEVICE" screenshot main.png
-          xcrun simctl terminate "$DEVICE" com.trainstone.hermespanel
-          xcrun simctl launch "$DEVICE" com.trainstone.hermespanel -uiDemo 1 -uiDemoPicker 1
+          xcrun simctl terminate "$DEVICE" com.example.hermespanel
+          xcrun simctl launch "$DEVICE" com.example.hermespanel -uiDemo 1 -uiDemoPicker 1
           sleep 5
           xcrun simctl io "$DEVICE" screenshot model-picker.png
-          xcrun simctl terminate "$DEVICE" com.trainstone.hermespanel
-          xcrun simctl launch "$DEVICE" com.trainstone.hermespanel -uiDemo 1 -uiDemoSettings 1
+          xcrun simctl terminate "$DEVICE" com.example.hermespanel
+          xcrun simctl launch "$DEVICE" com.example.hermespanel -uiDemo 1 -uiDemoSettings 1
           sleep 5
           xcrun simctl io "$DEVICE" screenshot settings.png
-          xcrun simctl terminate "$DEVICE" com.trainstone.hermespanel
-          xcrun simctl launch "$DEVICE" com.trainstone.hermespanel -uiDemo 1 -uiDemoMenu 1
+          xcrun simctl terminate "$DEVICE" com.example.hermespanel
+          xcrun simctl launch "$DEVICE" com.example.hermespanel -uiDemo 1 -uiDemoMenu 1
           sleep 5
           xcrun simctl io "$DEVICE" screenshot menu.png
-          xcrun simctl terminate "$DEVICE" com.trainstone.hermespanel
-          xcrun simctl launch "$DEVICE" com.trainstone.hermespanel -uiDemo 1 -uiDemoSettings 1 -uiDemoArchive 1
+          xcrun simctl terminate "$DEVICE" com.example.hermespanel
+          xcrun simctl launch "$DEVICE" com.example.hermespanel -uiDemo 1 -uiDemoSettings 1 -uiDemoArchive 1
           sleep 5
           xcrun simctl io "$DEVICE" screenshot archive.png
-          xcrun simctl terminate "$DEVICE" com.trainstone.hermespanel
-          xcrun simctl launch "$DEVICE" com.trainstone.hermespanel -uiDemo 1 -uiDemoSettings 1 -uiDemoModels 1
+          xcrun simctl terminate "$DEVICE" com.example.hermespanel
+          xcrun simctl launch "$DEVICE" com.example.hermespanel -uiDemo 1 -uiDemoSettings 1 -uiDemoModels 1
           sleep 5
           xcrun simctl io "$DEVICE" screenshot model-management.png
-          xcrun simctl terminate "$DEVICE" com.trainstone.hermespanel
+          xcrun simctl terminate "$DEVICE" com.example.hermespanel
           xcrun simctl ui "$DEVICE" appearance light
-          xcrun simctl launch "$DEVICE" com.trainstone.hermespanel -uiDemo 1
+          xcrun simctl launch "$DEVICE" com.example.hermespanel -uiDemo 1
           sleep 5
           xcrun simctl io "$DEVICE" screenshot main-light.png
-          xcrun simctl terminate "$DEVICE" com.trainstone.hermespanel
-          xcrun simctl launch "$DEVICE" com.trainstone.hermespanel -uiDemo 1 -uiDemoSettings 1
+          xcrun simctl terminate "$DEVICE" com.example.hermespanel
+          xcrun simctl launch "$DEVICE" com.example.hermespanel -uiDemo 1 -uiDemoSettings 1
           sleep 5
           xcrun simctl io "$DEVICE" screenshot settings-light.png
           xcrun simctl ui "$DEVICE" appearance dark || true

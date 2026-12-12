@@ -15,6 +15,11 @@ enum ContextLimits {
         return fallback
     }
 
+    /// "上下文 1,048k" — the short form used in the model picker rows.
+    static func limitText(forModel model: String) -> String {
+        "上下文 " + kValue(limit(forModel: model))
+    }
+
     /// "上下文 12.4k / 1,048k · 1.2%"
     static func usageText(used: Int, limit: Int) -> String {
         let safeLimit = max(limit, 1)

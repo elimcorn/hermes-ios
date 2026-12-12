@@ -63,6 +63,9 @@ struct SettingsView: View {
                     navRow(title: "模型管理",
                            detail: "\(store.models.count)") { route = .models }
 
+                    navRow(title: "默认模型",
+                           detail: store.effectiveDefaultModel?.displayName ?? "未设置") { route = .models }
+
                     SectionTitle("归档")
                         .padding(.top, 10)
 

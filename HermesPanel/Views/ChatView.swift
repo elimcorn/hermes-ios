@@ -11,6 +11,7 @@ struct ChatView: View {
     @State private var draft = ""
     @FocusState private var inputFocused: Bool
     @State private var showModelPicker = ProcessInfo.processInfo.arguments.contains("-uiDemoPicker")
+    @State private var modelQuery = ""
     @State private var pending: [ChatAttachment] = []
     @State private var photoItem: PhotosPickerItem?
     @State private var showPhotoPicker = false
@@ -23,7 +24,7 @@ struct ChatView: View {
 
     private var activeModel: ModelEntry? {
         if let conversation { return store.model(for: conversation) }
-        return store.models.first
+        return store.effectiveDefaultModel
     }
 
     private var isStreaming: Bool {
@@ -35,16 +36,38 @@ struct ChatView: View {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pending.isEmpty
     }
 
-    /// Healthy models first so a rate-limited provider is not the default pick.
-    private var pickerModels: [ModelEntry] {
-        let healthy = store.models.filter { !store.isUnavailable($0) }
-        let unhealthy = store.models.filter { store.isUnavailable($0) }
-        return healthy + unhealthy
+    /// Picker rows: the list keeps the user's order so the "顺延" priority is visible.
+    private var filteredModels: [ModelEntry] {
+        let query = modelQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return store.models }
+        return store.models.filter {
+            $0.provider.localizedCaseInsensitiveContains(query)
+                || $0.displayName.localizedCaseInsensitiveContains(query)
+                || $0.model.localizedCaseInsensitiveContains(query)
+        }
     }
 
+    private var modelGroups: [ModelGroup] {
+        var order: [String] = []
+        var buckets: [String: [ModelEntry]] = [:]
+        for entry in filteredModels {
+            if buckets[entry.provider] == nil { order.append(entry.provider) }
+            buckets[entry.provider, default: []].append(entry)
+        }
+        return order.map { provider in
+            ModelGroup(id: provider, entries: buckets[provider] ?? [])
+        }
+    }
+
+    private var pillTitle: String {
+        guard let name = activeModel?.displayName, !name.isEmpty else { return "模型" }
+        return name.count > 11 ? String(name.prefix(11)) + "…" : name
+    }
+
+    /// Provider plus usage, because several providers can share a display name.
     private var subtitleLine: String {
         guard let activeModel else { return usageLine }
-        return "\(activeModel.displayName) · \(usageLine)"
+        return "\(activeModel.provider) · \(usageLine)"
     }
 
     private var usageLine: String {
@@ -69,6 +92,7 @@ struct ChatView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) { inputBar }
         .photosPicker(isPresented: $showPhotoPicker, selection: $photoItem, matching: .images)
         .onChange(of: photoItem) { _, item in loadPhoto(item) }
+        .onChange(of: conversation?.id) { _, _ in closeModelPicker() }
         .fileImporter(isPresented: $showFilePicker,
                       allowedContentTypes: [.data, .text, .image],
                       allowsMultipleSelection: true) { result in
@@ -218,7 +242,7 @@ struct ChatView: View {
             .simultaneousGesture(
                 TapGesture().onEnded {
                     inputFocused = false
-                    showModelPicker = false
+                    closeModelPicker()
                 }
             )
             .onTapGesture { inputFocused = false }
@@ -313,18 +337,21 @@ struct ChatView: View {
 
                 Button {
                     UISelectionFeedbackGenerator().selectionChanged()
-                    showModelPicker.toggle()
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showModelPicker.toggle()
+                    }
                 } label: {
                     HStack(spacing: 3) {
-                        Text(activeModel?.provider ?? "模型")
-                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(pillTitle)
+                            .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(Theme.textPrimary)
                             .lineLimit(1)
                         Image(systemName: showModelPicker ? "chevron.down" : "chevron.up")
                             .font(.system(size: 7, weight: .bold))
                             .foregroundStyle(Theme.textSecondary)
                     }
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 8)
                     .background(Capsule().fill(Theme.inputBG))
                     .overlay(Capsule().stroke(Theme.stroke.opacity(0.06), lineWidth: 1))
@@ -384,50 +411,31 @@ struct ChatView: View {
 
     private var modelPicker: some View {
         VStack(spacing: 0) {
-            Text("选择模型")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Theme.textSecondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 14)
-                .padding(.top, 12)
-                .padding(.bottom, 6)
+            searchField
+            Rectangle().fill(Theme.hairline).frame(height: 1)
 
             ScrollView {
-                VStack(spacing: 0) {
-                    ForEach(pickerModels) { entry in
-                        Button {
-                            if let conversation {
-                                store.setModel(entry, for: conversation.id)
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if modelGroups.isEmpty {
+                        Text(store.models.isEmpty ? "还没有可用模型" : "没有匹配的模型")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.textSecondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 18)
+                    } else {
+                        ForEach(modelGroups) { group in
+                            groupHeader(group)
+                            ForEach(group.entries) { entry in
+                                modelRow(entry)
                             }
-                            showModelPicker = false
-                        } label: {
-                            HStack(spacing: 8) {
-                                Text(entry.label)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(Theme.textPrimary)
-                                    .lineLimit(1)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                if let health = store.health(for: entry), health.state != "ok" {
-                                    Text(health.label)
-                                        .font(.system(size: 9))
-                                        .foregroundStyle(store.isUnavailable(entry) ? Theme.danger : Theme.textSecondary)
-                                }
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(Theme.accent)
-                                    .opacity(entry.id == activeModel?.id ? 1 : 0)
-                            }
-                            .padding(.horizontal, 14)
-                            .frame(height: 34)
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("model.row.\(entry.id)")
                     }
                 }
-                .padding(.bottom, 8)
+                .padding(.bottom, 6)
             }
-            .frame(maxHeight: min(CGFloat(store.models.count) * 34 + 8, 260))
+            .frame(maxHeight: 300)
+
+            pickerFooter
         }
         .frame(maxWidth: .infinity)
         .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Theme.card))
@@ -439,7 +447,130 @@ struct ChatView: View {
         .padding(.horizontal, 10)
     }
 
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Theme.textSecondary)
+            TextField("搜索模型", text: $modelQuery)
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.textPrimary)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+            if !modelQuery.isEmpty {
+                Button {
+                    modelQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 34)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.inputBG))
+        .padding(.horizontal, 10)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+    }
+
+    private func groupHeader(_ group: ModelGroup) -> some View {
+        HStack(spacing: 6) {
+            Text(group.id)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(1)
+            Text("\(group.entries.count)")
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(Theme.textSecondary.opacity(0.7))
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 3)
+    }
+
+    private func modelRow(_ entry: ModelEntry) -> some View {
+        Button {
+            if let conversation {
+                store.setModel(entry, for: conversation.id)
+            }
+            closeModelPicker()
+        } label: {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.displayName)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    Text("\(entry.model) · \(ContextLimits.limitText(forModel: entry.model))")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if store.effectiveDefaultModel?.id == entry.id {
+                    Text("默认")
+                        .font(.system(size: 9))
+                        .foregroundStyle(Theme.accent)
+                }
+
+                if let health = store.health(for: entry) {
+                    Text(health.label)
+                        .font(.system(size: 9))
+                        .foregroundStyle(store.isUnavailable(entry) ? Theme.danger : Theme.textSecondary)
+                }
+
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(Theme.accent)
+                    .opacity(entry.id == activeModel?.id ? 1 : 0)
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 42)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("model.row.\(entry.id)")
+    }
+
+    private var pickerFooter: some View {
+        HStack(spacing: 8) {
+            Text("\(store.models.count) 个模型 · 顺序即顺延优先级")
+                .font(.system(size: 10))
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button {
+                closeModelPicker()
+                showSettings = true
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("管理模型")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(Theme.accent)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .overlay(alignment: .top) {
+            Rectangle().fill(Theme.hairline).frame(height: 1)
+        }
+    }
+
     // MARK: - Actions
+
+    private func closeModelPicker() {
+        showModelPicker = false
+        modelQuery = ""
+    }
 
     private func sendOrStop() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -448,7 +579,7 @@ struct ChatView: View {
         store.send(text: draft, attachments: pending)
         draft = ""
         pending = []
-        showModelPicker = false
+        closeModelPicker()
         inputFocused = false
         Keyboard.dismiss()
         DispatchQueue.main.async { Keyboard.dismiss() }
@@ -483,6 +614,12 @@ struct ChatView: View {
             }
         }
     }
+}
+
+/// One provider's block inside the model picker.
+private struct ModelGroup: Identifiable {
+    let id: String
+    let entries: [ModelEntry]
 }
 
 enum ImagePrep {
