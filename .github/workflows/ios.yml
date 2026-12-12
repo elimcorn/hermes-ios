@@ -48,14 +48,16 @@ jobs:
         run: xcodegen generate
 
       - name: Run UI Tests (simulator)
-        timeout-minutes: 12
+        timeout-minutes: 15
         run: |
-          SIM=$(xcrun simctl list devices available | grep -E '^[[:space:]]+iPhone' | head -1 | sed -E 's/^[[:space:]]+//; s/ \([0-9A-F-]{36}\).*//')
-          echo "simulator=$SIM"
+          UDID=$(xcrun simctl list devices available | grep -E '^[[:space:]]+iPhone' | head -1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
+          echo "simulator=$UDID"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
           xcodebuild test \
             -project HermesPanel.xcodeproj \
             -scheme HermesPanel \
-            -destination "platform=iOS Simulator,name=$SIM" \
+            -destination "id=$UDID" \
             -derivedDataPath build \
             -only-testing:HermesPanelUITests \
             -test-timeouts-enabled YES \
