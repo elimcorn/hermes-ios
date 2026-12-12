@@ -50,9 +50,10 @@ enum Theme {
     static let textSecondary = Color.adaptive(light: 0x6B7B8C, dark: 0x7D8E9E)
     static let hairline = Color.adaptive(light: 0xDBE2EB, dark: 0x0B121A)
     static let stroke = Color.adaptive(light: 0x0F2233, dark: 0xFFFFFF)
+    /// The gear above the plus button: a deep grey circle in both schemes.
+    static let gearBG = Color.adaptive(light: 0x5A6774, dark: 0x2B3745)
 
-    static let sidebarWidth: CGFloat = 66
-    static let cellHeight: CGFloat = 72
+    static let drawerWidth: CGFloat = 304
 
     static var bubbleStroke: Color { stroke.opacity(0.07) }
 }

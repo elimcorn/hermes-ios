@@ -8,22 +8,30 @@ struct ModelEntry: Identifiable, Codable, Hashable {
     /// Custom endpoints talk to their own base URL; nil means "use the Hermes gateway".
     var baseURL: String?
     var keychainAccount: String?
+    /// Context window reported by the gateway; nil falls back to the built-in table.
+    var contextWindow: Int?
 
     var isCustom: Bool { baseURL != nil }
+
+    /// The picker row format from the spec: `{provider} / {model name}`.
     var label: String { "\(provider) / \(displayName)" }
 
-    /// What the picker shows as the second line.
+    /// What the settings list shows as the second line.
     var subtitle: String {
         isCustom ? "自定义 · \(model)" : "\(provider) · \(model)"
     }
 
-    static func seeded(provider: String, model: String, displayName: String) -> ModelEntry {
+    static func seeded(provider: String,
+                       model: String,
+                       displayName: String,
+                       contextWindow: Int? = nil) -> ModelEntry {
         ModelEntry(id: "\(provider)|\(model)",
                    provider: provider,
                    model: model,
                    displayName: displayName,
                    baseURL: nil,
-                   keychainAccount: nil)
+                   keychainAccount: nil,
+                   contextWindow: contextWindow)
     }
 }
 
@@ -52,6 +60,8 @@ struct ChatMessage: Identifiable, Codable, Hashable {
     var date: Date = Date()
     var attachments: [ChatAttachment] = []
     var failed: Bool = false
+    /// Why the turn failed. Kept out of `text` so the next request never sees it.
+    var failureReason: String?
     var servedModel: String?
 }
 
@@ -67,6 +77,8 @@ struct Conversation: Identifiable, Codable, Hashable {
     var completionTokens: Int = 0
 
     var usedTokens: Int { promptTokens + completionTokens }
+
+    /// Two-character fallback used by older builds and accessibility labels.
     var badge: String { String(title.prefix(2)) }
 
     /// Gateway session key. It is scoped to the model as well as the conversation,
@@ -78,16 +90,17 @@ struct Conversation: Identifiable, Codable, Hashable {
         return base + "-" + Self.sessionTag(modelID)
     }
 
-    /// Readable prefix plus a short FNV-1a hash, so long provider ids stay bounded
-    /// and two near-identical ids cannot collapse into the same key.
+    /// Readable ASCII prefix plus a full 32-bit FNV-1a hash in 8 hex digits.
+    /// HTTP header values must stay ASCII, so anything else is dropped before use.
     static func sessionTag(_ modelID: String) -> String {
-        let canon = modelID.lowercased().filter { $0.isLetter || $0.isNumber }
+        let canon = modelID.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
         let short = canon.count > 16 ? String(canon.prefix(16)) : canon
         var hash: UInt32 = 2_166_136_261
         for byte in modelID.utf8 {
             hash = (hash ^ UInt32(byte)) &* 16_777_619
         }
-        return short + "-" + String(hash % 0x1_0000, radix: 16)
+        let suffix = String(format: "%08x", hash)
+        return short.isEmpty ? suffix : short + "-" + suffix
     }
 }
 
@@ -125,6 +138,7 @@ enum ModelDisplay {
     private static let known: [String: String] = [
         "deepseekv41flash": "DeepSeek V4.1",
         "deepseekv41pro": "DeepSeek V4.1 Pro",
+        "deepseekv41": "DeepSeek V4.1",
         "deepseekv4pro": "DeepSeek V4 Pro",
         "deepseekv4flash": "DeepSeek V4 Flash",
         "deepseekv4": "DeepSeek V4",
@@ -192,5 +206,25 @@ enum ModelChain {
         // If nothing looks healthy, still try in order so the real error surfaces.
         let usable = healthy.isEmpty ? rotated : healthy
         return Array(usable.prefix(max(limit, 1)))
+    }
+}
+
+/// Applies the user's saved order to a freshly fetched gateway list. Entries the
+/// user has never seen keep the gateway's order and land after the known ones.
+enum ModelOrdering {
+    static func apply(_ order: [String], to entries: [ModelEntry]) -> [ModelEntry] {
+        guard !order.isEmpty else { return entries }
+        var rank: [String: Int] = [:]
+        rank.reserveCapacity(order.count)
+        for (index, id) in order.enumerated() where rank[id] == nil {
+            rank[id] = index
+        }
+        let sorted = entries.enumerated().sorted { lhs, rhs in
+            let left = rank[lhs.element.id] ?? Int.max
+            let right = rank[rhs.element.id] ?? Int.max
+            if left == right { return lhs.offset < rhs.offset }
+            return left < right
+        }
+        return sorted.map { $0.element }
     }
 }

@@ -5,10 +5,15 @@ final class ModelSwitchUITests: XCTestCase {
         continueAfterFailure = false
     }
 
-    func testSwitchingModelUpdatesPill() {
+    private func launch() -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["-uiDemo", "1"]
         app.launch()
+        return app
+    }
+
+    func testSwitchingModelUpdatesPill() {
+        let app = launch()
 
         let pill = app.buttons["model.pill"]
         XCTAssertTrue(pill.waitForExistence(timeout: 15), "model pill missing")
@@ -26,16 +31,35 @@ final class ModelSwitchUITests: XCTestCase {
                       "pill did not change after selecting beta: \(updated.label)")
     }
 
-    func testNewConversationCellAddsConversation() {
-        let app = XCUIApplication()
-        app.launchArguments = ["-uiDemo", "1"]
-        app.launch()
+    func testDrawerCreatesConversationAndCloses() {
+        let app = launch()
 
-        let add = app.buttons["新建对话"]
-        XCTAssertTrue(add.waitForExistence(timeout: 15), "new conversation cell missing")
-        add.tap()
+        let hamburger = app.buttons["drawer.button"]
+        XCTAssertTrue(hamburger.waitForExistence(timeout: 15), "hamburger button missing")
+        hamburger.tap()
 
-        let header = app.staticTexts["新对话"].firstMatch
-        XCTAssertTrue(header.waitForExistence(timeout: 5), "new conversation header missing")
+        let newButton = app.buttons["drawer.new"]
+        XCTAssertTrue(newButton.waitForExistence(timeout: 5), "new conversation button missing")
+        newButton.tap()
+
+        XCTAssertTrue(app.staticTexts["Hermes"].firstMatch.waitForExistence(timeout: 5),
+                      "centred title missing")
+
+        let closed = expectation(for: NSPredicate(format: "exists == false"),
+                                 evaluatedWith: newButton)
+        wait(for: [closed], timeout: 5)
+    }
+
+    func testSettingsListsModelsWithDeleteButtons() {
+        let app = launch()
+
+        let gear = app.buttons["settings.button"]
+        XCTAssertTrue(gear.waitForExistence(timeout: 15), "settings gear missing")
+        gear.tap()
+
+        XCTAssertTrue(app.buttons["settings.addModel"].waitForExistence(timeout: 5),
+                      "add model button missing")
+        XCTAssertTrue(app.buttons["settings.delete.alpha|deepseek-v4-1-flash-1017"].exists,
+                      "per-row delete button missing")
     }
 }

@@ -36,7 +36,10 @@ struct ConnectView: View {
                               placeholder: "https://api.example.com:8443",
                               text: $address,
                               keyboard: .URL)
-                    DarkField(title: "访问密钥", placeholder: "Bearer 密钥", text: $token, secure: true)
+                    DarkField(title: isFirstRun ? "访问密钥" : "访问密钥（留空沿用已保存的）",
+                              placeholder: isFirstRun ? "Bearer 密钥" : "留空表示不修改",
+                              text: $token,
+                              secure: true)
 
                     if let error {
                         Text(error)

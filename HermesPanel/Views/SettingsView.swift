@@ -1,15 +1,19 @@
 import SwiftUI
 import UIKit
 
+/// Settings has the two blocks the design asks for: model management (list with a
+/// red delete per row, then one blue add button) and the archive entry. Appearance
+/// and the server address stay available underneath.
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
 
     @State private var route: Route = .root
+    @State private var showAdd = false
+    @State private var editing: ModelEntry?
 
     enum Route {
         case root
-        case models
         case archive
         case server
     }
@@ -21,9 +25,6 @@ struct SettingsView: View {
             switch route {
             case .root:
                 rootView
-            case .models:
-                ModelManagementView(onBack: { route = .root })
-                    .environmentObject(store)
             case .archive:
                 ArchiveView(onBack: { route = .root })
                     .environmentObject(store)
@@ -33,9 +34,7 @@ struct SettingsView: View {
             }
         }
         .onAppear {
-            let arguments = ProcessInfo.processInfo.arguments
-            if arguments.contains("-uiDemoArchive") { route = .archive }
-            if arguments.contains("-uiDemoModels") { route = .models }
+            if ProcessInfo.processInfo.arguments.contains("-uiDemoArchive") { route = .archive }
         }
     }
 
@@ -54,23 +53,45 @@ struct SettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    SectionTitle("外观")
-                    appearancePicker
+                    SectionTitle("模型管理")
 
-                    SectionTitle("模型")
-                        .padding(.top, 10)
+                    modelCard
 
-                    navRow(title: "模型管理",
-                           detail: "\(store.models.count)") { route = .models }
+                    Text("长按一行可设为默认、置顶或编辑；列表顺序即自动顺延的优先级。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.leading, 4)
+                        .fixedSize(horizontal: false, vertical: true)
 
-                    navRow(title: "默认模型",
-                           detail: store.effectiveDefaultModel?.displayName ?? "未设置") { route = .models }
+                    Button {
+                        showAdd = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 14, weight: .bold))
+                            Text("添加新模型")
+                                .font(.system(size: 15, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.accent)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("settings.addModel")
 
                     SectionTitle("归档")
-                        .padding(.top, 10)
+                        .padding(.top, 12)
 
                     navRow(title: "已归档的对话",
                            detail: "\(store.archivedConversations.count)") { route = .archive }
+
+                    SectionTitle("其他")
+                        .padding(.top, 12)
+
+                    appearancePicker
 
                     Button {
                         route = .server
@@ -96,7 +117,6 @@ struct SettingsView: View {
                         )
                     }
                     .buttonStyle(.plain)
-                    .padding(.top, 12)
 
                     Text(appVersionText)
                         .font(.system(size: 11))
@@ -107,6 +127,104 @@ struct SettingsView: View {
                 .padding(.horizontal, 14)
                 .padding(.top, 10)
                 .padding(.bottom, 24)
+            }
+        }
+        .sheet(isPresented: $showAdd) {
+            AddModelView()
+                .environmentObject(store)
+        }
+        .sheet(item: $editing) { entry in
+            AddModelView(editing: entry)
+                .environmentObject(store)
+        }
+    }
+
+    private var modelCard: some View {
+        VStack(spacing: 0) {
+            if store.models.isEmpty {
+                Text("暂无模型，先添加一个")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 16)
+            } else {
+                ForEach(Array(store.models.enumerated()), id: \.element.id) { item in
+                    modelRow(item.element)
+
+                    if item.offset != store.models.count - 1 {
+                        Rectangle()
+                            .fill(Theme.hairline)
+                            .frame(height: 1)
+                            .padding(.leading, 14)
+                    }
+                }
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
+    }
+
+    private func modelRow(_ entry: ModelEntry) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(entry.displayName)
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+
+                    if store.effectiveDefaultModel?.id == entry.id {
+                        Text("默认")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Theme.accent.opacity(0.14)))
+                    }
+                }
+
+                Text(entry.subtitle)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            Button {
+                store.deleteModel(entry)
+            } label: {
+                Text("删除")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(Theme.danger)
+                    .padding(.horizontal, 8)
+                    .frame(height: 30)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("settings.delete.\(entry.id)")
+        }
+        .padding(.horizontal, 14)
+        .frame(minHeight: 54)
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button {
+                store.setDefaultModel(entry)
+            } label: {
+                Label("设为默认", systemImage: "star")
+            }
+            Button {
+                store.moveModelToTop(entry)
+            } label: {
+                Label("置顶（优先顺延）", systemImage: "arrow.up.to.line")
+            }
+            if entry.isCustom {
+                Button {
+                    editing = entry
+                } label: {
+                    Label("编辑", systemImage: "pencil")
+                }
             }
         }
     }

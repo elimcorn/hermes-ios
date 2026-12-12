@@ -3,10 +3,29 @@ import PhotosUI
 import UniformTypeIdentifiers
 import UIKit
 
+/// Reports how far the bottom sentinel sits below the viewport. Positive values
+/// mean the user has scrolled up, so streaming must not yank the list back down.
+private struct BottomDistanceKey: PreferenceKey {
+    static var defaultValue: CGFloat = .greatestFiniteMagnitude
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = min(value, nextValue())
+    }
+}
+
+/// Distance is written on every scroll tick; keeping it in a plain box avoids a
+/// re-render per pixel while still letting gestures read the latest value.
+private final class DistanceBox {
+    var value: CGFloat = 0
+}
+
 struct ChatView: View {
     @EnvironmentObject private var store: AppStore
-    @Binding var sidebarVisible: Bool
+    @Binding var drawerOpen: Bool
     @Binding var showSettings: Bool
+    /// Height of the whole screen's safe area, used to size the model picker
+    /// instead of a hard-coded 300pt that squeezes small phones.
+    let viewportHeight: CGFloat
 
     @State private var draft = ""
     @FocusState private var inputFocused: Bool
@@ -16,9 +35,15 @@ struct ChatView: View {
     @State private var photoItem: PhotosPickerItem?
     @State private var showPhotoPicker = false
     @State private var showFilePicker = false
+    @State private var showServerSheet = false
+    /// True while the list should follow new content. Only the user changes it:
+    /// a growing message must not be mistaken for "scrolled up".
+    @State private var isNearBottom = true
+    @State private var distanceBox = DistanceBox()
 
     private let bottomAnchor = "chat.bottom"
     private let typingAnchor = "chat.typing"
+    private let scrollSpace = "chat.scroll"
 
     private var conversation: Conversation? { store.currentConversation }
 
@@ -36,7 +61,7 @@ struct ChatView: View {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pending.isEmpty
     }
 
-    /// Picker rows: the list keeps the user's order so the "顺延" priority is visible.
+    /// Picker rows keep the user's order so the "顺延" priority stays visible.
     private var filteredModels: [ModelEntry] {
         let query = modelQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return store.models }
@@ -47,33 +72,19 @@ struct ChatView: View {
         }
     }
 
-    private var modelGroups: [ModelGroup] {
-        var order: [String] = []
-        var buckets: [String: [ModelEntry]] = [:]
-        for entry in filteredModels {
-            if buckets[entry.provider] == nil { order.append(entry.provider) }
-            buckets[entry.provider, default: []].append(entry)
-        }
-        return order.map { provider in
-            ModelGroup(id: provider, entries: buckets[provider] ?? [])
-        }
-    }
-
     private var pillTitle: String {
         guard let name = activeModel?.displayName, !name.isEmpty else { return "模型" }
-        return name.count > 11 ? String(name.prefix(11)) + "…" : name
+        return name.count > 12 ? String(name.prefix(12)) + "…" : name
     }
 
-    /// Provider plus usage, because several providers can share a display name.
-    private var subtitleLine: String {
-        guard let activeModel else { return usageLine }
-        return "\(activeModel.provider) · \(usageLine)"
-    }
-
+    /// The header shows the context usage only — no provider, no bot name.
     private var usageLine: String {
         let used = conversation?.usedTokens ?? 0
-        let limit = ContextLimits.limit(forModel: activeModel?.model ?? "")
-        return ContextLimits.usageText(used: used, limit: limit)
+        return ContextLimits.usageText(used: used, limit: ContextLimits.limit(for: activeModel))
+    }
+
+    private var pickerMaxHeight: CGFloat {
+        min(320, max(150, viewportHeight * 0.36))
     }
 
     private var scrollTick: String {
@@ -97,6 +108,10 @@ struct ChatView: View {
                       allowedContentTypes: [.data, .text, .image],
                       allowsMultipleSelection: true) { result in
             loadFiles(result)
+        }
+        .sheet(isPresented: $showServerSheet) {
+            ConnectView(isFirstRun: false)
+                .environmentObject(store)
         }
     }
 
@@ -143,58 +158,57 @@ struct ChatView: View {
     // MARK: - Top bar
 
     private var topBar: some View {
-        HStack(spacing: 9) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(conversation?.title ?? "新对话")
-                    .font(.system(size: 16, weight: .semibold))
+        ZStack {
+            VStack(spacing: 2) {
+                AvatarView(size: 30)
+                Text("Hermes")
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Text(subtitleLine)
-                    .font(.system(size: 10.5))
+                Text(usageLine)
+                    .font(.system(size: 10))
                     .foregroundStyle(Theme.textSecondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
             }
+            .frame(maxWidth: 210)
+            .padding(.top, 2)
 
-            Spacer(minLength: 2)
-
-            if isStreaming {
+            HStack(spacing: 0) {
                 Button {
-                    if let conversation { store.stopStreaming(conversation.id) }
+                    Keyboard.dismiss()
+                    withAnimation(.easeOut(duration: 0.22)) { drawerOpen = true }
                 } label: {
-                    Image(systemName: "stop.circle.fill")
-                        .font(.system(size: 20))
-                        .foregroundStyle(Theme.accent)
-                        .frame(width: 30, height: 40)
+                    HamburgerButton()
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("drawer.button")
+                .accessibilityLabel("对话列表")
+
+                Spacer(minLength: 8)
+
+                Menu {
+                    Button {
+                        showSettings = true
+                    } label: {
+                        Label("设置", systemImage: "gearshape")
+                    }
+                    Button {
+                        showServerSheet = true
+                    } label: {
+                        Label("服务器", systemImage: "network")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 34, height: 40)
                         .contentShape(Rectangle())
                 }
-                .accessibilityLabel("停止")
+                .accessibilityLabel("更多")
             }
-
-            Menu {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { sidebarVisible.toggle() }
-                } label: {
-                    Label(sidebarVisible ? "隐藏对话列表" : "显示对话列表",
-                          systemImage: "sidebar.left")
-                }
-                Button {
-                    showSettings = true
-                } label: {
-                    Label("设置", systemImage: "gearshape")
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(Theme.textSecondary)
-                    .frame(width: 32, height: 40)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("更多")
         }
         .padding(.horizontal, 12)
-        .frame(height: 56)
+        .frame(height: 82)
         .background(
             LinearGradient(colors: [Theme.barBG, Theme.barBG.opacity(0.96)],
                            startPoint: .top, endPoint: .bottom)
@@ -204,56 +218,104 @@ struct ChatView: View {
     // MARK: - Messages
 
     private var messageList: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(spacing: 10) {
-                    if let conversation {
-                        ForEach(Array(conversation.messages.enumerated()), id: \.element.id) { index, message in
-                            if showsDate(conversation, index: index) {
-                                DatePill(date: message.date)
+        GeometryReader { outer in
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        if let conversation {
+                            ForEach(Array(conversation.messages.enumerated()), id: \.element.id) { index, message in
+                                if showsDate(conversation, index: index) {
+                                    DatePill(date: message.date)
+                                }
+                                MessageBubble(
+                                    message: message,
+                                    isStreaming: store.isStreaming(conversation.id)
+                                        && message.id == conversation.messages.last?.id,
+                                    isLastOfRun: isLastOfRun(conversation, index: index),
+                                    selectedDisplayName: activeModel?.displayName,
+                                    onRetry: message.failed
+                                        ? { store.retry(conversation.id) }
+                                        : nil,
+                                    onRetryWithModel: message.failed
+                                        ? { store.retryWithAvailableModel(conversation.id) }
+                                        : nil
+                                )
+                                .id(message.id)
                             }
-                            MessageBubble(
-                                message: message,
-                                isStreaming: store.isStreaming(conversation.id)
-                                    && message.id == conversation.messages.last?.id,
-                                isLastOfRun: isLastOfRun(conversation, index: index),
-                                selectedDisplayName: activeModel?.displayName,
-                                onRetry: message.failed
-                                    ? { store.retry(conversation.id) }
-                                    : nil,
-                                onRetryWithModel: message.failed
-                                    ? { store.retryWithAvailableModel(conversation.id) }
-                                    : nil
+                            if store.isStreaming(conversation.id),
+                               conversation.messages.last?.text.isEmpty == true {
+                                TypingBubble().id(typingAnchor)
+                            }
+                        }
+                        Color.clear
+                            .frame(height: 1)
+                            .id(bottomAnchor)
+                            .background(
+                                GeometryReader { sentinel in
+                                    Color.clear.preference(
+                                        key: BottomDistanceKey.self,
+                                        value: sentinel.frame(in: .named(scrollSpace)).maxY - outer.size.height
+                                    )
+                                }
                             )
-                            .id(message.id)
-                        }
-                        if store.isStreaming(conversation.id),
-                           conversation.messages.last?.text.isEmpty == true {
-                            TypingBubble().id(typingAnchor)
-                        }
                     }
-                    Color.clear.frame(height: 1).id(bottomAnchor)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 12)
+                    .padding(.bottom, 8)
                 }
-                .padding(.horizontal, 12)
-                .padding(.top, 12)
-                .padding(.bottom, 8)
-            }
-            .scrollDismissesKeyboard(.immediately)
-            .simultaneousGesture(
-                TapGesture().onEnded {
-                    inputFocused = false
-                    closeModelPicker()
+                .coordinateSpace(name: scrollSpace)
+                .scrollDismissesKeyboard(.immediately)
+                .simultaneousGesture(
+                    TapGesture().onEnded {
+                        inputFocused = false
+                        closeModelPicker()
+                    }
+                )
+                .onTapGesture { inputFocused = false }
+                .onPreferenceChange(BottomDistanceKey.self) { distance in
+                    distanceBox.value = distance
+                    // Coming back down re-enables following; leaving the bottom is
+                    // decided by the drag gesture, not by content growth.
+                    if distance < 30, !isNearBottom { isNearBottom = true }
                 }
-            )
-            .onTapGesture { inputFocused = false }
-            .onChange(of: scrollTick) { _, _ in
-                withAnimation(.easeOut(duration: 0.15)) {
-                    proxy.scrollTo(bottomAnchor, anchor: .bottom)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 12).onEnded { _ in
+                        if distanceBox.value > 60 { isNearBottom = false }
+                    }
+                )
+                .onChange(of: scrollTick) { _, _ in
+                    // Only follow the stream when the user is already at the bottom.
+                    guard isNearBottom else { return }
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        proxy.scrollTo(bottomAnchor, anchor: .bottom)
+                    }
                 }
-            }
-            .onAppear { proxy.scrollTo(bottomAnchor, anchor: .bottom) }
-            .overlay {
-                if conversation == nil { emptyState }
+                .onAppear { proxy.scrollTo(bottomAnchor, anchor: .bottom) }
+                .overlay(alignment: .bottomTrailing) {
+                    if !isNearBottom && !showModelPicker {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo(bottomAnchor, anchor: .bottom)
+                            }
+                            isNearBottom = true
+                        } label: {
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(Theme.textPrimary)
+                                .frame(width: 34, height: 34)
+                                .background(Circle().fill(Theme.card))
+                                .overlay(Circle().stroke(Theme.stroke.opacity(0.10), lineWidth: 1))
+                                .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 12)
+                        .padding(.bottom, 10)
+                        .accessibilityLabel("回到底部")
+                    }
+                }
+                .overlay {
+                    if conversation == nil { emptyState }
+                }
             }
         }
     }
@@ -296,25 +358,43 @@ struct ChatView: View {
             if !pending.isEmpty { pendingStrip }
 
             HStack(alignment: .bottom, spacing: 8) {
-                Menu {
+                // Gear sits directly above the plus, per the approved layout.
+                VStack(spacing: 6) {
                     Button {
-                        showPhotoPicker = true
+                        inputFocused = false
+                        closeModelPicker()
+                        showSettings = true
                     } label: {
-                        Label("照片", systemImage: "photo")
+                        Image(systemName: "gearshape.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 28, height: 28)
+                            .background(Circle().fill(Theme.gearBG))
                     }
-                    Button {
-                        showFilePicker = true
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("settings.button")
+                    .accessibilityLabel("设置")
+
+                    Menu {
+                        Button {
+                            showPhotoPicker = true
+                        } label: {
+                            Label("照片", systemImage: "photo")
+                        }
+                        Button {
+                            showFilePicker = true
+                        } label: {
+                            Label("文件", systemImage: "folder")
+                        }
                     } label: {
-                        Label("文件", systemImage: "folder")
+                        Image(systemName: "plus")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .background(Circle().fill(Theme.accent))
                     }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 40, height: 40)
-                        .background(Circle().fill(Theme.accent))
+                    .accessibilityLabel("添加图片或文件")
                 }
-                .accessibilityLabel("添加图片或文件")
 
                 TextField("消息", text: $draft, axis: .vertical)
                     .font(.system(size: 15))
@@ -327,6 +407,9 @@ struct ChatView: View {
                         RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Theme.inputBG)
                     )
                     .tint(Theme.accent)
+                    .simultaneousGesture(
+                        TapGesture().onEnded { closeModelPicker() }
+                    )
                     .toolbar {
                         ToolbarItemGroup(placement: .keyboard) {
                             Spacer()
@@ -338,6 +421,8 @@ struct ChatView: View {
                 Button {
                     UISelectionFeedbackGenerator().selectionChanged()
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    // Keyboard + a tall picker would squeeze the transcript away.
+                    inputFocused = false
                     withAnimation(.easeInOut(duration: 0.16)) {
                         showModelPicker.toggle()
                     }
@@ -361,7 +446,7 @@ struct ChatView: View {
                 .accessibilityLabel("当前模型 \(activeModel?.label ?? "未选择")")
 
                 Button(action: sendOrStop) {
-                    Image(systemName: "arrow.up")
+                    Image(systemName: isStreaming ? "stop.fill" : "arrow.up")
                         .font(.system(size: 16, weight: .bold))
                         .foregroundStyle(.white)
                         .frame(width: 40, height: 40)
@@ -369,8 +454,8 @@ struct ChatView: View {
                             Circle().fill(canSend || isStreaming ? Theme.accent : Theme.accent.opacity(0.35))
                         )
                 }
-                .disabled(!canSend)
-                .accessibilityLabel("发送")
+                .disabled(!canSend && !isStreaming)
+                .accessibilityLabel(isStreaming ? "停止" : "发送")
             }
         }
         .padding(.horizontal, 10)
@@ -409,33 +494,54 @@ struct ChatView: View {
         }
     }
 
+    // MARK: - Model picker
+
     private var modelPicker: some View {
         VStack(spacing: 0) {
-            searchField
+            HStack(spacing: 8) {
+                Text("选择模型")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.textSecondary)
+                Spacer(minLength: 0)
+                Button {
+                    closeModelPicker()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭模型列表")
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, 8)
+            .frame(height: 38)
+
+            if store.models.count > 8 {
+                searchField
+            }
+
             Rectangle().fill(Theme.hairline).frame(height: 1)
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    if modelGroups.isEmpty {
+                LazyVStack(spacing: 0) {
+                    if filteredModels.isEmpty {
                         Text(store.models.isEmpty ? "还没有可用模型" : "没有匹配的模型")
                             .font(.system(size: 12))
                             .foregroundStyle(Theme.textSecondary)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 18)
+                            .padding(.vertical, 20)
                     } else {
-                        ForEach(modelGroups) { group in
-                            groupHeader(group)
-                            ForEach(group.entries) { entry in
-                                modelRow(entry)
-                            }
+                        ForEach(filteredModels) { entry in
+                            modelRow(entry)
                         }
                     }
                 }
-                .padding(.bottom, 6)
+                .padding(.vertical, 4)
             }
-            .frame(maxHeight: 300)
-
-            pickerFooter
+            .frame(maxHeight: pickerMaxHeight)
         }
         .frame(maxWidth: .infinity)
         .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Theme.card))
@@ -445,6 +551,7 @@ struct ChatView: View {
         )
         .shadow(color: .black.opacity(0.4), radius: 16, y: 6)
         .padding(.horizontal, 10)
+        .accessibilityIdentifier("model.picker")
     }
 
     private var searchField: some View {
@@ -469,29 +576,13 @@ struct ChatView: View {
             }
         }
         .padding(.horizontal, 10)
-        .frame(height: 34)
+        .frame(height: 32)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.inputBG))
         .padding(.horizontal, 10)
-        .padding(.top, 10)
         .padding(.bottom, 8)
     }
 
-    private func groupHeader(_ group: ModelGroup) -> some View {
-        HStack(spacing: 6) {
-            Text(group.id)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(Theme.textSecondary)
-                .lineLimit(1)
-            Text("\(group.entries.count)")
-                .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(Theme.textSecondary.opacity(0.7))
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 8)
-        .padding(.bottom, 3)
-    }
-
+    /// One line per model, right-aligned against the card edge, tick furthest right.
     private func modelRow(_ entry: ModelEntry) -> some View {
         Button {
             if let conversation {
@@ -500,69 +591,29 @@ struct ChatView: View {
             closeModelPicker()
         } label: {
             HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(entry.displayName)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineLimit(1)
-                    Text("\(entry.model) · \(ContextLimits.limitText(forModel: entry.model))")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(Theme.textSecondary)
-                        .lineLimit(1)
+                if store.isUnavailable(entry) {
+                    Circle()
+                        .fill(Theme.danger)
+                        .frame(width: 5, height: 5)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                if store.effectiveDefaultModel?.id == entry.id {
-                    Text("默认")
-                        .font(.system(size: 9))
-                        .foregroundStyle(Theme.accent)
-                }
-
-                if let health = store.health(for: entry) {
-                    Text(health.label)
-                        .font(.system(size: 9))
-                        .foregroundStyle(store.isUnavailable(entry) ? Theme.danger : Theme.textSecondary)
-                }
-
+                Spacer(minLength: 8)
+                Text(entry.label)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
                 Image(systemName: "checkmark")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(Theme.accent)
+                    .frame(width: 14)
                     .opacity(entry.id == activeModel?.id ? 1 : 0)
             }
-            .padding(.horizontal, 14)
-            .frame(minHeight: 42)
+            .padding(.horizontal, 12)
+            .frame(height: 38)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("model.row.\(entry.id)")
-    }
-
-    private var pickerFooter: some View {
-        HStack(spacing: 8) {
-            Text("\(store.models.count) 个模型 · 顺序即顺延优先级")
-                .font(.system(size: 10))
-                .foregroundStyle(Theme.textSecondary)
-                .lineLimit(1)
-            Spacer(minLength: 4)
-            Button {
-                closeModelPicker()
-                showSettings = true
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 10, weight: .semibold))
-                    Text("管理模型")
-                        .font(.system(size: 11, weight: .medium))
-                }
-                .foregroundStyle(Theme.accent)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .overlay(alignment: .top) {
-            Rectangle().fill(Theme.hairline).frame(height: 1)
-        }
+        .accessibilityLabel(entry.label)
     }
 
     // MARK: - Actions
@@ -574,8 +625,11 @@ struct ChatView: View {
 
     private func sendOrStop() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        // Sending mid-answer cancels the running turn and starts a new one with this
-        // message; the gateway is stateless, so the history is resent either way.
+        if isStreaming {
+            if let conversation { store.stopStreaming(conversation.id) }
+            return
+        }
+        isNearBottom = true
         store.send(text: draft, attachments: pending)
         draft = ""
         pending = []
@@ -591,6 +645,7 @@ struct ChatView: View {
             if let data = try? await item.loadTransferable(type: Data.self),
                let prepared = ImagePrep.prepare(data) {
                 pending.append(ChatAttachment(name: "图片.jpg", kind: .image, data: prepared))
+                warnIfOversized(prepared)
             }
             photoItem = nil
         }
@@ -608,24 +663,41 @@ struct ChatView: View {
 
             if isImage, let prepared = ImagePrep.prepare(data) {
                 pending.append(ChatAttachment(name: name, kind: .image, data: prepared))
+                warnIfOversized(prepared)
             } else {
                 let snippet = String(data: data.prefix(20_000), encoding: .utf8)
                 pending.append(ChatAttachment(name: name, kind: .file, data: nil, textBody: snippet))
             }
         }
     }
+
+    /// ImagePrep can give up after six passes; say so instead of failing silently.
+    private func warnIfOversized(_ data: Data) {
+        guard data.count > 1_200_000 else { return }
+        let size = String(format: "%.1f", Double(data.count) / 1_048_576)
+        store.notice = "图片已压缩到 \(size) MB，仍可能发送失败"
+    }
 }
 
-/// One provider's block inside the model picker.
-private struct ModelGroup: Identifiable {
-    let id: String
-    let entries: [ModelEntry]
+/// Two bars in a circle, matching the Muse-style button in the approved design.
+private struct HamburgerButton: View {
+    var body: some View {
+        VStack(spacing: 5) {
+            Capsule().fill(Theme.textPrimary).frame(width: 15, height: 1.8)
+            Capsule().fill(Theme.textPrimary).frame(width: 15, height: 1.8)
+        }
+        .frame(width: 34, height: 34)
+        .background(Circle().fill(Theme.inputBG))
+        .contentShape(Circle())
+    }
 }
 
 enum ImagePrep {
     static func prepare(_ data: Data, maxBytes: Int = 1_200_000) -> Data? {
         guard let image = UIImage(data: data) else { return nil }
-        if data.count <= maxBytes { return data }
+        // The request always labels images as JPEG, so anything else (PNG, HEIC)
+        // must be re-encoded; otherwise the gateway receives a mislabelled body.
+        if data.count <= maxBytes { return jpegSafe(data, image: image) }
 
         var scale: CGFloat = 1
         var current = data
@@ -643,6 +715,11 @@ enum ImagePrep {
                 current = jpeg
             }
         }
-        return current
+        return jpegSafe(current, image: UIImage(data: current) ?? image)
+    }
+
+    private static func jpegSafe(_ data: Data, image: UIImage) -> Data? {
+        if data.starts(with: [0xFF, 0xD8, 0xFF]) { return data }
+        return image.jpegData(compressionQuality: 0.9)
     }
 }

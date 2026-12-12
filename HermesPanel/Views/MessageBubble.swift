@@ -27,40 +27,9 @@ struct MessageBubble: View {
                         .textSelection(.enabled)
                 }
 
-                HStack(spacing: 4) {
-                    if message.failed {
-                        Image(systemName: "exclamationmark.circle")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Theme.danger)
-                        Text("失败")
-                            .font(.system(size: 10))
-                            .foregroundStyle(Theme.danger)
-                        if let onRetry {
-                            Button("重试", action: onRetry)
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(Theme.accent)
-                        }
-                        if let onRetryWithModel {
-                            Button("换模型", action: onRetryWithModel)
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(Theme.accent)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                    if let served = message.servedModel,
-                       ModelDisplay.pretty(served) != selectedDisplayName {
-                        Text("实际 \(ModelDisplay.pretty(served))")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(Theme.textSecondary)
-                            .lineLimit(1)
-                    }
-                    if isLastOfRun {
-                        Text(Self.timeText(message.date))
-                            .font(.system(size: 10))
-                            .foregroundStyle(Theme.textSecondary)
-                    }
-                }
-                .frame(minHeight: 12)
+                if message.failed { failureBlock }
+
+                metadataRow
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -76,6 +45,60 @@ struct MessageBubble: View {
             if !isUser { Spacer(minLength: 44) }
         }
         .padding(.bottom, isLastOfRun ? 2 : -3)
+    }
+
+    /// The failure reason is a separate field, so it never enters the request history.
+    private var failureBlock: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Image(systemName: "exclamationmark.circle")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.danger)
+                Text("失败")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.danger)
+            }
+
+            if let reason = message.failureReason, !reason.isEmpty {
+                Text(reason)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 14) {
+                if let onRetry {
+                    Button("重试", action: onRetry)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                }
+                if let onRetryWithModel {
+                    Button("换模型", action: onRetryWithModel)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                }
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var metadataRow: some View {
+        HStack(spacing: 4) {
+            Spacer(minLength: 0)
+            if let served = message.servedModel,
+               ModelDisplay.pretty(served) != selectedDisplayName {
+                Text("实际 \(ModelDisplay.pretty(served))")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+            }
+            if isLastOfRun {
+                Text(Self.timeText(message.date))
+                    .font(.system(size: 10))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+        }
+        .frame(minHeight: 12)
     }
 
     private var bubbleShape: UnevenRoundedRectangle {

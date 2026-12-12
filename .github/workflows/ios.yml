@@ -35,6 +35,8 @@ jobs:
 
   ui-tests:
     runs-on: macos-15
+    # Identifier-based assertions now, but this stays non-blocking until one green
+    # run has been observed on the real runner; a red UI job must not hide the IPA.
     continue-on-error: true
     timeout-minutes: 15
     steps:
@@ -92,16 +94,14 @@ jobs:
 
       - name: Package Unsigned IPA
         run: |
-          mkdir -p Payload
-          cp -r build/Build/Products/Release-iphoneos/HermesPanel.app Payload/
-          zip -r HermesPanel-unsigned.ipa Payload
-          ls -lh HermesPanel-unsigned.ipa
+          chmod +x scripts/build-ipa.sh
+          ./scripts/build-ipa.sh build
 
       - name: Upload IPA Artifact
         uses: actions/upload-artifact@v4
         with:
           name: HermesPanel-IPA
-          path: HermesPanel-unsigned.ipa
+          path: dist/HermesPanel-unsigned.ipa
 
   ui-screenshots:
     runs-on: macos-15
@@ -136,40 +136,29 @@ jobs:
           xcrun simctl boot "$DEVICE" || true
           xcrun simctl bootstatus "$DEVICE" -b
           APP=build/Build/Products/Debug-iphonesimulator/HermesPanel.app
+          BID=com.example.hermespanel
           xcrun simctl install "$DEVICE" "$APP"
-          xcrun simctl launch "$DEVICE" com.example.hermespanel -uiDemo 1
-          sleep 6
-          xcrun simctl io "$DEVICE" screenshot main.png
-          xcrun simctl terminate "$DEVICE" com.example.hermespanel
-          xcrun simctl launch "$DEVICE" com.example.hermespanel -uiDemo 1 -uiDemoPicker 1
-          sleep 5
-          xcrun simctl io "$DEVICE" screenshot model-picker.png
-          xcrun simctl terminate "$DEVICE" com.example.hermespanel
-          xcrun simctl launch "$DEVICE" com.example.hermespanel -uiDemo 1 -uiDemoSettings 1
-          sleep 5
-          xcrun simctl io "$DEVICE" screenshot settings.png
-          xcrun simctl terminate "$DEVICE" com.example.hermespanel
-          xcrun simctl launch "$DEVICE" com.example.hermespanel -uiDemo 1 -uiDemoMenu 1
-          sleep 5
-          xcrun simctl io "$DEVICE" screenshot menu.png
-          xcrun simctl terminate "$DEVICE" com.example.hermespanel
-          xcrun simctl launch "$DEVICE" com.example.hermespanel -uiDemo 1 -uiDemoSettings 1 -uiDemoArchive 1
-          sleep 5
-          xcrun simctl io "$DEVICE" screenshot archive.png
-          xcrun simctl terminate "$DEVICE" com.example.hermespanel
-          xcrun simctl launch "$DEVICE" com.example.hermespanel -uiDemo 1 -uiDemoSettings 1 -uiDemoModels 1
-          sleep 5
-          xcrun simctl io "$DEVICE" screenshot model-management.png
-          xcrun simctl terminate "$DEVICE" com.example.hermespanel
+
+          shoot () {
+            local name="$1"; shift
+            xcrun simctl terminate "$DEVICE" "$BID" 2>/dev/null || true
+            xcrun simctl launch "$DEVICE" "$BID" "$@"
+            sleep 5
+            xcrun simctl io "$DEVICE" screenshot "$name.png"
+          }
+
+          shoot main -uiDemo 1
+          shoot drawer -uiDemo 1 -uiDemoDrawer 1
+          shoot menu -uiDemo 1 -uiDemoMenu 1
+          shoot model-picker -uiDemo 1 -uiDemoPicker 1
+          shoot settings -uiDemo 1 -uiDemoSettings 1
+          shoot archive -uiDemo 1 -uiDemoSettings 1 -uiDemoArchive 1
+
           xcrun simctl ui "$DEVICE" appearance light
-          xcrun simctl launch "$DEVICE" com.example.hermespanel -uiDemo 1
-          sleep 5
-          xcrun simctl io "$DEVICE" screenshot main-light.png
-          xcrun simctl terminate "$DEVICE" com.example.hermespanel
-          xcrun simctl launch "$DEVICE" com.example.hermespanel -uiDemo 1 -uiDemoSettings 1
-          sleep 5
-          xcrun simctl io "$DEVICE" screenshot settings-light.png
+          shoot main-light -uiDemo 1
+          shoot settings-light -uiDemo 1 -uiDemoSettings 1
           xcrun simctl ui "$DEVICE" appearance dark || true
+
           ls -lh *.png
 
       - name: Upload screenshots

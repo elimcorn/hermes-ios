@@ -3,55 +3,61 @@ import SwiftUI
 struct RootView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.scenePhase) private var scenePhase
-    @State private var sidebarVisible = true
+
+    @State private var drawerOpen = false
     @State private var showSettings = false
     @State private var menu: MenuTarget?
     @State private var frames: [String: CGRect] = [:]
     @State private var pendingDelete: Conversation?
-    @State private var pendingRename: Conversation?
-    @State private var renameText = ""
 
     struct MenuTarget: Equatable {
         let conversationID: String
-        let midY: CGFloat
+        let anchor: CGRect
     }
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            Theme.bg.ignoresSafeArea()
+        GeometryReader { geo in
+            ZStack(alignment: .topLeading) {
+                Theme.bg.ignoresSafeArea()
 
-            if store.needsSetup {
-                ConnectView(isFirstRun: true)
-            } else {
-                HStack(spacing: 0) {
-                    if sidebarVisible {
-                        SidebarView(frames: frames,
-                                    onLongPress: { conversation, frame in
-                                        menu = MenuTarget(conversationID: conversation.id, midY: frame.midY)
-                                    })
-                        .transition(.move(edge: .leading))
+                if store.needsSetup {
+                    ConnectView(isFirstRun: true)
+                } else {
+                    ChatView(drawerOpen: $drawerOpen,
+                             showSettings: $showSettings,
+                             viewportHeight: geo.size.height)
+
+                    if drawerOpen {
+                        drawerLayer(size: geo.size)
                     }
 
-                    ChatView(sidebarVisible: $sidebarVisible, showSettings: $showSettings)
-                }
-
-                if let menu,
-                   let conversation = store.conversations.first(where: { $0.id == menu.conversationID }) {
-                    menuLayer(menu: menu, conversation: conversation)
+                    if let menu,
+                       let conversation = store.conversations.first(where: { $0.id == menu.conversationID }) {
+                        menuLayer(menu: menu, conversation: conversation, size: geo.size)
+                    }
                 }
             }
+            .coordinateSpace(name: "root")
+            .animation(.easeOut(duration: 0.22), value: drawerOpen)
         }
         .preferredColorScheme(store.preferredScheme)
         .onChange(of: scenePhase) { _, phase in
             store.handleScenePhase(phase)
         }
-        .coordinateSpace(name: "root")
         .onPreferenceChange(CellFramePreferenceKey.self) { frames = $0 }
         .onAppear {
             let arguments = ProcessInfo.processInfo.arguments
             if arguments.contains("-uiDemoSettings") { showSettings = true }
-            if arguments.contains("-uiDemoMenu"), let first = store.activeConversations.first {
-                menu = MenuTarget(conversationID: first.id, midY: 150)
+            if arguments.contains("-uiDemoDrawer") { drawerOpen = true }
+            if arguments.contains("-uiDemoMenu") {
+                drawerOpen = true
+                // Rows have no measured frame yet on first appearance; a stable
+                // placeholder anchor keeps the screenshot deterministic.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                    guard let first = store.activeConversations.first else { return }
+                    menu = MenuTarget(conversationID: first.id,
+                                      anchor: CGRect(x: 0, y: 150, width: 280, height: 42))
+                }
             }
         }
         .sheet(isPresented: $showSettings) {
@@ -67,38 +73,61 @@ struct RootView: View {
         } message: {
             Text("删除后无法恢复。")
         }
-        .alert("重命名对话", isPresented: renameBinding) {
-            TextField("名称", text: $renameText)
-            Button("保存") {
-                if let conversation = pendingRename {
-                    store.rename(conversation, to: renameText)
-                }
-                pendingRename = nil
-            }
-            Button("取消", role: .cancel) { pendingRename = nil }
-        }
-    }
-
-    private var renameBinding: Binding<Bool> {
-        Binding(get: { pendingRename != nil }, set: { if !$0 { pendingRename = nil } })
     }
 
     private var deleteBinding: Binding<Bool> {
         Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })
     }
 
-    private func menuLayer(menu: MenuTarget, conversation: Conversation) -> some View {
-        ZStack(alignment: .topLeading) {
-            Color.black.opacity(0.18)
+    // MARK: - Drawer
+
+    private func drawerLayer(size: CGSize) -> some View {
+        let width = min(Theme.drawerWidth, size.width * 0.82)
+        return ZStack(alignment: .topLeading) {
+            Color.black.opacity(0.42)
+                .ignoresSafeArea()
+                .onTapGesture { drawerOpen = false }
+                .transition(.opacity)
+
+            ConversationDrawer(width: width,
+                               frames: frames,
+                               onSelect: { id in
+                                   Keyboard.dismiss()
+                                   store.select(id)
+                                   drawerOpen = false
+                               },
+                               onNew: {
+                                   Keyboard.dismiss()
+                                   store.startNewConversation()
+                                   drawerOpen = false
+                               },
+                               onLongPress: { conversation, frame in
+                                   menu = MenuTarget(conversationID: conversation.id, anchor: frame)
+                               })
+                .transition(.move(edge: .leading))
+        }
+    }
+
+    // MARK: - Long-press menu
+
+    private func menuLayer(menu: MenuTarget, conversation: Conversation, size: CGSize) -> some View {
+        let cardWidth: CGFloat = 150
+        let cardHeight: CGFloat = 92
+        let drawerWidth = min(Theme.drawerWidth, size.width * 0.82)
+        // Sit beside the drawer when there is room, otherwise overlap the list so
+        // the card is never clipped by the screen edge.
+        let outside = drawerWidth + 10
+        let inside = max(8, drawerWidth - cardWidth - 12)
+        let x = outside + cardWidth + 8 <= size.width ? outside : inside
+        let rawY = menu.anchor.midY - cardHeight / 2
+        let y = min(max(rawY, 8), max(size.height - cardHeight - 8, 8))
+
+        return ZStack(alignment: .topLeading) {
+            Color.black.opacity(0.12)
                 .ignoresSafeArea()
                 .onTapGesture { self.menu = nil }
 
             ConversationMenuCard(
-                onRename: {
-                    renameText = conversation.title
-                    pendingRename = conversation
-                    self.menu = nil
-                },
                 onDelete: {
                     pendingDelete = conversation
                     self.menu = nil
@@ -108,7 +137,8 @@ struct RootView: View {
                     self.menu = nil
                 }
             )
-            .offset(x: Theme.sidebarWidth + 6, y: max(84, menu.midY - 63))
+            .offset(x: x, y: y)
+            .transition(.opacity)
         }
     }
 }

@@ -1,12 +1,21 @@
 # Hermes Panel（iOS 客户端）
 
-独立 SwiftUI App，按需求文档实现：窄竖条对话侧栏 + 主聊天区、上下文用量标题、模型切换药丸、设置页（模型管理 / 归档）。
+独立 SwiftUI App，按 2026-12-12 定稿需求实现：汉堡抽屉式对话列表、顶部居中头像与上下文用量、全宽主聊天区、模型切换药丸、设置页（模型管理 / 归档）。
 
 ## 结构
 
-- `HermesPanel/Core` — 主题、模型、上下文用量、SSE 解析、Keychain、Hermes API 客户端、AppStore
-- `HermesPanel/Views` — RootView、SidebarView、ChatView、SettingsView、ArchiveView、AddModelView、ConnectView
-- `HermesPanelTests` — 用量格式、模型命名、SSE 解析单测
+- `HermesPanel/Core` — 主题、模型、上下文用量、SSE 解析、Keychain、持久化、Hermes API 客户端、AppStore
+- `HermesPanel/Views` — RootView、ConversationDrawer、ChatView、SettingsView、ArchiveView、AddModelView、ConnectView、MessageBubble、Components
+- `HermesPanelTests` — 用量格式、模型命名、session key、模型顺序、SSE 解析单测
+- `HermesPanelUITests` — 抽屉新建对话、模型切换、设置页删除按钮
+
+## 界面约定
+
+- 左上角汉堡按钮（两条杠圆形）打开对话列表抽屉；点遮罩或选中对话后收起。
+- 顶部中间：头像、`Hermes` 标题、上下文用量小字，三者居中；不显示机器人字样与用户名。
+- 右上角只有三个点菜单。
+- 输入栏：蓝色加号、消息框、模型药丸（显示当前模型名）、发送/停止；齿轮按钮在加号正上方。
+- 模型列表：标题「选择模型」，每行 `{提供方} / {模型名}`，右对齐，勾选在最右侧。
 
 ## 连接方式
 
@@ -19,10 +28,18 @@
 ## 构建
 
 ```
+make ipa        # xcodegen + Release 构建 + 打包 dist/HermesPanel-unsigned.ipa
+make test       # 模拟器上跑单测与 UI 测试
+```
+
+等价的手工命令：
+
+```
 xcodegen generate
 xcodebuild -project HermesPanel.xcodeproj -scheme HermesPanel \
   -configuration Release -sdk iphoneos -derivedDataPath build \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+./scripts/build-ipa.sh build
 ```
 
-CI（GitHub Actions, macos-15）先跑单测，再产出 `HermesPanel-unsigned.ipa` 工件。未签名 IPA 需自行签名/自签安装。
+CI（GitHub Actions, macos-15）先跑单测，再产出未签名 IPA 工件；`workflow_dispatch` 可额外生成 1.4 界面截图。未签名 IPA 需自行签名/自签安装。

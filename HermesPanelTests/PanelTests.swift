@@ -2,14 +2,14 @@ import XCTest
 @testable import HermesPanel
 
 final class ContextLimitsTests: XCTestCase {
-    func testUsageTextUsesThousands() {
+    func testUsageTextMatchesSpecFormat() {
         XCTAssertEqual(ContextLimits.usageText(used: 12400, limit: 1048576),
-                       "上下文 12.4k / 1,048k · 1.2%")
+                       "上下文 12,400 / 1,048,576 · 1.2%")
     }
 
     func testZeroUsage() {
         XCTAssertEqual(ContextLimits.usageText(used: 0, limit: 1048576),
-                       "上下文 0k / 1,048k · 0.0%")
+                       "上下文 0 / 1,048,576 · 0.0%")
     }
 
     func testKValueBoundaries() {
@@ -27,6 +27,14 @@ final class ContextLimitsTests: XCTestCase {
         XCTAssertEqual(ContextLimits.limit(forModel: "some-local-model"), ContextLimits.fallback)
     }
 
+    func testGatewayWindowWinsOverTable() {
+        let entry = ModelEntry.seeded(provider: "alpha",
+                                      model: "some-local-model",
+                                      displayName: "Local",
+                                      contextWindow: 32_000)
+        XCTAssertEqual(ContextLimits.limit(for: entry), 32_000)
+    }
+
     func testShortLimitText() {
         XCTAssertEqual(ContextLimits.limitText(forModel: "deepseek-v4-1-flash-1017"), "上下文 1,048k")
     }
@@ -42,6 +50,10 @@ final class ModelDisplayTests: XCTestCase {
     func testLabelMatchesListFormat() {
         let entry = ModelEntry.seeded(provider: "alpha", model: "deepseek-v4-1-flash-1017", displayName: "DeepSeek V4.1")
         XCTAssertEqual(entry.label, "alpha / DeepSeek V4.1")
+    }
+
+    func testBareVersionSuffixIsNotMislabelled() {
+        XCTAssertEqual(ModelDisplay.pretty("deepseek-v4-1"), "DeepSeek V4.1")
     }
 
     func testBadgeUsesTwoCharacters() {
@@ -83,7 +95,50 @@ final class SessionKeyTests: XCTestCase {
 
     func testTagStaysBoundedForLongIds() {
         let tag = Conversation.sessionTag(String(repeating: "a", count: 80))
-        XCTAssertLessThanOrEqual(tag.count, 21)
+        XCTAssertLessThanOrEqual(tag.count, 25)
+    }
+
+    func testTagIsASCIIOnlyForChineseModelNames() {
+        let tag = Conversation.sessionTag("深度求索-模型-一号")
+        XCTAssertTrue(tag.allSatisfy { $0.isASCII && ($0.isHexDigit || $0 == "-") },
+                      "unexpected header value: \(tag)")
+        XCTAssertEqual(tag.count, 8, "a fully non-ASCII id must fall back to the hash alone")
+    }
+
+    func testTagUsesEightHexDigits() {
+        let tag = Conversation.sessionTag("alpha|m1")
+        let suffix = tag.split(separator: "-").last.map(String.init) ?? ""
+        XCTAssertEqual(suffix.count, 8)
+        XCTAssertTrue(suffix.allSatisfy { $0.isHexDigit })
+    }
+}
+
+final class ModelOrderingTests: XCTestCase {
+    private func entry(_ provider: String) -> ModelEntry {
+        .seeded(provider: provider, model: "m-\(provider)", displayName: provider)
+    }
+
+    func testSavedOrderWins() {
+        let entries = [entry("a"), entry("b"), entry("c")]
+        let ordered = ModelOrdering.apply(["c|m-c", "a|m-a", "b|m-b"], to: entries)
+        XCTAssertEqual(ordered.map { $0.provider }, ["c", "a", "b"])
+    }
+
+    func testUnknownEntriesGoLastInGatewayOrder() {
+        let entries = [entry("a"), entry("fresh"), entry("b")]
+        let ordered = ModelOrdering.apply(["b|m-b", "a|m-a"], to: entries)
+        XCTAssertEqual(ordered.map { $0.provider }, ["b", "a", "fresh"])
+    }
+
+    func testEmptyOrderKeepsInput() {
+        let entries = [entry("a"), entry("b")]
+        XCTAssertEqual(ModelOrdering.apply([], to: entries).map { $0.provider }, ["a", "b"])
+    }
+
+    func testStaleIdsAreIgnored() {
+        let entries = [entry("a"), entry("b")]
+        let ordered = ModelOrdering.apply(["gone|m-gone", "b|m-b"], to: entries)
+        XCTAssertEqual(ordered.map { $0.provider }, ["b", "a"])
     }
 }
 

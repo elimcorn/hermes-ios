@@ -32,11 +32,14 @@ struct ModelOptionsProvider: Decodable {
     let slug: String
     let models: [String]?
     let isCurrent: Bool?
+    /// Optional: gateways that know the real window can report it per provider.
+    let contextWindow: Int?
 
     enum CodingKeys: String, CodingKey {
         case slug
         case models
         case isCurrent = "is_current"
+        case contextWindow = "context_window"
     }
 }
 
@@ -45,7 +48,15 @@ private struct ModelOptionsResponse: Decodable {
 }
 
 private struct ModelsResponse: Decodable {
-    struct Entry: Decodable { let id: String }
+    struct Entry: Decodable {
+        let id: String
+        let contextWindow: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case id
+            case contextWindow = "context_window"
+        }
+    }
     let data: [Entry]
 }
 
@@ -67,13 +78,20 @@ final class ActivityClock: @unchecked Sendable {
 final class HermesClient {
     /// Mobile links stall while the gateway runs tools, and a 60s default request
     /// timeout kills long streams. Keep the resource timeout well above one turn.
-    private let session: URLSession = {
+    private let session: URLSession
+
+    /// The session is injectable so tests can drive it through a URLProtocol stub.
+    init(session: URLSession? = nil) {
+        self.session = session ?? HermesClient.makeSession()
+    }
+
+    private static func makeSession() -> URLSession {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 300
         config.timeoutIntervalForResource = 3600
         config.waitsForConnectivity = false
         return URLSession(configuration: config)
-    }()
+    }
 
     static func describe(_ error: Error) -> String {
         if let urlError = error as? URLError {
@@ -168,7 +186,8 @@ final class HermesClient {
             for name in ordered {
                 let entry = ModelEntry.seeded(provider: provider.slug,
                                               model: name,
-                                              displayName: ModelDisplay.pretty(name))
+                                              displayName: ModelDisplay.pretty(name),
+                                              contextWindow: provider.contextWindow)
                 if seen.insert(entry.id).inserted {
                     entries.append(entry)
                 }
@@ -201,7 +220,12 @@ final class HermesClient {
                                      message: String(data: data, encoding: .utf8)?.prefix(200).description ?? "")
         }
         let decoded = try decode(ModelsResponse.self, from: data)
-        return decoded.data.map { .seeded(provider: "hermes", model: $0.id, displayName: ModelDisplay.pretty($0.id)) }
+        return decoded.data.map {
+            .seeded(provider: "hermes",
+                    model: $0.id,
+                    displayName: ModelDisplay.pretty($0.id),
+                    contextWindow: $0.contextWindow)
+        }
     }
 
     func streamChat(endpoint: ChatEndpoint, messages: [[String: Any]]) -> AsyncThrowingStream<StreamEvent, Error> {

@@ -34,17 +34,21 @@ final class AppStore: ObservableObject {
     private var lastActivity: [String: Date] = [:]
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
+    /// User-defined model order. It is the failover priority, so it has to survive
+    /// reconnects instead of being rebuilt from the gateway's own order.
+    private var modelOrder: [String] = []
+
     private static let serverTokenAccount = "hermes.server.token"
 
-    private struct PersistedState: Codable {
-        var conversations: [Conversation]
-        var models: [ModelEntry]
-        var serverURL: String
-        var selectedID: String?
-        var appearance: String?
-        var modelHealth: [String: ModelHealth]?
-        var defaultModelID: String?
-    }
+    /// Chunks arrive far faster than the screen can use them; 20 fps is plenty.
+    private static let flushInterval: TimeInterval = 0.05
+
+    /// How many of the newest user turns keep their images in the request body.
+    private static let imageTurnBudget = 3
+
+    /// Total characters of attached file bodies in one request. Allocated newest
+    /// first, so a long conversation keeps the freshest files instead of the oldest.
+    private static let fileCharBudget = 60_000
 
     static var isDemoMode: Bool {
         ProcessInfo.processInfo.arguments.contains("-uiDemo")
@@ -113,11 +117,19 @@ final class AppStore: ObservableObject {
         guard HermesClient.endpointURL(base: address, path: "/v1/models") != nil else {
             return "API 地址格式不正确"
         }
-        let secret = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Re-saving a server (new port, new host) must not force the user to paste
+        // the key again; an empty field means "keep the one in the keychain".
+        var secret = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if secret.isEmpty, let saved = Keychain.value(account: Self.serverTokenAccount) {
+            secret = saved
+        }
         guard !secret.isEmpty else { return "请填写访问密钥" }
 
         do {
             let entries = try await fetchEntries(base: address, token: secret)
+            guard !entries.isEmpty else {
+                return "网关没有返回任何模型，请检查地址与密钥"
+            }
             guard Keychain.set(secret, account: Self.serverTokenAccount) else {
                 return "无法保存访问密钥"
             }
@@ -132,7 +144,7 @@ final class AppStore: ObservableObject {
             persist()
             return nil
         } catch {
-            return (error as? HermesError)?.message ?? error.localizedDescription
+            return Self.friendly(error)
         }
     }
 
@@ -144,11 +156,11 @@ final class AppStore: ObservableObject {
         }
     }
 
-    /// Reconnecting must not keep the previous server's providers around, and must
-    /// never throw away locally added endpoints.
+    /// Reconnecting must not keep the previous server's providers around, must never
+    /// throw away locally added endpoints, and must keep the user's ordering.
     private func applyGatewayEntries(_ entries: [ModelEntry]) {
         let custom = models.filter { $0.isCustom }
-        models = entries + custom
+        models = ModelOrdering.apply(modelOrder, to: entries) + custom
         let valid = Set(models.map { $0.id })
         for index in conversations.indices {
             if let id = conversations[index].modelID, !valid.contains(id) {
@@ -162,6 +174,7 @@ final class AppStore: ObservableObject {
             defaultModelID = models.first?.id
         }
         modelHealth = modelHealth.filter { valid.contains($0.key) }
+        syncModelOrder()
     }
 
     func testConnection(urlString: String, token: String) async -> String {
@@ -175,7 +188,7 @@ final class AppStore: ObservableObject {
             let code = try await client.probeConnection(base: address, token: secret)
             return "连接正常（HTTP \(code)）"
         } catch {
-            return (error as? HermesError)?.message ?? error.localizedDescription
+            return Self.friendly(error)
         }
     }
 
@@ -223,15 +236,6 @@ final class AppStore: ObservableObject {
         persist()
     }
 
-    func rename(_ conversation: Conversation, to title: String) {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let index = conversations.firstIndex(where: { $0.id == conversation.id }) else { return }
-        conversations[index].title = String(trimmed.prefix(24))
-        conversations[index].updatedAt = Date()
-        persist()
-    }
-
     /// Switching the model is a per-conversation action: it never touches other
     /// conversations, and it never interrupts the turn that is already streaming.
     func setModel(_ entry: ModelEntry, for conversationID: String) {
@@ -250,7 +254,12 @@ final class AppStore: ObservableObject {
         guard let index = models.firstIndex(where: { $0.id == entry.id }), index > 0 else { return }
         let item = models.remove(at: index)
         models.insert(item, at: 0)
+        syncModelOrder()
         persist()
+    }
+
+    private func syncModelOrder() {
+        modelOrder = models.map { $0.id }
     }
 
     // MARK: - Model management
@@ -277,11 +286,13 @@ final class AppStore: ObservableObject {
                                model: finalModel,
                                displayName: display,
                                baseURL: address,
-                               keychainAccount: account)
+                               keychainAccount: account,
+                               contextWindow: nil)
         models.append(entry)
         if models.count == 1 {
             defaultModelID = entry.id
         }
+        syncModelOrder()
         persist()
         return nil
     }
@@ -332,6 +343,7 @@ final class AppStore: ObservableObject {
         if defaultModelID == entry.id {
             defaultModelID = models.first?.id
         }
+        syncModelOrder()
         persist()
     }
 
@@ -427,13 +439,21 @@ final class AppStore: ObservableObject {
 
                 while true {
                     if Task.isCancelled { break outer }
+                    var buffer = ""
+                    var lastFlush = Date()
                     do {
                         for try await event in self.client.streamChat(endpoint: candidate.endpoint,
                                                                       messages: history) {
                             switch event {
                             case let .delta(chunk):
                                 if !received { received = true }
-                                self.append(chunk, to: conversationID, messageID: assistant.id)
+                                buffer += chunk
+                                if Date().timeIntervalSince(lastFlush) >= Self.flushInterval {
+                                    let pending = buffer
+                                    buffer = ""
+                                    lastFlush = Date()
+                                    self.append(pending, to: conversationID, messageID: assistant.id)
+                                }
                             case let .usage(prompt, completion):
                                 self.updateUsage(conversationID: conversationID, prompt: prompt, completion: completion)
                             case let .served(name):
@@ -442,18 +462,29 @@ final class AppStore: ObservableObject {
                                 break
                             }
                         }
+                        if !buffer.isEmpty {
+                            self.append(buffer, to: conversationID, messageID: assistant.id)
+                            buffer = ""
+                        }
                         failure = nil
                         answered = candidate.entry
                         self.recordHealth(candidate.entry, state: "ok", cooldown: 0)
                         break
                     } catch is CancellationError {
+                        if !buffer.isEmpty {
+                            self.append(buffer, to: conversationID, messageID: assistant.id)
+                        }
                         failure = nil
                         break outer
                     } catch {
-                        failure = (error as? HermesError)?.message ?? error.localizedDescription
+                        if !buffer.isEmpty {
+                            self.append(buffer, to: conversationID, messageID: assistant.id)
+                            buffer = ""
+                        }
+                        failure = Self.friendly(error)
                         // A partial answer must not be replayed on another model.
                         if received { break }
-                        let verdict = Self.classify(failure ?? "")
+                        let verdict = Self.classify(error)
                         self.recordHealth(candidate.entry, state: verdict.0, cooldown: verdict.1)
                         if !retriedTransport, Self.isTransportDrop(error) {
                             retriedTransport = true
@@ -483,15 +514,6 @@ final class AppStore: ObservableObject {
 
     // MARK: - Model health
 
-    /// Remembers which model actually answered the last turn, so the picker can
-    /// show what is being used right now.
-    func lastServedModel(for conversation: Conversation) -> ModelEntry? {
-        guard let name = conversation.messages.last(where: { $0.role == .assistant })?.servedModel else {
-            return nil
-        }
-        return models.first { $0.model == name || ModelDisplay.pretty($0.model) == ModelDisplay.pretty(name) }
-    }
-
     func health(for entry: ModelEntry) -> ModelHealth? {
         guard let health = modelHealth[entry.id] else { return nil }
         if let until = health.until, until < Date() { return nil }
@@ -515,18 +537,39 @@ final class AppStore: ObservableObject {
         persist()
     }
 
-    private static func classify(_ message: String) -> (String, TimeInterval) {
-        let text = message.lowercased()
-        if text.contains("429") || text.contains("at capacity") || text.contains("rate limit")
-            || text.contains("usage is used up") || text.contains("额度") {
-            return ("limited", 600)
-        }
-        // Only real auth failures; a bare "auth" substring also matches "author".
-        if text.contains("401") || text.contains("unauthorized") || text.contains("invalid_api_key")
-            || text.contains("invalid api key") || text.contains("not logged") {
-            return ("unauth", 3600)
+    /// Maps a failure to the health state used for failover ordering.
+    private static func classify(_ error: Error) -> (String, TimeInterval) {
+        if let hermes = error as? HermesError, case let .server(status, _) = hermes {
+            if status == 429 { return ("limited", 600) }
+            if status == 401 || status == 403 { return ("unauth", 3600) }
+            return ("failed", 300)
         }
         return ("failed", 300)
+    }
+
+    /// One short Chinese sentence the bubble can show, instead of a raw dump.
+    static func friendly(_ error: Error) -> String {
+        if let hermes = error as? HermesError {
+            switch hermes {
+            case .badURL:
+                return "API 地址格式不正确"
+            case let .server(status, message):
+                if status == 401 || status == 403 {
+                    return "密钥无效或没有权限，请到设置里更新"
+                }
+                if status == 429 {
+                    return "该模型额度或频率受限，稍后再试"
+                }
+                if status >= 500 {
+                    return "服务器暂时不可用（\(status)），请稍后重试"
+                }
+                let detail = message.isEmpty ? "" : "：\(String(message.prefix(80)))"
+                return "请求被拒绝（\(status)）\(detail)"
+            case let .transport(message):
+                return message
+            }
+        }
+        return HermesClient.describe(error)
     }
 
     private func setServedModel(_ name: String, conversationID: String, messageID: String) {
@@ -616,6 +659,7 @@ final class AppStore: ObservableObject {
               let last = conversations[index].messages.indices.last,
               conversations[index].messages[last].role == .assistant else { return }
         conversations[index].messages[last].failed = true
+        conversations[index].messages[last].failureReason = "连接已中断"
         persist()
     }
 
@@ -634,7 +678,8 @@ final class AppStore: ObservableObject {
     }
 
     private func append(_ chunk: String, to conversationID: String, messageID: String) {
-        guard let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+        guard !chunk.isEmpty,
+              let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
               let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID })
         else { return }
         conversations[conversationIndex].messages[messageIndex].text += chunk
@@ -660,13 +705,14 @@ final class AppStore: ObservableObject {
         }
         let text = conversations[conversationIndex].messages[messageIndex].text
         if let failure {
+            // The reason lives beside the text, never inside it: the next request
+            // must not replay "发送失败：…" as if the model had said it.
             conversations[conversationIndex].messages[messageIndex].failed = true
-            if text.isEmpty {
-                conversations[conversationIndex].messages[messageIndex].text = "发送失败：\(failure)"
-            }
+            conversations[conversationIndex].messages[messageIndex].failureReason = failure
             lastError = failure
         } else if text.isEmpty {
-            conversations[conversationIndex].messages[messageIndex].text = "（没有返回内容）"
+            conversations[conversationIndex].messages[messageIndex].failed = true
+            conversations[conversationIndex].messages[messageIndex].failureReason = "模型没有返回内容"
         }
         conversations[conversationIndex].updatedAt = Date()
         persist()
@@ -689,17 +735,52 @@ final class AppStore: ObservableObject {
     }
 
     private func payloadMessages(_ messages: [ChatMessage]) -> [[String: Any]] {
-        messages.compactMap { message -> [String: Any]? in
+        // Only the newest few user turns keep their images: base64 history grows
+        // fast and most gateways reject a very large body outright.
+        var remainingImageTurns = Self.imageTurnBudget
+        var keepImages = Set<String>()
+        for message in messages.reversed() where message.role == .user {
+            guard message.attachments.contains(where: { $0.kind == .image }) else { continue }
+            if remainingImageTurns > 0 {
+                keepImages.insert(message.id)
+                remainingImageTurns -= 1
+            }
+        }
+
+        var fileBudget = Self.fileCharBudget
+        var keepFileBody = Set<String>()
+        for message in messages.reversed() where message.role == .user {
+            let files = message.attachments.filter { $0.kind == .file }
+            guard !files.isEmpty else { continue }
+            let cost = files.reduce(0) { $0 + ($1.textBody?.count ?? 0) }
+            if cost <= fileBudget {
+                keepFileBody.insert(message.id)
+                fileBudget -= cost
+            }
+        }
+
+        return messages.compactMap { message -> [String: Any]? in
+            // Failed turns carry UI-only text; sending them back would poison the context.
+            if message.role == .assistant, message.failed { return nil }
+
             var text = message.text
             for attachment in message.attachments where attachment.kind == .file {
                 if let body = attachment.textBody, !body.isEmpty {
-                    text += "\n\n[文件 \(attachment.name)]\n\(body)"
+                    if keepFileBody.contains(message.id) {
+                        text += "\n\n[文件 \(attachment.name)]\n\(body)"
+                    } else {
+                        text += "\n\n[文件 \(attachment.name)]（内容已省略）"
+                    }
                 } else {
                     text += "\n\n[文件 \(attachment.name)]"
                 }
             }
             var imageParts: [[String: Any]] = []
             for attachment in message.attachments where attachment.kind == .image {
+                guard keepImages.contains(message.id) else {
+                    text += "\n\n[图片 \(attachment.name) 已省略]"
+                    continue
+                }
                 guard let data = attachment.data else { continue }
                 imageParts.append(["type": "image_url",
                                    "image_url": ["url": "data:image/jpeg;base64,\(data.base64EncodedString())"]])
@@ -717,16 +798,6 @@ final class AppStore: ObservableObject {
 
     // MARK: - Persistence
 
-    private static var dataDirectory: URL {
-        FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("HermesPanel", isDirectory: true)
-    }
-
-    private static var stateFile: URL {
-        dataDirectory.appendingPathComponent("state.json")
-    }
-
     private func loadDemo() {
         models = [
             .seeded(provider: "alpha", model: "deepseek-v4-1-flash-1017", displayName: "DeepSeek V4.1"),
@@ -735,6 +806,7 @@ final class AppStore: ObservableObject {
             .seeded(provider: "delta", model: "DeepSeek-V4.1-Flash", displayName: "DeepSeek V4.1")
         ]
         defaultModelID = models.first?.id
+        modelOrder = models.map { $0.id }
         serverURL = "https://api.example.com:8443"
         hasToken = true
 
@@ -743,14 +815,14 @@ final class AppStore: ObservableObject {
         main.messages = [
             ChatMessage(role: .user, text: "先按定稿布局把骨架搭起来。", date: yesterday),
             ChatMessage(role: .assistant,
-                        text: "骨架已就位：侧栏、标题栏、输入栏三段结构都能跑。",
+                        text: "骨架已就位：顶部居中、汉堡抽屉、输入栏三段结构都能跑。",
                         date: yesterday.addingTimeInterval(60)),
             ChatMessage(role: .user, text: "按这份需求把面板做出来。"),
             ChatMessage(role: .assistant,
-                        text: "已按定稿布局实现：左侧窄竖条对话栏，标题栏显示对话标题与上下文用量，输入栏保留模型药丸。")
+                        text: "已按 1.4 定稿实现：对话列表收进左上角汉堡抽屉，主聊天区占满宽度，顶部头像、标题与上下文用量居中。")
         ]
-        main.promptTokens = 12_000
-        main.completionTokens = 400
+        main.promptTokens = 12_400
+        main.completionTokens = 0
 
         var others = ["模型切换测试", "长按菜单", "归档与设置", "接口调试", "会话列表"].map {
             Conversation(title: $0, modelID: models.first?.id)
@@ -773,34 +845,31 @@ final class AppStore: ObservableObject {
                                    selectedID: selectedID,
                                    appearance: appearance.rawValue,
                                    modelHealth: modelHealth,
-                                   defaultModelID: defaultModelID)
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(state) else { return }
+                                   defaultModelID: defaultModelID,
+                                   modelOrder: modelOrder)
         do {
-            try FileManager.default.createDirectory(at: Self.dataDirectory, withIntermediateDirectories: true)
-            var directory = Self.dataDirectory
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try? directory.setResourceValues(values)
-            try data.write(to: Self.stateFile, options: .atomic)
+            try Persistence.save(state)
         } catch {
             lastError = "本地存储失败"
         }
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: Self.stateFile) else { return }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard let state = try? decoder.decode(PersistedState.self, from: data) else { return }
-        conversations = state.conversations
-        models = state.models
-        serverURL = state.serverURL
-        selectedID = state.selectedID
-        appearance = AppAppearance(rawValue: state.appearance ?? "system") ?? .system
-        modelHealth = state.modelHealth ?? [:]
-        defaultModelID = state.defaultModelID
-        hasToken = Keychain.value(account: Self.serverTokenAccount) != nil
+        do {
+            guard let state = try Persistence.load() else { return }
+            conversations = state.conversations
+            models = state.models
+            serverURL = state.serverURL
+            selectedID = state.selectedID
+            appearance = AppAppearance(rawValue: state.appearance ?? "system") ?? .system
+            modelHealth = state.modelHealth ?? [:]
+            defaultModelID = state.defaultModelID
+            modelOrder = state.modelOrder ?? state.models.map { $0.id }
+            hasToken = Keychain.value(account: Self.serverTokenAccount) != nil
+        } catch {
+            if let backup = Persistence.backupUnreadable() {
+                lastError = "本地数据无法读取，已备份为 \(backup.lastPathComponent)"
+            }
+        }
     }
 }

@@ -35,6 +35,8 @@
 	</array>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>选择图片发送给 Hermes。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>连接同一局域网内的 Hermes 网关时需要使用本地网络。</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSAppTransportSecurity</key>
