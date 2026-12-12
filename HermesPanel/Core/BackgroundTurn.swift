@@ -19,6 +19,9 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate {
 
     private var session: URLSession?
     private var jobs: [Int: [String: String]] = [:]
+    /// `submit` runs on the main actor while the delegate callbacks arrive on the
+    /// session's own queue; every job lookup goes through this lock.
+    private let lock = NSLock()
     /// Set by the app delegate when iOS relaunches the app for background events.
     var completionHandler: (() -> Void)?
 
@@ -52,11 +55,15 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate {
         } catch {
             return false
         }
-        let task = session.uploadTask(with: request, fromFile: file)
+        var upload = request
+        upload.httpBody = nil   // the file is the body for an upload task
+        let task = session.uploadTask(with: upload, fromFile: file)
         task.taskDescription = "\(conversationID)|\(messageID)|\(model)"
+        lock.lock()
         jobs[task.taskIdentifier] = ["conversation": conversationID,
                                      "message": messageID,
                                      "model": model]
+        lock.unlock()
         task.resume()
         return true
     }
@@ -66,7 +73,7 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate {
     func urlSession(_ session: URLSession,
                     downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
-        let info = jobs.removeValue(forKey: downloadTask.taskIdentifier) ?? Self.describe(downloadTask)
+        let info = takeJob(downloadTask)
         let data = (try? Data(contentsOf: location)) ?? Data()
         let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
         if let text = Self.answer(from: data), !text.isEmpty {
@@ -81,7 +88,7 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let error else { return }
         if (error as? URLError)?.code == .cancelled { return }
-        let info = jobs.removeValue(forKey: task.taskIdentifier) ?? Self.describe(task)
+        let info = takeJob(task)
         deliver(text: nil, failure: error.localizedDescription, info: info)
     }
 
@@ -103,6 +110,13 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate {
             NotificationCenter.default.post(name: Self.finished, object: nil, userInfo: payload)
             Self.notifyUser(text: text, failure: failure)
         }
+    }
+
+    private func takeJob(_ task: URLSessionTask) -> [String: String] {
+        lock.lock()
+        let stored = jobs.removeValue(forKey: task.taskIdentifier)
+        lock.unlock()
+        return stored ?? Self.describe(task)
     }
 
     private static func describe(_ task: URLSessionTask) -> [String: String] {
