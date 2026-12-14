@@ -4,8 +4,8 @@
 
 ## 结构
 
-- `HermesPanel/Core` — 主题、模型、上下文用量、SSE 解析、Keychain、持久化、Hermes API 客户端、AppStore、技能/工具集模型、定时任务、本地通知
-- `HermesPanel/Views` — RootView、ConversationDrawer、ChatView、SettingsView、ArchiveView、AddModelView、ConnectView、CapabilitiesView、RoutinesView、MessageBubble、Components
+- `HermesPanel/Core` — 主题、模型、上下文用量、SSE 解析、Keychain、持久化、Hermes API 客户端、AppStore、技能/工具集模型、定时任务、本地通知、多服务器（Backends）
+- `HermesPanel/Views` — RootView、ConversationDrawer、ChatView、SettingsView、ArchiveView、AddModelView、ConnectView、CapabilitiesView、RoutinesView、BackendsView、MessageBubble、Components
 - `HermesPanelTests` — 用量格式、模型命名、session key、模型顺序、SSE 解析单测
 - `HermesPanelUITests` — 抽屉新建对话、模型切换、设置页删除按钮
 
@@ -24,6 +24,8 @@
 模型列表来自网关 `/api/model/options`（列出每个提供方的全部模型，DeepSeek V4.1 排最前），"添加新模型"为本地自定义端点，直接调用其 `/chat/completions`，显示名与模型 ID 可分别填写。
 
 设置 → 技能与工具只读浏览网关 `/v1/skills` 与 `/v1/toolsets`（技能可搜索、看完整说明；工具集可展开查看工具名与启用/配置状态）。模型列表读取 `/api/model/options` 的 `capabilities`，推理模型带「思考」标记。
+
+设置 → 服务器支持保存多个网关（桌面端称 machines）并随时切换：列表可切换、重命名、删除，添加前先验证地址与密钥；每个服务器各自保存对话、模型、归档与密钥（钥匙串账号 `hermes.server.token.<id>`，原网关沿用 `hermes.server.token` 与 `state.json`，升级不丢数据），存档文件为 `state-<id>.json`。
 
 设置 → 定时任务对接网关 `/api/jobs`：查看全部任务（下次运行、上次结果、暂停/失败原因），支持新建、编辑、暂停/恢复、立即触发、删除；计划按北京时间（`Asia/Shanghai`）执行，支持 cron 表达式与 `every 30m` 等写法。
 

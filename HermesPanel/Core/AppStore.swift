@@ -8,6 +8,9 @@ final class AppStore: ObservableObject {
     @Published private(set) var models: [ModelEntry] = []
     @Published private(set) var serverURL: String = ""
     @Published private(set) var hasToken = false
+    /// All gateways the user has added (desktop calls them machines) and the active one.
+    @Published private(set) var backends: [Backend] = []
+    @Published private(set) var activeBackendID: String = BackendStore.legacyID
     @Published var selectedID: String?
     @Published private(set) var streaming: Set<String> = []
     /// Message ids whose approval answer is in flight; their buttons are disabled.
@@ -48,7 +51,9 @@ final class AppStore: ObservableObject {
     /// reconnects instead of being rebuilt from the gateway's own order.
     private var modelOrder: [String] = []
 
-    private static let serverTokenAccount = "hermes.server.token"
+    /// Keychain account of the active backend's key. The original gateway keeps the
+    /// old account name so upgrades don't ask for the key again.
+    private var serverTokenAccount: String { BackendStore.tokenAccount(for: activeBackendID) }
 
     /// Chunks arrive far faster than the screen can use them; 20 fps is plenty.
     private static let flushInterval: TimeInterval = 0.05
@@ -144,7 +149,7 @@ final class AppStore: ObservableObject {
         // Re-saving a server (new port, new host) must not force the user to paste
         // the key again; an empty field means "keep the one in the keychain".
         var secret = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if secret.isEmpty, let saved = Keychain.value(account: Self.serverTokenAccount) {
+        if secret.isEmpty, let saved = Keychain.value(account: serverTokenAccount) {
             secret = saved
         }
         guard !secret.isEmpty else { return "请填写访问密钥" }
@@ -154,11 +159,12 @@ final class AppStore: ObservableObject {
             guard !entries.isEmpty else {
                 return "网关没有返回任何模型，请检查地址与密钥"
             }
-            guard Keychain.set(secret, account: Self.serverTokenAccount) else {
+            guard Keychain.set(secret, account: serverTokenAccount) else {
                 return "无法保存访问密钥"
             }
             serverURL = address
             hasToken = true
+            recordActiveBackend(url: address)
             supportsRuns = false
             supportsServerSessions = false
             serverSessions = []
@@ -215,7 +221,7 @@ final class AppStore: ObservableObject {
     func testConnection(urlString: String, token: String) async -> String {
         let address = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         var secret = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if secret.isEmpty, let saved = Keychain.value(account: Self.serverTokenAccount) {
+        if secret.isEmpty, let saved = Keychain.value(account: serverTokenAccount) {
             secret = saved
         }
         guard !secret.isEmpty else { return "请先填写访问密钥" }
@@ -657,7 +663,7 @@ final class AppStore: ObservableObject {
         if runsProbed { return }
         runsProbed = true
         guard !serverURL.isEmpty,
-              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+              let token = Keychain.value(account: serverTokenAccount) else { return }
         supportsRuns = await client.supportsRuns(base: serverURL, token: token)
         supportsServerSessions = await client.supportsSessions(base: serverURL, token: token)
     }
@@ -726,7 +732,7 @@ final class AppStore: ObservableObject {
     /// so the transcript becomes visible to Telegram, CLI and the desktop app.
     private func bindServerSession(runID: String, conversationID: String) async {
         guard supportsServerSessions, !serverURL.isEmpty,
-              let token = Keychain.value(account: Self.serverTokenAccount),
+              let token = Keychain.value(account: serverTokenAccount),
               let index = conversations.firstIndex(where: { $0.id == conversationID }),
               conversations[index].serverSessionID == nil else { return }
         guard let status = try? await client.runStatus(base: serverURL, token: token, runID: runID),
@@ -746,7 +752,7 @@ final class AppStore: ObservableObject {
                           messageID: String,
                           resetText: Bool) async -> TurnOutcome {
         guard !serverURL.isEmpty,
-              let token = Keychain.value(account: Self.serverTokenAccount) else {
+              let token = Keychain.value(account: serverTokenAccount) else {
             return .failed("尚未连接 Hermes 服务器")
         }
         if resetText {
@@ -943,7 +949,7 @@ final class AppStore: ObservableObject {
     /// the stream was suspended. Ask the status once and restore the card.
     private func refreshPendingApprovals() {
         guard !Self.isDemoMode, !serverURL.isEmpty,
-              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+              let token = Keychain.value(account: serverTokenAccount) else { return }
         let base = serverURL
         for conversation in conversations {
             guard let pending = conversation.messages.last(where: { $0.role == .assistant && $0.runID != nil }),
@@ -997,7 +1003,7 @@ final class AppStore: ObservableObject {
               let request = conversations[conversationIndex].messages[messageIndex].approval,
               let runID = conversations[conversationIndex].messages[messageIndex].runID,
               !serverURL.isEmpty,
-              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+              let token = Keychain.value(account: serverTokenAccount) else { return }
         approvalSubmitting.insert(messageID)
         let base = serverURL
         let requestID = request.requestID
@@ -1044,7 +1050,7 @@ final class AppStore: ObservableObject {
         guard let conversation = conversations.first(where: { $0.id == conversationID }),
               let runID = conversation.messages.last(where: { $0.role == .assistant && $0.runID != nil })?.runID,
               !serverURL.isEmpty,
-              let token = Keychain.value(account: Self.serverTokenAccount) else {
+              let token = Keychain.value(account: serverTokenAccount) else {
             return "当前没有正在运行的回合"
         }
         do {
@@ -1251,7 +1257,7 @@ final class AppStore: ObservableObject {
             // download task instead: iOS wakes us with the finished stream.
             if let pending = conversations[index].messages.last(where: { $0.role == .assistant && $0.runID != nil }),
                let runID = pending.runID,
-               let token = Keychain.value(account: Self.serverTokenAccount),
+               let token = Keychain.value(account: serverTokenAccount),
                let request = client.runWatchRequest(base: serverURL, token: token, runID: runID),
                BackgroundTurnRunner.shared.watch(request: request,
                                                  conversationID: id,
@@ -1403,7 +1409,7 @@ final class AppStore: ObservableObject {
         if let index = conversations.firstIndex(where: { $0.id == conversationID }),
            let runID = conversations[index].messages.last(where: { $0.role == .assistant && $0.runID != nil })?.runID,
            !serverURL.isEmpty,
-           let token = Keychain.value(account: Self.serverTokenAccount) {
+           let token = Keychain.value(account: serverTokenAccount) {
             let base = serverURL
             Task { [weak self] in
                 await self?.client.stopRun(base: base, token: token, runID: runID)
@@ -1504,7 +1510,7 @@ final class AppStore: ObservableObject {
                                 model: entry.model,
                                 sessionKey: conversation.sessionKey(for: entry.id))
         }
-        guard let token = Keychain.value(account: Self.serverTokenAccount),
+        guard let token = Keychain.value(account: serverTokenAccount),
               let url = HermesClient.chatURL(base: serverURL) else { return nil }
         return ChatEndpoint(url: url, token: token, provider: entry.provider,
                             model: entry.model,
@@ -1585,7 +1591,7 @@ final class AppStore: ObservableObject {
     /// success; pass `force` to pull again (pull-to-refresh in the browser).
     func refreshCapabilities(force: Bool = false) async {
         guard !Self.isDemoMode, !serverURL.isEmpty,
-              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+              let token = Keychain.value(account: serverTokenAccount) else { return }
         if capabilitiesLoading { return }
         if capabilitiesLoaded && !force { return }
         capabilitiesLoading = true
@@ -1612,7 +1618,7 @@ final class AppStore: ObservableObject {
     func refreshServerSessions() async {
         if !runsProbed { await probeRunsIfNeeded() }
         guard supportsServerSessions, !serverURL.isEmpty,
-              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+              let token = Keychain.value(account: serverTokenAccount) else { return }
         if serverSessionsLoading { return }
         serverSessionsLoading = true
         defer { serverSessionsLoading = false }
@@ -1682,7 +1688,7 @@ final class AppStore: ObservableObject {
               !streaming.contains(conversationID),
               !hasActiveRun(conversationID),
               !serverURL.isEmpty,
-              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+              let token = Keychain.value(account: serverTokenAccount) else { return }
         do {
             let rows = try await client.serverSessionMessages(base: serverURL, token: token, sessionID: sessionID)
             guard let index = conversations.firstIndex(where: { $0.id == conversationID }),
@@ -1697,7 +1703,7 @@ final class AppStore: ObservableObject {
 
     /// Forks a server session and opens the fork.
     func forkServerSession(sessionID: String) async {
-        guard !serverURL.isEmpty, let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else { return }
         do {
             let fork = try await client.forkServerSession(base: serverURL, token: token, sessionID: sessionID)
             await refreshServerSessions()
@@ -1711,7 +1717,7 @@ final class AppStore: ObservableObject {
     func renameServerSession(sessionID: String, title: String) async {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        guard !serverURL.isEmpty, let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else { return }
         do {
             let updated = try await client.updateServerSession(base: serverURL, token: token,
                                                                sessionID: sessionID, title: trimmed)
@@ -1731,7 +1737,7 @@ final class AppStore: ObservableObject {
     /// Deletes the session on the server and drops the local conversation bound
     /// to it — the transcript no longer exists anywhere.
     func deleteServerSession(sessionID: String) async {
-        guard !serverURL.isEmpty, let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else { return }
         do {
             try await client.deleteServerSession(base: serverURL, token: token, sessionID: sessionID)
             serverSessions.removeAll { $0.id == sessionID }
@@ -1747,7 +1753,7 @@ final class AppStore: ObservableObject {
 
     /// Mirrors archive state to the server for bound sessions (best effort).
     private func syncServerArchive(sessionID: String, archived: Bool) {
-        guard !serverURL.isEmpty, let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else { return }
         let base = serverURL
         Task { [weak self] in
             guard let self else { return }
@@ -1770,7 +1776,7 @@ final class AppStore: ObservableObject {
     /// pass `force` to pull again (pull-to-refresh in the routines screen).
     func refreshJobs(force: Bool = false) async {
         guard !Self.isDemoMode, !serverURL.isEmpty,
-              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+              let token = Keychain.value(account: serverTokenAccount) else { return }
         if jobsLoading { return }
         if jobsLoaded && !force { return }
         jobsLoading = true
@@ -1799,7 +1805,7 @@ final class AppStore: ObservableObject {
     /// row flips immediately instead of waiting for a full refresh.
     func setJobEnabled(_ job: CronJob, enabled: Bool) async {
         guard !Self.isDemoMode, !serverURL.isEmpty,
-              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+              let token = Keychain.value(account: serverTokenAccount) else { return }
         if jobBusy.contains(job.id) { return }
         jobBusy.insert(job.id)
         defer { jobBusy.remove(job.id) }
@@ -1816,7 +1822,7 @@ final class AppStore: ObservableObject {
     /// Asks the gateway to run the job right away (it queues behind the scheduler).
     func runJobNow(_ job: CronJob) async {
         guard !Self.isDemoMode, !serverURL.isEmpty,
-              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+              let token = Keychain.value(account: serverTokenAccount) else { return }
         if jobBusy.contains(job.id) { return }
         jobBusy.insert(job.id)
         defer { jobBusy.remove(job.id) }
@@ -1832,7 +1838,7 @@ final class AppStore: ObservableObject {
 
     func deleteJob(_ job: CronJob) async {
         guard !Self.isDemoMode, !serverURL.isEmpty,
-              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+              let token = Keychain.value(account: serverTokenAccount) else { return }
         if jobBusy.contains(job.id) { return }
         jobBusy.insert(job.id)
         defer { jobBusy.remove(job.id) }
@@ -1850,7 +1856,7 @@ final class AppStore: ObservableObject {
     func saveJob(id: String?, name: String, schedule: String,
                  prompt: String, deliver: String) async -> Bool {
         guard !Self.isDemoMode, !serverURL.isEmpty,
-              let token = Keychain.value(account: Self.serverTokenAccount) else { return false }
+              let token = Keychain.value(account: serverTokenAccount) else { return false }
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedSchedule = schedule.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty, !trimmedSchedule.isEmpty else {
@@ -1934,15 +1940,24 @@ final class AppStore: ObservableObject {
                                    defaultModelID: defaultModelID,
                                    modelOrder: modelOrder)
         do {
-            try Persistence.save(state)
+            try Persistence.save(state, backendID: activeBackendID)
         } catch {
             lastError = "本地存储失败"
         }
     }
 
     private func load() {
+        if let index = BackendStore.load(), !index.backends.isEmpty {
+            backends = index.backends
+            activeBackendID = index.backends.contains { $0.id == index.activeID }
+                ? index.activeID
+                : index.backends[0].id
+        }
         do {
-            guard let state = try Persistence.load() else { return }
+            guard let state = try Persistence.load(backendID: activeBackendID) else {
+                adoptLegacyBackendIfNeeded()
+                return
+            }
             conversations = state.conversations
             models = state.models
             serverURL = state.serverURL
@@ -1951,11 +1966,163 @@ final class AppStore: ObservableObject {
             modelHealth = state.modelHealth ?? [:]
             defaultModelID = state.defaultModelID
             modelOrder = state.modelOrder ?? state.models.map { $0.id }
-            hasToken = Keychain.value(account: Self.serverTokenAccount) != nil
+            hasToken = Keychain.value(account: serverTokenAccount) != nil
+            adoptLegacyBackendIfNeeded()
         } catch {
-            if let backup = Persistence.backupUnreadable() {
+            if let backup = Persistence.backupUnreadable(backendID: activeBackendID) {
                 lastError = "本地数据无法读取，已备份为 \(backup.lastPathComponent)"
             }
         }
+    }
+
+    /// Builds before multi-server support only knew one gateway. Register it as the
+    /// first backend entry so the settings list reflects what is already connected.
+    private func adoptLegacyBackendIfNeeded() {
+        guard backends.isEmpty, !serverURL.isEmpty else { return }
+        backends = [Backend(id: BackendStore.legacyID,
+                            name: BackendStore.defaultName(for: serverURL),
+                            url: serverURL)]
+        persistBackends()
+    }
+
+    // MARK: - Backends (machines)
+
+    var activeBackend: Backend? {
+        backends.first { $0.id == activeBackendID }
+    }
+
+    private func persistBackends() {
+        if Self.isDemoMode { return }
+        BackendStore.save(BackendStore.Index(backends: backends, activeID: activeBackendID))
+    }
+
+    private func recordActiveBackend(url: String) {
+        if let index = backends.firstIndex(where: { $0.id == activeBackendID }) {
+            backends[index].url = url
+            if backends[index].name.isEmpty {
+                backends[index].name = BackendStore.defaultName(for: url)
+            }
+        } else {
+            backends.append(Backend(id: activeBackendID,
+                                    name: BackendStore.defaultName(for: url),
+                                    url: url))
+        }
+        persistBackends()
+    }
+
+    /// Drops every piece of in-memory state that belongs to the outgoing backend so
+    /// the next `load()` can't leak one server's models or conversations into another.
+    private func resetForBackendSwitch() {
+        for (_, task) in tasks { task.cancel() }
+        tasks.removeAll()
+        streaming.removeAll()
+        approvalSubmitting.removeAll()
+        supportsRuns = false
+        runsProbed = false
+        supportsServerSessions = false
+        serverSessions = []
+        serverSessionsLoading = false
+        serverSessionsError = nil
+        skills = []
+        toolsets = []
+        capabilitiesLoading = false
+        capabilitiesLoaded = false
+        capabilitiesError = nil
+        jobs = []
+        jobsLoading = false
+        jobsLoaded = false
+        jobsError = nil
+        jobBusy.removeAll()
+        lastError = nil
+        notice = nil
+        conversations = []
+        models = []
+        serverURL = ""
+        hasToken = false
+        selectedID = nil
+        modelHealth = [:]
+        defaultModelID = nil
+        modelOrder = []
+    }
+
+    /// Makes another saved gateway active. The outgoing backend's state is written
+    /// first, then the new backend's own state file and keychain key are loaded.
+    func switchBackend(_ id: String) {
+        guard id != activeBackendID, backends.contains(where: { $0.id == id }) else { return }
+        persist()
+        activeBackendID = id
+        persistBackends()
+        resetForBackendSwitch()
+        load()
+        if selectedID == nil || conversations.first(where: { $0.id == selectedID }) == nil {
+            selectedID = activeConversations.first?.id
+        }
+        if conversations.isEmpty && hasToken && !serverURL.isEmpty {
+            startNewConversation()
+        }
+        if !needsSetup {
+            Task { await probeRunsIfNeeded() }
+            resumePendingRuns()
+        }
+    }
+
+    func renameBackend(_ id: String, name: String) {
+        guard let index = backends.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        backends[index].name = trimmed
+        persistBackends()
+    }
+
+    /// Validates a new gateway before storing anything, so a typo never leaves an
+    /// unreachable entry in the list. On success it becomes the active backend.
+    func addBackend(name: String, urlString: String, token: String) async -> String? {
+        let address = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard HermesClient.endpointURL(base: address, path: "/v1/models") != nil else {
+            return "API 地址格式不正确"
+        }
+        let secret = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !secret.isEmpty else { return "请填写访问密钥" }
+        do {
+            let entries = try await fetchEntries(base: address, token: secret)
+            guard !entries.isEmpty else {
+                return "网关没有返回任何模型，请检查地址与密钥"
+            }
+            let id = UUID().uuidString
+            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let backend = Backend(id: id,
+                                  name: trimmedName.isEmpty ? BackendStore.defaultName(for: address) : trimmedName,
+                                  url: address)
+            guard Keychain.set(secret, account: BackendStore.tokenAccount(for: id)) else {
+                return "无法保存访问密钥"
+            }
+            backends.append(backend)
+            switchBackend(id)
+            serverURL = address
+            hasToken = true
+            applyGatewayEntries(entries)
+            if conversations.isEmpty { startNewConversation() }
+            persist()
+            Task { await probeRunsIfNeeded() }
+            return nil
+        } catch {
+            return Self.friendly(error)
+        }
+    }
+
+    /// Removes a gateway, its keychain key and its state file. The last backend can't
+    /// be deleted; deleting the active one switches to a neighbour first.
+    func deleteBackend(_ id: String) -> String? {
+        guard backends.count > 1 else { return "至少保留一个服务器" }
+        guard let index = backends.firstIndex(where: { $0.id == id }) else { return nil }
+        if id == activeBackendID {
+            let next = backends[(index + 1) % backends.count].id
+            switchBackend(next)
+        }
+        backends.removeAll { $0.id == id }
+        persistBackends()
+        Keychain.delete(account: BackendStore.tokenAccount(for: id))
+        Persistence.remove(backendID: id)
+        return nil
     }
 }
