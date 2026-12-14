@@ -84,16 +84,32 @@ struct ChatView: View {
     }
 
     private var pickerMaxHeight: CGFloat {
-        min(300, max(150, viewportHeight * 0.36))
+        min(260, max(120, viewportHeight * 0.32))
     }
 
-    private let pickerRowHeight: CGFloat = 40
+    private let pickerRowHeight: CGFloat = 34
 
     /// Fit the card to the rows it actually has: a greedy ScrollView with only a
     /// max height used to stretch a 2-model list into a ~300 pt empty box.
     private var pickerContentHeight: CGFloat {
-        let rows = filteredModels.isEmpty ? 56 : CGFloat(filteredModels.count) * pickerRowHeight + 8
+        let rows = filteredModels.isEmpty ? 48 : CGFloat(filteredModels.count) * pickerRowHeight + 6
         return min(rows, pickerMaxHeight)
+    }
+
+    private func textWidth(_ text: String, size: CGFloat, weight: UIFont.Weight = .regular) -> CGFloat {
+        (text as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: size, weight: weight)]).width
+    }
+
+    /// Shrink the card to its longest label so there is no dead space between
+    /// the name and the tick; long names still truncate at the screen edge.
+    private var pickerWidth: CGFloat {
+        let labelWidth = filteredModels.map { textWidth($0.label, size: 13) }.max() ?? 0
+        let hasDot = filteredModels.contains { store.isUnavailable($0) }
+        let row = labelWidth + 28 + 8 + 14 + (hasDot ? 13 : 0)
+        let header = textWidth("选择模型", size: 12, weight: .semibold) + 14 + 8 + 26
+        let search: CGFloat = store.models.count > 8 ? 180 : 0
+        let available = UIScreen.main.bounds.width - 40
+        return min(max(160, max(row, max(header, search))), available)
     }
 
     private var scrollTick: String {
@@ -512,7 +528,7 @@ struct ChatView: View {
             }
             .padding(.leading, 14)
             .padding(.trailing, 8)
-            .frame(height: 38)
+            .frame(height: 34)
 
             if store.models.count > 8 {
                 searchField
@@ -534,11 +550,11 @@ struct ChatView: View {
                         }
                     }
                 }
-                .padding(.vertical, 4)
+                .padding(.vertical, 3)
             }
             .frame(height: pickerContentHeight)
         }
-        .frame(maxWidth: .infinity)
+        .frame(width: pickerWidth)
         .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Theme.card))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
