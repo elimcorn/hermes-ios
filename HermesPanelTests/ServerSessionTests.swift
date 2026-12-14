@@ -14,7 +14,7 @@ final class ServerSessionTests: XCTestCase {
               "model": "deepseek-v4",
               "title": "服务器会话",
               "preview": "预览",
-              "last_active": 1_767_225_600,
+              "last_active": 1767225600,
               "started_at": "1767225000",
               "message_count": 7,
               "archived": false,
@@ -31,8 +31,8 @@ final class ServerSessionTests: XCTestCase {
         XCTAssertEqual(session.sourceLabel, "Telegram")
         XCTAssertEqual(session.displayTitle, "服务器会话")
         XCTAssertEqual(session.messageCount, 7)
-        XCTAssertEqual(session.lastActive, 1_767_225_600)
-        XCTAssertEqual(session.startedAt, 1_767_225_000)
+        XCTAssertEqual(session.lastActive, 1767225600)
+        XCTAssertEqual(session.startedAt, 1767225000)
         XCTAssertEqual(session.parentSessionID, "api_0")
         XCTAssertEqual(page.hasMore, false)
     }
