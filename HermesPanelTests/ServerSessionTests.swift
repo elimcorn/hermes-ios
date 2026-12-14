@@ -44,7 +44,7 @@ final class ServerSessionTests: XCTestCase {
         XCTAssertEqual(empty.displayTitle, "未命名会话")
     }
 
-    func testTranscriptDropsToolAndEmptyRows() {
+    func testTranscriptDropsToolAndEmptyRows() throws {
         let json = """
         [
           {"id": "m1", "role": "user", "content": "你好", "timestamp": 100},
