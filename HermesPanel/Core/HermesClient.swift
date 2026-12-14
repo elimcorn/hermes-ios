@@ -349,18 +349,29 @@ final class HermesClient {
 
     /// Submits the turn once. The same `idempotencyKey` on a retry returns the run
     /// that was already created instead of starting a second turn.
+    /// With a `sessionID` the gateway resumes that stored session (and its own
+    /// history/model), so no model and no `conversation_history` are sent.
     func submitRun(base: String, token: String,
                    model: String, provider: String?,
                    sessionKey: String,
                    input: String, history: [[String: String]],
-                   idempotencyKey: String) async throws -> RunHandle {
+                   idempotencyKey: String,
+                   sessionID: String? = nil) async throws -> RunHandle {
         guard let url = Self.endpointURL(base: base, path: "/v1/runs") else { throw HermesError.badURL }
-        var payload: [String: Any] = ["input": input, "model": model]
-        if let provider, !provider.isEmpty { payload["provider"] = provider }
-        if !history.isEmpty { payload["conversation_history"] = history }
+        var payload: [String: Any] = ["input": input]
+        let boundSession = (sessionID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if boundSession.isEmpty {
+            payload["model"] = model
+            if let provider, !provider.isEmpty { payload["provider"] = provider }
+            if !history.isEmpty { payload["conversation_history"] = history }
+        } else {
+            payload["session_id"] = boundSession
+        }
         var request = self.request(url: url, token: token, method: "POST",
                                    body: try JSONSerialization.data(withJSONObject: payload))
-        request.setValue(sessionKey, forHTTPHeaderField: "X-Hermes-Session-Key")
+        if boundSession.isEmpty {
+            request.setValue(sessionKey, forHTTPHeaderField: "X-Hermes-Session-Key")
+        }
         request.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
         request.timeoutInterval = 60
         let (data, response) = try await session.data(for: request)
@@ -502,6 +513,91 @@ final class HermesClient {
             }
             continuation.onTermination = { _ in task.cancel() }
         }
+    }
+
+    // MARK: - Session API (`/api/sessions`)
+
+    /// Whether the gateway exposes server-side sessions that this client can list,
+    /// read, fork and continue. Older gateways simply answer no.
+    func supportsSessions(base: String, token: String) async -> Bool {
+        guard let url = Self.endpointURL(base: base, path: "/v1/capabilities") else { return false }
+        do {
+            let (data, response) = try await session.data(for: request(url: url, token: token))
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let features = object["features"] as? [String: Any],
+                  (features["session_resources"] as? Bool) == true
+            else { return false }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func sessionSend(_ request: URLRequest) async throws -> Data {
+        var request = request
+        if request.timeoutInterval <= 0 { request.timeoutInterval = 20 }
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw HermesError.transport("服务器没有响应") }
+        guard (200...299).contains(http.statusCode) else {
+            throw HermesError.server(status: http.statusCode, message: Self.errorMessage(data))
+        }
+        return data
+    }
+
+    private static func sessionPath(_ sessionID: String) -> String {
+        let escaped = sessionID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionID
+        return "/api/sessions/\(escaped)"
+    }
+
+    func listServerSessions(base: String, token: String, limit: Int = 40, offset: Int = 0) async throws -> ServerSessionsPage {
+        guard let url = Self.endpointURL(base: base, path: "/api/sessions?limit=\(limit)&offset=\(offset)") else {
+            throw HermesError.badURL
+        }
+        let data = try await sessionSend(request(url: url, token: token))
+        return try decode(ServerSessionsPage.self, from: data)
+    }
+
+    func serverSessionMessages(base: String, token: String, sessionID: String, limit: Int = 500) async throws -> [ServerMessage] {
+        guard let url = Self.endpointURL(base: base, path: Self.sessionPath(sessionID) + "/messages?limit=\(limit)") else {
+            throw HermesError.badURL
+        }
+        let data = try await sessionSend(request(url: url, token: token))
+        struct Page: Decodable { var data: [ServerMessage] }
+        return try decode(Page.self, from: data).data
+    }
+
+    private struct SessionEnvelope: Decodable {
+        var session: ServerSession
+    }
+
+    func forkServerSession(base: String, token: String, sessionID: String) async throws -> ServerSession {
+        guard let url = Self.endpointURL(base: base, path: Self.sessionPath(sessionID) + "/fork") else {
+            throw HermesError.badURL
+        }
+        let body = try JSONSerialization.data(withJSONObject: [String: Any]())
+        let data = try await sessionSend(request(url: url, token: token, method: "POST", body: body))
+        return try decode(SessionEnvelope.self, from: data).session
+    }
+
+    func updateServerSession(base: String, token: String, sessionID: String,
+                             title: String? = nil, archived: Bool? = nil) async throws -> ServerSession {
+        guard let url = Self.endpointURL(base: base, path: Self.sessionPath(sessionID)) else {
+            throw HermesError.badURL
+        }
+        var payload: [String: Any] = [:]
+        if let title { payload["title"] = title }
+        if let archived { payload["archived"] = archived }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let data = try await sessionSend(request(url: url, token: token, method: "PATCH", body: body))
+        return try decode(SessionEnvelope.self, from: data).session
+    }
+
+    func deleteServerSession(base: String, token: String, sessionID: String) async throws {
+        guard let url = Self.endpointURL(base: base, path: Self.sessionPath(sessionID)) else {
+            throw HermesError.badURL
+        }
+        _ = try await sessionSend(request(url: url, token: token, method: "DELETE"))
     }
 
     static func errorMessage(_ data: Data) -> String {

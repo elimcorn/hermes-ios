@@ -124,6 +124,9 @@ struct Conversation: Identifiable, Codable, Hashable {
     var messages: [ChatMessage] = []
     var promptTokens: Int = 0
     var completionTokens: Int = 0
+    /// Set once this conversation is bound to a server session (`/api/sessions`),
+    /// so the same history is visible to Telegram, CLI and the desktop app.
+    var serverSessionID: String? = nil
 
     var usedTokens: Int { promptTokens + completionTokens }
 

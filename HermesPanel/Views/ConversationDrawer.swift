@@ -18,6 +18,12 @@ struct ConversationDrawer: View {
     let onSelect: (String) -> Void
     let onNew: () -> Void
     let onLongPress: (Conversation, CGRect) -> Void
+    let onOpenServer: (ServerSession) -> Void
+    let onForkServer: (ServerSession) -> Void
+
+    @State private var renameTarget: ServerSession?
+    @State private var renameText = ""
+    @State private var deleteTarget: ServerSession?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -78,6 +84,10 @@ struct ConversationDrawer: View {
                                 }
                             }
                     }
+
+                    if store.supportsServerSessions {
+                        serverSection
+                    }
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 8)
@@ -89,6 +99,176 @@ struct ConversationDrawer: View {
         .overlay(alignment: .trailing) {
             Rectangle().fill(Theme.hairline).frame(width: 1)
         }
+        .task {
+            await store.refreshServerSessions()
+        }
+        .alert("重命名会话", isPresented: renameBinding) {
+            TextField("会话标题", text: $renameText)
+            Button("保存") {
+                guard let target = renameTarget else { return }
+                let title = renameText
+                renameTarget = nil
+                Task { await store.renameServerSession(sessionID: target.id, title: title) }
+            }
+            Button("取消", role: .cancel) { renameTarget = nil }
+        }
+        .alert("删除服务器会话？", isPresented: deleteBinding) {
+            Button("删除", role: .destructive) {
+                guard let target = deleteTarget else { return }
+                deleteTarget = nil
+                Task { await store.deleteServerSession(sessionID: target.id) }
+            }
+            Button("取消", role: .cancel) { deleteTarget = nil }
+        } message: {
+            Text("会话会从服务器彻底删除，Telegram、CLI 和桌面端都将看不到它。")
+        }
+    }
+
+    private var renameBinding: Binding<Bool> {
+        Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } })
+    }
+
+    private var deleteBinding: Binding<Bool> {
+        Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } })
+    }
+
+    // MARK: - Server sessions
+
+    @ViewBuilder
+    private var serverSection: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text("服务器会话")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.textSecondary)
+                Text("与 Telegram / CLI 共用")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Theme.textSecondary.opacity(0.65))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Button {
+                    Task { await store.refreshServerSessions() }
+                } label: {
+                    if store.serverSessionsLoading {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .frame(width: 16, height: 16)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Theme.accent)
+                            .frame(width: 16, height: 16)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("drawer.server.refresh")
+                .accessibilityLabel("刷新服务器会话")
+            }
+            .padding(.horizontal, 6)
+            .padding(.top, 14)
+            .padding(.bottom, 4)
+
+            if let error = store.serverSessionsError {
+                Text(error)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.danger)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 6)
+                    .lineLimit(3)
+            } else if store.serverSessions.isEmpty {
+                Text(store.serverSessionsLoading ? "正在读取…" : "服务器上还没有会话")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.textSecondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 8)
+            } else {
+                ForEach(store.serverSessions) { session in
+                    let boundID = boundConversationID(for: session.id)
+                    ServerSessionRow(session: session,
+                                     bound: boundID != nil,
+                                     selected: boundID != nil && boundID == store.selectedID)
+                        .onTapGesture { onOpenServer(session) }
+                        .contextMenu {
+                            Button {
+                                renameTarget = session
+                                renameText = session.title ?? session.displayTitle
+                            } label: {
+                                Label("重命名", systemImage: "pencil")
+                            }
+                            Button {
+                                onForkServer(session)
+                            } label: {
+                                Label("创建分支", systemImage: "arrow.triangle.branch")
+                            }
+                            Button(role: .destructive) {
+                                deleteTarget = session
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                        }
+                }
+            }
+        }
+    }
+
+    private func boundConversationID(for sessionID: String) -> String? {
+        store.conversations.first(where: { $0.serverSessionID == sessionID })?.id
+    }
+}
+
+struct ServerSessionRow: View {
+    let session: ServerSession
+    let bound: Bool
+    let selected: Bool
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "server.rack")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(bound ? Theme.accent : Theme.textSecondary)
+                .frame(width: 16)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(session.displayTitle)
+                    .font(.system(size: 14, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text(subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.textSecondary.opacity(0.75))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Spacer(minLength: 0)
+            if bound {
+                Text("已打开")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Theme.accent.opacity(0.14)))
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(selected ? Theme.cellSelected : Color.clear)
+        )
+        .contentShape(Rectangle())
+        .accessibilityIdentifier("drawer.server.\(session.id)")
+        .accessibilityLabel("服务器会话 \(session.displayTitle)")
+    }
+
+    private var subtitle: String {
+        var parts: [String] = [session.sourceLabel]
+        if let count = session.messageCount, count > 0 {
+            parts.append("\(count) 条消息")
+        }
+        if !session.timeText.isEmpty {
+            parts.append(session.timeText)
+        }
+        return parts.joined(separator: " · ")
     }
 }
 

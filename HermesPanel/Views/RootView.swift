@@ -103,6 +103,16 @@ struct RootView: View {
                                },
                                onLongPress: { conversation, frame in
                                    menu = MenuTarget(conversationID: conversation.id, anchor: frame)
+                               },
+                               onOpenServer: { session in
+                                   Keyboard.dismiss()
+                                   drawerOpen = false
+                                   Task { await store.openServerSession(session) }
+                               },
+                               onForkServer: { session in
+                                   Keyboard.dismiss()
+                                   drawerOpen = false
+                                   Task { await store.forkServerSession(sessionID: session.id) }
                                })
                 .transition(.move(edge: .leading))
         }

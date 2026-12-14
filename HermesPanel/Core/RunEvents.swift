@@ -133,6 +133,9 @@ struct RunStatus: Decodable {
     let runtime: RunRuntime?
     /// Present while the run waits for the user to answer an approval prompt.
     let approval: ApprovalRequest?
+    /// The gateway session this run wrote into — used to bind a fresh local
+    /// conversation to the shared server session after its first turn.
+    let sessionID: String?
 
     static let terminalStates: Set<String> = ["completed", "failed", "cancelled", "interrupted"]
 
@@ -140,6 +143,7 @@ struct RunStatus: Decodable {
 
     enum CodingKeys: String, CodingKey {
         case status, output, error, usage, runtime, approval
+        case sessionID = "session_id"
     }
 
     init(from decoder: Decoder) throws {
@@ -150,6 +154,7 @@ struct RunStatus: Decodable {
         usage = try? container.decode(RunUsage.self, forKey: .usage)
         runtime = try? container.decode(RunRuntime.self, forKey: .runtime)
         approval = try? container.decode(ApprovalRequest.self, forKey: .approval)
+        sessionID = try? container.decode(String.self, forKey: .sessionID)
     }
 }
 

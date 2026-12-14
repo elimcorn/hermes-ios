@@ -35,6 +35,11 @@ final class AppStore: ObservableObject {
     /// Gateway resumable-run support, probed once per connection.
     private var supportsRuns = false
     private var runsProbed = false
+    /// Server-side sessions (`/api/sessions`), shared with Telegram, CLI and desktop.
+    @Published private(set) var serverSessions: [ServerSession] = []
+    @Published private(set) var serverSessionsLoading = false
+    @Published private(set) var supportsServerSessions = false
+    @Published var serverSessionsError: String?
     private var tasks: [String: Task<Void, Never>] = [:]
     private var lastActivity: [String: Date] = [:]
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
@@ -155,6 +160,9 @@ final class AppStore: ObservableObject {
             serverURL = address
             hasToken = true
             supportsRuns = false
+            supportsServerSessions = false
+            serverSessions = []
+            serverSessionsError = nil
             runsProbed = false
             applyGatewayEntries(entries)
             if conversations.isEmpty {
@@ -245,18 +253,22 @@ final class AppStore: ObservableObject {
     func archive(_ conversation: Conversation) {
         guard let index = conversations.firstIndex(where: { $0.id == conversation.id }) else { return }
         conversations[index].archived = true
+        let sessionID = conversations[index].serverSessionID
         if selectedID == conversation.id {
             selectedID = activeConversations.first?.id
         }
         persist()
+        if let sessionID { syncServerArchive(sessionID: sessionID, archived: true) }
     }
 
     func unarchive(_ conversation: Conversation) {
         guard let index = conversations.firstIndex(where: { $0.id == conversation.id }) else { return }
         conversations[index].archived = false
         conversations[index].updatedAt = Date()
+        let sessionID = conversations[index].serverSessionID
         selectedID = conversations[index].id
         persist()
+        if let sessionID { syncServerArchive(sessionID: sessionID, archived: false) }
     }
 
     /// Switching the model is a per-conversation action: it never touches other
@@ -384,6 +396,13 @@ final class AppStore: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
 
+        // `/v1/runs` with a `session_id` only carries text; images and files stay
+        // a local-conversation feature for now.
+        if conversations[index].serverSessionID != nil, !attachments.isEmpty {
+            notice = "服务器会话暂不支持附加图片或文件，请直接发送文字"
+            return
+        }
+
         lastError = nil
         let userMessage = ChatMessage(role: .user, text: trimmed, attachments: attachments)
         conversations[index].messages.append(userMessage)
@@ -430,8 +449,13 @@ final class AppStore: ObservableObject {
               !streaming.contains(conversationID) else { return }
 
         let selected = model(for: conversations[index])
-        let chain = ModelChain.ordered(models,
-                                       current: selected,
+        // A server-bound conversation can only run on the gateway and keeps the
+        // model stored with the session, so custom endpoints and failover to them
+        // are out of the picture.
+        let boundSessionID = conversations[index].serverSessionID
+        let pool = boundSessionID == nil ? models : models.filter { $0.baseURL == nil }
+        let chain = ModelChain.ordered(pool,
+                                       current: boundSessionID == nil ? selected : nil,
                                        isUnavailable: { [weak self] entry in
                                            self?.isUnavailable(entry) ?? false
                                        })
@@ -482,7 +506,8 @@ final class AppStore: ObservableObject {
                     outcome = await self.runTurn(candidate: candidate,
                                                  history: history,
                                                  conversationID: conversationID,
-                                                 messageID: assistant.id)
+                                                 messageID: assistant.id,
+                                                 sessionID: boundSessionID)
                 } else {
                     outcome = await self.legacyTurn(candidate: candidate,
                                                     history: history,
@@ -630,12 +655,14 @@ final class AppStore: ObservableObject {
         guard !serverURL.isEmpty,
               let token = Keychain.value(account: Self.serverTokenAccount) else { return }
         supportsRuns = await client.supportsRuns(base: serverURL, token: token)
+        supportsServerSessions = await client.supportsSessions(base: serverURL, token: token)
     }
 
     private func runTurn(candidate: (entry: ModelEntry, endpoint: ChatEndpoint),
                          history: [[String: Any]],
                          conversationID: String,
-                         messageID: String) async -> TurnOutcome {
+                         messageID: String,
+                         sessionID: String? = nil) async -> TurnOutcome {
         let split = Self.split(history: history)
         guard !split.input.isEmpty else { return .failed("没有可发送的内容") }
         let endpoint = candidate.endpoint
@@ -654,7 +681,8 @@ final class AppStore: ObservableObject {
                                                     sessionKey: endpoint.sessionKey,
                                                     input: split.input,
                                                     history: split.history,
-                                                    idempotencyKey: idempotencyKey)
+                                                    idempotencyKey: idempotencyKey,
+                                                    sessionID: sessionID)
             } catch is CancellationError {
                 return .cancelled
             } catch {
@@ -676,10 +704,35 @@ final class AppStore: ObservableObject {
         }
         setRunID(handle.runID, conversationID: conversationID, messageID: messageID)
         recordHealth(candidate.entry, state: "ok", cooldown: 0)
-        return await watchRun(runID: handle.runID,
-                              conversationID: conversationID,
-                              messageID: messageID,
-                              resetText: false)
+        let outcome = await watchRun(runID: handle.runID,
+                                     conversationID: conversationID,
+                                     messageID: messageID,
+                                     resetText: false)
+        if sessionID == nil {
+            await bindServerSession(runID: handle.runID, conversationID: conversationID)
+        } else {
+            // The server may have retitled the session or moved its last-active time.
+            await refreshServerSessions()
+        }
+        return outcome
+    }
+
+    /// A fresh conversation is keyed on the gateway by its session key; after
+    /// the first run we learn the session id from the run status and bind it,
+    /// so the transcript becomes visible to Telegram, CLI and the desktop app.
+    private func bindServerSession(runID: String, conversationID: String) async {
+        guard supportsServerSessions, !serverURL.isEmpty,
+              let token = Keychain.value(account: Self.serverTokenAccount),
+              let index = conversations.firstIndex(where: { $0.id == conversationID }),
+              conversations[index].serverSessionID == nil else { return }
+        guard let status = try? await client.runStatus(base: serverURL, token: token, runID: runID),
+              let newSessionID = status.sessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !newSessionID.isEmpty else { return }
+        guard let freshIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+              conversations[freshIndex].serverSessionID == nil else { return }
+        conversations[freshIndex].serverSessionID = newSessionID
+        persist()
+        await refreshServerSessions()
     }
 
     /// Follows a run until it reaches a terminal state. Losing the stream is not a
@@ -1496,6 +1549,158 @@ final class AppStore: ObservableObject {
             if !text.isEmpty { parts.append(["type": "text", "text": text]) }
             parts.append(contentsOf: imageParts)
             return ["role": message.role.rawValue, "content": parts]
+        }
+    }
+
+    // MARK: - Server sessions (`/api/sessions`)
+
+    /// Loads the gateway's session list. Safe to call whenever the drawer opens;
+    /// a no-op while unsupported or already loading.
+    func refreshServerSessions() async {
+        if !runsProbed { await probeRunsIfNeeded() }
+        guard supportsServerSessions, !serverURL.isEmpty,
+              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+        if serverSessionsLoading { return }
+        serverSessionsLoading = true
+        defer { serverSessionsLoading = false }
+        do {
+            let page = try await client.listServerSessions(base: serverURL, token: token, limit: 40)
+            serverSessions = page.data.filter { $0.archived != true }
+            serverSessionsError = nil
+            syncServerSessionTitles()
+        } catch is CancellationError {
+        } catch {
+            serverSessionsError = Self.friendly(error)
+        }
+    }
+
+    /// Server-side retitles (Telegram, CLI, auto-naming) reach the local mirror
+    /// through here. Messages are only replaced by `reloadServerTranscript`.
+    private func syncServerSessionTitles() {
+        let byID = Dictionary(serverSessions.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+        var changed = false
+        for index in conversations.indices {
+            guard let sessionID = conversations[index].serverSessionID,
+                  let session = byID[sessionID] else { continue }
+            let title = session.displayTitle
+            if !title.isEmpty, conversations[index].title != title {
+                conversations[index].title = title
+                changed = true
+            }
+        }
+        if changed { persist() }
+    }
+
+    /// Opens a server session in the chat view: reuses the local conversation
+    /// already bound to it, or binds a new one. Transcript is then loaded from
+    /// the server so Telegram/CLI turns show up too.
+    func openServerSession(_ session: ServerSession) async {
+        if let existing = conversations.first(where: { $0.serverSessionID == session.id }) {
+            if let index = conversations.firstIndex(where: { $0.id == existing.id }) {
+                conversations[index].archived = false
+                if conversations[index].title != session.displayTitle, !session.displayTitle.isEmpty {
+                    conversations[index].title = session.displayTitle
+                }
+            }
+            selectedID = existing.id
+            persist()
+            await reloadServerTranscript(existing.id)
+            return
+        }
+        var conversation = Conversation(title: session.displayTitle)
+        conversation.serverSessionID = session.id
+        if let modelName = session.model, !modelName.isEmpty,
+           let match = models.first(where: {
+               $0.baseURL == nil && $0.model.caseInsensitiveCompare(modelName) == .orderedSame
+           }) {
+            conversation.modelID = match.id
+        }
+        conversations.insert(conversation, at: 0)
+        selectedID = conversation.id
+        persist()
+        await reloadServerTranscript(conversation.id)
+    }
+
+    /// Pulls the session transcript from the gateway and replaces the local
+    /// mirror. Skipped while a turn of this conversation is running locally.
+    func reloadServerTranscript(_ conversationID: String) async {
+        guard let conversation = conversations.first(where: { $0.id == conversationID }),
+              let sessionID = conversation.serverSessionID,
+              !streaming.contains(conversationID),
+              !hasActiveRun(conversationID),
+              !serverURL.isEmpty,
+              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+        do {
+            let rows = try await client.serverSessionMessages(base: serverURL, token: token, sessionID: sessionID)
+            guard let index = conversations.firstIndex(where: { $0.id == conversationID }),
+                  !streaming.contains(conversationID) else { return }
+            conversations[index].messages = ServerTranscript.messages(from: rows)
+            persist()
+        } catch is CancellationError {
+        } catch {
+            notice = "读取服务器会话失败：\(Self.friendly(error))"
+        }
+    }
+
+    /// Forks a server session and opens the fork.
+    func forkServerSession(sessionID: String) async {
+        guard !serverURL.isEmpty, let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+        do {
+            let fork = try await client.forkServerSession(base: serverURL, token: token, sessionID: sessionID)
+            await refreshServerSessions()
+            await openServerSession(fork)
+            notice = "已从当前会话创建分支"
+        } catch {
+            lastError = "分支失败：\(Self.friendly(error))"
+        }
+    }
+
+    func renameServerSession(sessionID: String, title: String) async {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard !serverURL.isEmpty, let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+        do {
+            let updated = try await client.updateServerSession(base: serverURL, token: token,
+                                                               sessionID: sessionID, title: trimmed)
+            if let index = conversations.firstIndex(where: { $0.serverSessionID == sessionID }) {
+                conversations[index].title = updated.displayTitle
+            }
+            if let listIndex = serverSessions.firstIndex(where: { $0.id == sessionID }) {
+                serverSessions[listIndex] = updated
+            }
+            persist()
+            notice = "已重命名"
+        } catch {
+            lastError = "重命名失败：\(Self.friendly(error))"
+        }
+    }
+
+    /// Deletes the session on the server and drops the local conversation bound
+    /// to it — the transcript no longer exists anywhere.
+    func deleteServerSession(sessionID: String) async {
+        guard !serverURL.isEmpty, let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+        do {
+            try await client.deleteServerSession(base: serverURL, token: token, sessionID: sessionID)
+            serverSessions.removeAll { $0.id == sessionID }
+            if let bound = conversations.first(where: { $0.serverSessionID == sessionID }) {
+                delete(bound)
+                if conversations.isEmpty { startNewConversation() }
+            }
+            notice = "已删除服务器会话"
+        } catch {
+            lastError = "删除失败：\(Self.friendly(error))"
+        }
+    }
+
+    /// Mirrors archive state to the server for bound sessions (best effort).
+    private func syncServerArchive(sessionID: String, archived: Bool) {
+        guard !serverURL.isEmpty, let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+        let base = serverURL
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.client.updateServerSession(base: base, token: token,
+                                                           sessionID: sessionID, archived: archived)
+            await self.refreshServerSessions()
         }
     }
 
