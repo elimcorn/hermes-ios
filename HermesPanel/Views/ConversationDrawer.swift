@@ -31,7 +31,14 @@ struct ConversationDrawer: View {
                 Text("对话")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.textSecondary)
-                Spacer(minLength: 0)
+                Spacer(minLength: 6)
+                if let backend = store.activeBackend {
+                    Text(backend.name.isEmpty ? "未命名服务器" : backend.name)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                        .accessibilityIdentifier("drawer.server")
+                }
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
