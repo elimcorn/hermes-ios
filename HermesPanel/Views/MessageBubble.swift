@@ -1,6 +1,13 @@
 import SwiftUI
 import UIKit
 
+private struct StepsHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 struct MessageBubble: View {
     let message: ChatMessage
     var isStreaming: Bool = false
@@ -17,6 +24,11 @@ struct MessageBubble: View {
     /// nil = follow the default (open while running, collapsed once finished).
     @State private var expanded: Bool?
     @State private var confirmChoice: String?
+    /// Measured height of the expanded step list, clamped so it scrolls inside a
+    /// bounded window instead of stretching the bubble without limit.
+    @State private var stepsHeight: CGFloat = 0
+
+    private static let stepsMaxHeight: CGFloat = 156
 
     private var isUser: Bool { message.role == .user }
 
@@ -107,10 +119,34 @@ struct MessageBubble: View {
             .buttonStyle(.plain)
 
             if stepsExpanded {
-                VStack(alignment: .leading, spacing: 5) {
-                    ForEach(steps) { step in activityRow(step) }
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            ForEach(steps) { step in
+                                activityRow(step).id(step.id)
+                            }
+                        }
+                        .padding(.leading, 2)
+                        .padding(.trailing, 4)
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear.preference(key: StepsHeightKey.self, value: geo.size.height)
+                            }
+                        )
+                    }
+                    .frame(height: min(max(stepsHeight, 1), Self.stepsMaxHeight))
+                    .onPreferenceChange(StepsHeightKey.self) { stepsHeight = $0 }
+                    .onChange(of: steps) { _, newSteps in
+                        guard let last = newSteps.last else { return }
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            proxy.scrollTo(last.id, anchor: .bottom)
+                        }
+                    }
+                    .onAppear {
+                        guard let last = steps.last else { return }
+                        DispatchQueue.main.async { proxy.scrollTo(last.id, anchor: .bottom) }
+                    }
                 }
-                .padding(.leading, 2)
             }
         }
         .padding(.horizontal, 8)

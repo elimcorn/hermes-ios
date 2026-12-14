@@ -993,20 +993,25 @@ final class AppStore: ObservableObject {
         let key = event.callID ?? "\(event.tool)-\(steps.count)"
         if let index = steps.firstIndex(where: { $0.id == key }) {
             if let preview = event.preview, !preview.isEmpty { steps[index].preview = preview }
-            if let duration = event.duration { steps[index].duration = duration }
             if finished {
                 steps[index].state = event.failed ? .failed : .done
-                if steps[index].duration == nil, let started = steps[index].startedAt {
-                    steps[index].duration = Date().timeIntervalSince(started)
+                if let duration = event.duration, duration > 0 {
+                    steps[index].duration = duration
+                } else if let started = steps[index].startedAt {
+                    // Gateway reported no duration (0 = unmeasured): use local elapsed.
+                    steps[index].duration = max(0, Date().timeIntervalSince(started))
+                } else {
+                    steps[index].duration = nil
                 }
+            } else if let duration = event.duration, duration > 0 {
+                steps[index].duration = duration
             }
         } else {
-            var step = TurnActivity(id: key, tool: event.tool,
+            let step = TurnActivity(id: key, tool: event.tool,
                                     preview: event.preview ?? "",
                                     state: finished ? (event.failed ? .failed : .done) : .running,
-                                    duration: event.duration,
+                                    duration: (event.duration ?? 0) > 0 ? event.duration : nil,
                                     startedAt: Date())
-            if finished, step.duration == nil { step.duration = 0 }
             steps.append(step)
         }
         conversations[conversationIndex].messages[messageIndex].activity = steps

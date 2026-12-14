@@ -382,4 +382,15 @@ final class RunPayloadTests: XCTestCase {
         XCTAssertTrue(AppStore.isPlainText(history: plain))
         XCTAssertFalse(AppStore.isPlainText(history: withImage))
     }
+
+    func testActivityDurationTextHidesUnmeasuredZero() {
+        let unmeasured = TurnActivity(id: "1", tool: "terminal", duration: 0)
+        XCTAssertNil(unmeasured.durationText)
+        let missing = TurnActivity(id: "2", tool: "terminal", duration: nil)
+        XCTAssertNil(missing.durationText)
+        let measured = TurnActivity(id: "3", tool: "terminal", duration: 1.5)
+        XCTAssertEqual(measured.durationText, "1.5s")
+        let quick = TurnActivity(id: "4", tool: "terminal", duration: 0.042)
+        XCTAssertEqual(quick.durationText, "42ms")
+    }
 }

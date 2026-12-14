@@ -101,7 +101,9 @@ struct TurnActivity: Identifiable, Codable, Hashable {
     }
 
     var durationText: String? {
-        guard let duration, duration >= 0 else { return nil }
+        // The gateway may send 0 for an unmeasured call; treat it as unknown
+        // rather than showing a misleading "0ms".
+        guard let duration, duration > 0 else { return nil }
         if duration < 1 { return "\(Int((duration * 1000).rounded()))ms" }
         if duration < 60 { return String(format: "%.1fs", duration) }
         return String(format: "%d:%02d", Int(duration) / 60, Int(duration) % 60)
