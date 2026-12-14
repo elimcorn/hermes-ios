@@ -1479,6 +1479,20 @@ final class AppStore: ObservableObject {
         }
         conversations[conversationIndex].updatedAt = Date()
         persist()
+
+        // If the user left the app while a turn was running, tell them it ended.
+        let chatTitle = conversations[conversationIndex].title
+        if let failure {
+            LocalNotifications.post(title: "Hermes · \(chatTitle)",
+                                    body: "生成失败：\(failure)",
+                                    identifier: "done-\(messageID)")
+        } else {
+            let preview = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let body = preview.isEmpty ? "已回复" : String(preview.prefix(140))
+            LocalNotifications.post(title: "Hermes · \(chatTitle)",
+                                    body: body,
+                                    identifier: "done-\(messageID)")
+        }
     }
 
     private func endpoint(for entry: ModelEntry, conversation: Conversation) -> ChatEndpoint? {
@@ -1740,6 +1754,131 @@ final class AppStore: ObservableObject {
             _ = try? await self.client.updateServerSession(base: base, token: token,
                                                            sessionID: sessionID, archived: archived)
             await self.refreshServerSessions()
+        }
+    }
+
+    // MARK: - Routines (`/api/jobs`)
+
+    @Published private(set) var jobs: [CronJob] = []
+    @Published private(set) var jobsLoading = false
+    @Published private(set) var jobsLoaded = false
+    @Published var jobsError: String?
+    /// Job ids with an action (pause/resume/run/delete) in flight.
+    @Published private(set) var jobBusy: Set<String> = []
+
+    /// Loads the gateway's scheduled jobs. Cached after the first success;
+    /// pass `force` to pull again (pull-to-refresh in the routines screen).
+    func refreshJobs(force: Bool = false) async {
+        guard !Self.isDemoMode, !serverURL.isEmpty,
+              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+        if jobsLoading { return }
+        if jobsLoaded && !force { return }
+        jobsLoading = true
+        defer { jobsLoading = false }
+        do {
+            let loaded = try await client.listJobs(base: serverURL, token: token)
+            jobs = loaded.sorted { ($0.nextRunDate ?? .distantFuture) < ($1.nextRunDate ?? .distantFuture) }
+            jobsError = nil
+            jobsLoaded = true
+        } catch is CancellationError {
+        } catch {
+            jobsError = Self.friendly(error)
+        }
+    }
+
+    private func merge(_ job: CronJob) {
+        if let index = jobs.firstIndex(where: { $0.id == job.id }) {
+            jobs[index] = job
+        } else {
+            jobs.append(job)
+        }
+        jobs = jobs.sorted { ($0.nextRunDate ?? .distantFuture) < ($1.nextRunDate ?? .distantFuture) }
+    }
+
+    /// Pauses or resumes a job. The gateway answers with the updated job, so the
+    /// row flips immediately instead of waiting for a full refresh.
+    func setJobEnabled(_ job: CronJob, enabled: Bool) async {
+        guard !Self.isDemoMode, !serverURL.isEmpty,
+              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+        if jobBusy.contains(job.id) { return }
+        jobBusy.insert(job.id)
+        defer { jobBusy.remove(job.id) }
+        do {
+            let updated = try await client.jobAction(base: serverURL, token: token,
+                                                     jobID: job.id, action: enabled ? "resume" : "pause")
+            merge(updated)
+            notice = enabled ? "已恢复「\(updated.title)」" : "已暂停「\(updated.title)」"
+        } catch {
+            jobsError = "操作失败：\(Self.friendly(error))"
+        }
+    }
+
+    /// Asks the gateway to run the job right away (it queues behind the scheduler).
+    func runJobNow(_ job: CronJob) async {
+        guard !Self.isDemoMode, !serverURL.isEmpty,
+              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+        if jobBusy.contains(job.id) { return }
+        jobBusy.insert(job.id)
+        defer { jobBusy.remove(job.id) }
+        do {
+            let updated = try await client.jobAction(base: serverURL, token: token,
+                                                     jobID: job.id, action: "run")
+            merge(updated)
+            notice = "已触发「\(updated.title)」"
+        } catch {
+            jobsError = "触发失败：\(Self.friendly(error))"
+        }
+    }
+
+    func deleteJob(_ job: CronJob) async {
+        guard !Self.isDemoMode, !serverURL.isEmpty,
+              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+        if jobBusy.contains(job.id) { return }
+        jobBusy.insert(job.id)
+        defer { jobBusy.remove(job.id) }
+        do {
+            try await client.deleteJob(base: serverURL, token: token, jobID: job.id)
+            jobs.removeAll { $0.id == job.id }
+            notice = "已删除「\(job.title)」"
+        } catch {
+            jobsError = "删除失败：\(Self.friendly(error))"
+        }
+    }
+
+    /// Creates a job when `id` is nil, otherwise patches name/schedule/prompt/deliver.
+    /// Returns true on success so the editor sheet knows to close.
+    func saveJob(id: String?, name: String, schedule: String,
+                 prompt: String, deliver: String) async -> Bool {
+        guard !Self.isDemoMode, !serverURL.isEmpty,
+              let token = Keychain.value(account: Self.serverTokenAccount) else { return false }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSchedule = schedule.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, !trimmedSchedule.isEmpty else {
+            jobsError = "名称和计划时间不能为空"
+            return false
+        }
+        do {
+            let saved: CronJob
+            if let id, !id.isEmpty {
+                saved = try await client.updateJob(base: serverURL, token: token, jobID: id, fields: [
+                    "name": trimmedName,
+                    "schedule": trimmedSchedule,
+                    "prompt": prompt,
+                    "deliver": deliver,
+                    "timezone": "Asia/Shanghai"
+                ])
+            } else {
+                saved = try await client.createJob(base: serverURL, token: token,
+                                                   name: trimmedName, schedule: trimmedSchedule,
+                                                   prompt: prompt, deliver: deliver)
+            }
+            merge(saved)
+            jobsError = nil
+            notice = id == nil ? "已创建「\(saved.title)」" : "已保存「\(saved.title)」"
+            return true
+        } catch {
+            jobsError = "保存失败：\(Self.friendly(error))"
+            return false
         }
     }
 

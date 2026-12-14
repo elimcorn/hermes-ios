@@ -1,0 +1,427 @@
+import SwiftUI
+
+/// One row's edit payload. `id` is unique per sheet presentation so `.sheet(item:)`
+/// re-creates the editor when a different job is picked.
+struct JobDraft: Identifiable {
+    let id: String
+    let jobID: String?
+    var name: String
+    var schedule: String
+    var prompt: String
+    var deliver: String
+
+    init(job: CronJob?) {
+        if let job {
+            id = job.id
+            jobID = job.id
+            name = job.name
+            schedule = job.schedule
+            prompt = job.prompt
+            deliver = job.deliver ?? "telegram"
+        } else {
+            id = "new-\(UUID().uuidString)"
+            jobID = nil
+            name = ""
+            schedule = "0 9 * * *"
+            prompt = ""
+            deliver = "telegram"
+        }
+    }
+}
+
+/// 设置 → 定时任务：查看、创建、暂停、立即运行与删除网关上的 cron 任务。
+struct RoutinesView: View {
+    @EnvironmentObject private var store: AppStore
+    let onBack: () -> Void
+
+    @State private var editor: JobDraft?
+    @State private var pendingDelete: CronJob?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            DarkHeader(title: "定时任务", leadingTitle: "返回", onLeading: onBack,
+                       trailingTitle: "新建", onTrailing: { editor = JobDraft(job: nil) })
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let error = store.jobsError, store.jobs.isEmpty {
+                        messageCard(error, retry: true)
+                    } else if store.jobsLoading && !store.jobsLoaded {
+                        loadingCard
+                    } else if store.jobs.isEmpty {
+                        emptyCard
+                    } else {
+                        if let error = store.jobsError {
+                            Text(error)
+                                .font(.system(size: 12))
+                                .foregroundStyle(Theme.danger)
+                                .padding(.horizontal, 4)
+                        }
+                        ForEach(store.jobs) { job in
+                            jobCard(job)
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 10)
+                .padding(.bottom, 24)
+            }
+            .refreshable {
+                await store.refreshJobs(force: true)
+            }
+        }
+        .background(Theme.bg)
+        .task {
+            await store.refreshJobs()
+        }
+        .sheet(item: $editor) { draft in
+            JobEditorView(draft: draft)
+                .environmentObject(store)
+        }
+        .confirmationDialog("删除这个定时任务？",
+                            isPresented: Binding(get: { pendingDelete != nil },
+                                                 set: { if !$0 { pendingDelete = nil } }),
+                            titleVisibility: .visible) {
+            Button("删除", role: .destructive) {
+                if let job = pendingDelete {
+                    pendingDelete = nil
+                    Task { await store.deleteJob(job) }
+                }
+            }
+            Button("取消", role: .cancel) { pendingDelete = nil }
+        } message: {
+            Text("删除后无法恢复，服务器上排程的计划也会一并移除。")
+        }
+    }
+
+    // MARK: - Cards
+
+    private var loadingCard: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+            Text("正在读取定时任务…")
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.textSecondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .center)
+        .padding(.vertical, 36)
+    }
+
+    private var emptyCard: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.system(size: 28))
+                .foregroundStyle(Theme.textSecondary)
+            Text("还没有定时任务")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(Theme.textPrimary)
+            Text("点右上角「新建」，让 Hermes 在服务器上按计划自动执行。")
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.textSecondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 40)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
+    }
+
+    private func messageCard(_ text: String, retry: Bool) -> some View {
+        VStack(spacing: 10) {
+            Text(text)
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.danger)
+                .multilineTextAlignment(.center)
+            if retry {
+                Button("重试") {
+                    Task { await store.refreshJobs(force: true) }
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Theme.accent)
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 26)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
+    }
+
+    private func jobCard(_ job: CronJob) -> some View {
+        let busy = store.jobBusy.contains(job.id)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(job.title)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(2)
+                    Text(job.subtitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                Spacer(minLength: 8)
+                Text(job.statusTitle)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(job.isPaused ? Theme.textSecondary : Color.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule().fill(job.isPaused ? Theme.inputBG : Theme.accent)
+                    )
+            }
+
+            if !job.prompt.isEmpty {
+                Text(job.prompt)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(3)
+            }
+
+            HStack(spacing: 14) {
+                Text(job.lastStatusTitle)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(job.isLastFailure ? Theme.danger : Theme.textSecondary)
+                if job.lastRunDate != nil {
+                    Text("· 上次 \(job.lastRunText)")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                Spacer(minLength: 0)
+                Text("投递：\(job.deliverText)")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+
+            if let reason = job.pausedReason, !reason.isEmpty, job.isPaused {
+                Text("暂停原因：\(reason)")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            if let error = job.lastError, !error.isEmpty {
+                Text(error)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.danger)
+                    .lineLimit(3)
+            }
+
+            HStack(spacing: 8) {
+                actionButton(busy ? "…" : (job.isPaused ? "恢复" : "暂停")) {
+                    Task { await store.setJobEnabled(job, enabled: job.isPaused) }
+                }
+                .disabled(busy)
+
+                actionButton("立即运行") {
+                    Task { await store.runJobNow(job) }
+                }
+                .disabled(busy)
+
+                actionButton("编辑") {
+                    editor = JobDraft(job: job)
+                }
+                .disabled(busy)
+
+                Spacer(minLength: 0)
+
+                Button {
+                    pendingDelete = job
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.danger)
+                        .frame(width: 34, height: 32)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Theme.inputBG))
+                }
+                .buttonStyle(.plain)
+                .disabled(busy)
+                .accessibilityLabel("删除任务")
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
+        .accessibilityIdentifier("routine.\(job.id)")
+    }
+
+    private func actionButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(Theme.accent)
+                .padding(.horizontal, 10)
+                .frame(height: 32)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Theme.inputBG))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Editor
+
+struct JobEditorView: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+
+    let draft: JobDraft
+
+    @State private var name: String
+    @State private var schedule: String
+    @State private var prompt: String
+    @State private var deliver: String
+    @State private var saving = false
+    @State private var localError: String?
+
+    private static let presets: [(String, String)] = [
+        ("每天 08:00", "0 8 * * *"),
+        ("工作日 09:00", "0 9 * * 1-5"),
+        ("每周一 09:00", "0 9 * * 1"),
+        ("每小时", "0 * * * *"),
+        ("每 30 分钟", "every 30m")
+    ]
+
+    private static let deliverOptions: [(String, String)] = [
+        ("telegram", "Telegram"),
+        ("local", "仅保存"),
+        ("origin", "原会话")
+    ]
+
+    init(draft: JobDraft) {
+        self.draft = draft
+        _name = State(initialValue: draft.name)
+        _schedule = State(initialValue: draft.schedule)
+        _prompt = State(initialValue: draft.prompt)
+        _deliver = State(initialValue: draft.deliver)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            DarkHeader(title: draft.jobID == nil ? "新建定时任务" : "编辑定时任务",
+                       leadingTitle: "取消", onLeading: { dismiss() },
+                       trailingTitle: saving ? "保存中…" : "保存",
+                       onTrailing: { if !saving { save() } })
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    DarkField(title: "名称", placeholder: "例如：早间简报", text: $name)
+
+                    DarkField(title: "计划时间", placeholder: "0 9 * * *  或  every 30m", text: $schedule)
+                    Text("按北京时间（Asia/Shanghai）执行：支持 cron 表达式（0 9 * * *）或 every 30m / in 2h。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.horizontal, 4)
+
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("常用计划")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Theme.textSecondary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(Self.presets, id: \.1) { preset in
+                                    Button {
+                                        schedule = preset.1
+                                    } label: {
+                                        Text(preset.0)
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(schedule == preset.1 ? Color.white : Theme.textPrimary)
+                                            .padding(.horizontal, 11)
+                                            .frame(height: 32)
+                                            .background(
+                                                Capsule().fill(schedule == preset.1 ? Theme.accent : Theme.inputBG)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("执行内容")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Theme.textSecondary)
+                        ZStack(alignment: .topLeading) {
+                            if prompt.isEmpty {
+                                Text("告诉 Hermes 每次要做什么，例如：总结今天的科技新闻并发给我。")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(Theme.textSecondary.opacity(0.8))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 12)
+                                    .allowsHitTesting(false)
+                            }
+                            TextEditor(text: $prompt)
+                                .font(.system(size: 14))
+                                .foregroundStyle(Theme.textPrimary)
+                                .scrollContentBackground(.hidden)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .frame(minHeight: 140)
+                                .tint(Theme.accent)
+                        }
+                        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Theme.inputBG))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .stroke(Theme.stroke.opacity(0.05), lineWidth: 1)
+                        )
+                    }
+
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("结果投递")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Theme.textSecondary)
+                        HStack(spacing: 4) {
+                            ForEach(Self.deliverOptions, id: \.0) { option in
+                                Button {
+                                    deliver = option.0
+                                } label: {
+                                    Text(option.1)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(deliver == option.0 ? Color.white : Theme.textPrimary)
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 34)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                .fill(deliver == option.0 ? Theme.accent : Color.clear)
+                                        )
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(4)
+                        .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Theme.card))
+                        Text("Telegram 会发到服务器配置的主聊天；「仅保存」只留在服务器上。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+
+                    if let message = localError ?? store.jobsError, !message.isEmpty {
+                        Text(message)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Theme.danger)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 14)
+                .padding(.bottom, 24)
+            }
+        }
+        .background(Theme.bg)
+    }
+
+    private func save() {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSchedule = schedule.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, !trimmedSchedule.isEmpty else {
+            localError = "名称和计划时间不能为空"
+            return
+        }
+        localError = nil
+        saving = true
+        Task {
+            let ok = await store.saveJob(id: draft.jobID, name: trimmedName,
+                                         schedule: trimmedSchedule, prompt: prompt, deliver: deliver)
+            saving = false
+            if ok { dismiss() }
+        }
+    }
+}

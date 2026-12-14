@@ -16,6 +16,7 @@ struct SettingsView: View {
         case archive
         case server
         case capabilities
+        case routines
     }
 
     var body: some View {
@@ -36,6 +37,9 @@ struct SettingsView: View {
                     .environmentObject(store)
             case .capabilities:
                 CapabilitiesView(onBack: { route = .root })
+                    .environmentObject(store)
+            case .routines:
+                RoutinesView(onBack: { route = .root })
                     .environmentObject(store)
             }
         }
@@ -73,6 +77,12 @@ struct SettingsView: View {
                         route = .capabilities
                     }
                         .accessibilityIdentifier("settings.capabilities")
+
+                    navRow(title: "定时任务",
+                           detail: store.jobsLoaded ? "\(store.jobs.count)" : "") {
+                        route = .routines
+                    }
+                        .accessibilityIdentifier("settings.routines")
 
                     SectionTitle("归档")
                         .padding(.top, 12)

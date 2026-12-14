@@ -1,11 +1,11 @@
 # Hermes Panel（iOS 客户端）
 
-独立 SwiftUI App，按 2026-12-12 定稿需求实现：汉堡抽屉式对话列表、顶部居中头像与上下文用量、全宽主聊天区、模型切换药丸、设置页（模型管理 / 技能与工具 / 归档）。
+独立 SwiftUI App，按 2026-12-12 定稿需求实现：汉堡抽屉式对话列表、顶部居中头像与上下文用量、全宽主聊天区、模型切换药丸、设置页（模型管理 / 技能与工具 / 定时任务 / 归档）。
 
 ## 结构
 
-- `HermesPanel/Core` — 主题、模型、上下文用量、SSE 解析、Keychain、持久化、Hermes API 客户端、AppStore、技能/工具集模型、本地通知
-- `HermesPanel/Views` — RootView、ConversationDrawer、ChatView、SettingsView、ArchiveView、AddModelView、ConnectView、CapabilitiesView、MessageBubble、Components
+- `HermesPanel/Core` — 主题、模型、上下文用量、SSE 解析、Keychain、持久化、Hermes API 客户端、AppStore、技能/工具集模型、定时任务、本地通知
+- `HermesPanel/Views` — RootView、ConversationDrawer、ChatView、SettingsView、ArchiveView、AddModelView、ConnectView、CapabilitiesView、RoutinesView、MessageBubble、Components
 - `HermesPanelTests` — 用量格式、模型命名、session key、模型顺序、SSE 解析单测
 - `HermesPanelUITests` — 抽屉新建对话、模型切换、设置页删除按钮
 
@@ -24,6 +24,8 @@
 模型列表来自网关 `/api/model/options`（列出每个提供方的全部模型，DeepSeek V4.1 排最前），"添加新模型"为本地自定义端点，直接调用其 `/chat/completions`，显示名与模型 ID 可分别填写。
 
 设置 → 技能与工具只读浏览网关 `/v1/skills` 与 `/v1/toolsets`（技能可搜索、看完整说明；工具集可展开查看工具名与启用/配置状态）。模型列表读取 `/api/model/options` 的 `capabilities`，推理模型带「思考」标记。
+
+设置 → 定时任务对接网关 `/api/jobs`：查看全部任务（下次运行、上次结果、暂停/失败原因），支持新建、编辑、暂停/恢复、立即触发、删除；计划按北京时间（`Asia/Shanghai`）执行，支持 cron 表达式与 `every 30m` 等写法。
 
 聊天在网关支持 `/v1/runs` 时走可恢复的 run：`POST /v1/runs` 提交，`GET /v1/runs/{id}/events` 订阅事件（文本、工具步骤、审批），断线或后台回来后可重新 attach；带图片等非纯文本输入时降级为 `POST /v1/chat/completions`（`stream: true`）。两者都带 `provider` / `model` 与 `X-Hermes-Session-Key`；每个对话独立 session key、独立模型。
 

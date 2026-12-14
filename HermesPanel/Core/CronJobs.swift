@@ -1,0 +1,224 @@
+import Foundation
+
+/// One scheduled job as reported by the gateway's `/api/jobs` endpoint.
+/// The JSON carries more fields than the phone needs; only what the list and
+/// the editor show is decoded, and every optional field is tolerated so an
+/// older or newer gateway still renders.
+struct CronJob: Decodable, Identifiable, Hashable {
+    struct Repeat: Decodable, Hashable {
+        var times: Int?
+        var completed: Int?
+    }
+
+    private struct ScheduleObject: Decodable {
+        var kind: String?
+        var expr: String?
+        var runAt: String?
+        var display: String?
+
+        enum CodingKeys: String, CodingKey {
+            case kind, expr, display
+            case runAt = "run_at"
+        }
+    }
+
+    var id: String
+    var name: String
+    var prompt: String
+    var schedule: String
+    var scheduleDisplay: String?
+    var enabled: Bool
+    var state: String?
+    var nextRunAt: String?
+    var lastRunAt: String?
+    var lastStatus: String?
+    var lastError: String?
+    var deliver: String?
+    var skills: [String]?
+    var pausedReason: String?
+    var repeatRule: Repeat?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, prompt, schedule, enabled, state, deliver, skills
+        case scheduleDisplay = "schedule_display"
+        case nextRunAt = "next_run_at"
+        case lastRunAt = "last_run_at"
+        case lastStatus = "last_status"
+        case lastError = "last_error"
+        case pausedReason = "paused_reason"
+        case repeatRule = "repeat"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? container.decode(String.self, forKey: .id)) ?? ""
+        name = (try? container.decode(String.self, forKey: .name)) ?? ""
+        prompt = (try? container.decode(String.self, forKey: .prompt)) ?? ""
+        if let text = try? container.decode(String.self, forKey: .schedule) {
+            schedule = text
+        } else if let object = try? container.decode(ScheduleObject.self, forKey: .schedule) {
+            schedule = object.expr ?? object.runAt ?? object.display ?? ""
+        } else {
+            schedule = ""
+        }
+        scheduleDisplay = try? container.decodeIfPresent(String.self, forKey: .scheduleDisplay)
+        enabled = (try? container.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
+        state = try? container.decodeIfPresent(String.self, forKey: .state)
+        nextRunAt = try? container.decodeIfPresent(String.self, forKey: .nextRunAt)
+        lastRunAt = try? container.decodeIfPresent(String.self, forKey: .lastRunAt)
+        lastStatus = try? container.decodeIfPresent(String.self, forKey: .lastStatus)
+        lastError = try? container.decodeIfPresent(String.self, forKey: .lastError)
+        deliver = try? container.decodeIfPresent(String.self, forKey: .deliver)
+        skills = try? container.decodeIfPresent([String].self, forKey: .skills)
+        pausedReason = try? container.decodeIfPresent(String.self, forKey: .pausedReason)
+        repeatRule = try? container.decodeIfPresent(Repeat.self, forKey: .repeatRule)
+    }
+
+    /// Memberwise init for previews and tests.
+    init(id: String, name: String, prompt: String, schedule: String,
+         scheduleDisplay: String? = nil, enabled: Bool = true, state: String? = nil,
+         nextRunAt: String? = nil, lastRunAt: String? = nil, lastStatus: String? = nil,
+         lastError: String? = nil, deliver: String? = nil, skills: [String]? = nil,
+         pausedReason: String? = nil, repeatRule: Repeat? = nil) {
+        self.id = id
+        self.name = name
+        self.prompt = prompt
+        self.schedule = schedule
+        self.scheduleDisplay = scheduleDisplay
+        self.enabled = enabled
+        self.state = state
+        self.nextRunAt = nextRunAt
+        self.lastRunAt = lastRunAt
+        self.lastStatus = lastStatus
+        self.lastError = lastError
+        self.deliver = deliver
+        self.skills = skills
+        self.pausedReason = pausedReason
+        self.repeatRule = repeatRule
+    }
+
+    var title: String { name.isEmpty ? "未命名任务" : name }
+    var isPaused: Bool { !enabled || state == "paused" }
+    var isRunning: Bool { state == "running" }
+
+    /// What the schedule reads as on the list row.
+    var scheduleText: String {
+        if let display = scheduleDisplay, !display.isEmpty { return display }
+        if !schedule.isEmpty { return schedule }
+        return "—"
+    }
+
+    var statusTitle: String {
+        if isRunning { return "运行中" }
+        switch (state ?? "").lowercased() {
+        case "paused": return "已暂停"
+        case "completed", "finished": return "已完成"
+        case "error", "failed": return "出错"
+        case "disabled": return "已停用"
+        default: return enabled ? "已启用" : "已暂停"
+        }
+    }
+
+    var lastStatusTitle: String {
+        guard let raw = lastStatus, !raw.isEmpty else { return "尚未运行" }
+        switch raw.lowercased() {
+        case "ok", "success", "succeeded": return "上次成功"
+        case "error", "failed": return "上次失败"
+        case "blocked_config": return "上次被配置阻塞"
+        case "interrupted": return "上次被中断"
+        default: return "上次：\(raw)"
+        }
+    }
+
+    var isLastFailure: Bool {
+        guard let raw = lastStatus?.lowercased() else { return false }
+        return raw != "ok" && raw != "success" && raw != "succeeded"
+    }
+
+    var deliverText: String {
+        guard let deliver, !deliver.isEmpty else { return "仅保存" }
+        if deliver == "local" { return "仅保存" }
+        if deliver == "origin" { return "原会话" }
+        if deliver == "telegram" { return "Telegram" }
+        return deliver
+    }
+
+    var nextRunDate: Date? { CronJobDate.parse(nextRunAt) }
+    var lastRunDate: Date? { CronJobDate.parse(lastRunAt) }
+
+    var nextRunText: String {
+        guard let date = nextRunDate else { return isPaused ? "—" : "未排程" }
+        return BeijingTime.short(date)
+    }
+
+    var lastRunText: String {
+        guard let date = lastRunDate else { return "—" }
+        return BeijingTime.short(date)
+    }
+
+    /// One-line subtitle for the list row: schedule + next run.
+    var subtitle: String {
+        if isPaused { return scheduleText }
+        if isRunning { return "\(scheduleText) · 正在运行" }
+        return "\(scheduleText) · 下次 \(nextRunText)"
+    }
+}
+
+/// Tolerant parser for the ISO-8601 timestamps the gateway stores.
+enum CronJobDate {
+    private static let withFraction: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
+    private static let plain: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
+    private static let naive: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        return formatter
+    }()
+
+    static func parse(_ raw: String?) -> Date? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let date = withFraction.date(from: text) { return date }
+        if let date = plain.date(from: text) { return date }
+        if let date = naive.date(from: text) { return date }
+        // Some gateways store "+00:00" instead of "Z"; ISO8601DateFormatter handles
+        // that on modern iOS, but a fractional + offset mix can still slip through.
+        let normalized = text.replacingOccurrences(of: "+00:00", with: "Z")
+        return withFraction.date(from: normalized) ?? plain.date(from: normalized)
+    }
+}
+
+/// The user reads every time in Beijing time, whatever the device timezone is.
+enum BeijingTime {
+    private static let zone = TimeZone(secondsFromGMT: 8 * 3600) ?? .current
+
+    private static let shortFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = zone
+        formatter.dateFormat = "MM-dd HH:mm"
+        return formatter
+    }()
+
+    private static let fullFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = zone
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter
+    }()
+
+    static func short(_ date: Date) -> String { shortFormatter.string(from: date) }
+    static func full(_ date: Date) -> String { fullFormatter.string(from: date) }
+}

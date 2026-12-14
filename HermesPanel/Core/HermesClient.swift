@@ -627,6 +627,66 @@ final class HermesClient {
         return try decode(Page.self, from: data).data
     }
 
+    // MARK: - Routines (`/api/jobs`)
+
+    private struct JobsPage: Decodable { var jobs: [CronJob] }
+    private struct JobEnvelope: Decodable { var job: CronJob }
+
+    func listJobs(base: String, token: String, includeDisabled: Bool = true) async throws -> [CronJob] {
+        let flag = includeDisabled ? "true" : "false"
+        guard let url = Self.endpointURL(base: base, path: "/api/jobs?include_disabled=\(flag)") else {
+            throw HermesError.badURL
+        }
+        let data = try await sessionSend(request(url: url, token: token))
+        return try decode(JobsPage.self, from: data).jobs
+    }
+
+    func createJob(base: String, token: String, name: String, schedule: String,
+                   prompt: String, deliver: String) async throws -> CronJob {
+        guard let url = Self.endpointURL(base: base, path: "/api/jobs") else { throw HermesError.badURL }
+        let payload: [String: Any] = [
+            "name": name,
+            "schedule": schedule,
+            "prompt": prompt,
+            "deliver": deliver,
+            "timezone": "Asia/Shanghai"
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let data = try await sessionSend(request(url: url, token: token, method: "POST", body: body))
+        return try decode(JobEnvelope.self, from: data).job
+    }
+
+    func updateJob(base: String, token: String, jobID: String,
+                   fields: [String: Any]) async throws -> CronJob {
+        guard let url = Self.endpointURL(base: base, path: "/api/jobs/\(Self.pathEscape(jobID))") else {
+            throw HermesError.badURL
+        }
+        let body = try JSONSerialization.data(withJSONObject: fields)
+        let data = try await sessionSend(request(url: url, token: token, method: "PATCH", body: body))
+        return try decode(JobEnvelope.self, from: data).job
+    }
+
+    /// Best-effort: the caller refreshes the list either way.
+    func deleteJob(base: String, token: String, jobID: String) async throws {
+        guard let url = Self.endpointURL(base: base, path: "/api/jobs/\(Self.pathEscape(jobID))") else {
+            throw HermesError.badURL
+        }
+        _ = try await sessionSend(request(url: url, token: token, method: "DELETE"))
+    }
+
+    /// Pause/resume/run share the same POST-without-body shape; each answers
+    /// with the updated job, which the caller merges into its list.
+    func jobAction(base: String, token: String, jobID: String, action: String) async throws -> CronJob {
+        let path = "/api/jobs/\(Self.pathEscape(jobID))/\(action)"
+        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
+        let data = try await sessionSend(request(url: url, token: token, method: "POST"))
+        return try decode(JobEnvelope.self, from: data).job
+    }
+
+    private static func pathEscape(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? value
+    }
+
     static func errorMessage(_ data: Data) -> String {
         if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if let error = object["error"] as? [String: Any], let message = error["message"] as? String {
