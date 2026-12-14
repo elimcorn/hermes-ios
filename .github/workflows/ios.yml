@@ -10,7 +10,7 @@ on:
 
 jobs:
   unit-tests:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -70,7 +70,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO
 
   build-ipa:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
