@@ -40,6 +40,47 @@ final class ContextLimitsTests: XCTestCase {
     }
 }
 
+final class ModelPricingTests: XCTestCase {
+    func testSummaryFormatsInputOutputCache() {
+        let pricing = ModelPricing(input: "$1.20", output: "$4.80", cache: "$0.12")
+        XCTAssertEqual(pricing.summary, "输入 $1.20 · 输出 $4.80 · 缓存 $0.12")
+    }
+
+    func testFreeFlagAndFreeStrings() {
+        XCTAssertEqual(ModelPricing(free: true).summary, "免费")
+        XCTAssertEqual(ModelPricing(input: "free", output: "free").summary, "输入免费 · 输出免费")
+        XCTAssertNil(ModelPricing(input: "?", output: "unknown").summary)
+    }
+
+    func testSpecsTextShowsContextAndPricing() {
+        let entry = ModelEntry.seeded(provider: "alpha",
+                                      model: "deepseek-v4-1-flash-1017",
+                                      displayName: "DeepSeek V4.1",
+                                      pricing: ModelPricing(input: "$0.30", output: "$1.20"))
+        XCTAssertEqual(entry.specsText, "上下文 1,048k · 输入 $0.30 · 输出 $1.20")
+        let plain = ModelEntry.seeded(provider: "alpha", model: "m", displayName: "M")
+        XCTAssertNil(plain.specsText)
+    }
+
+    func testDecodesPerModelWindowAndPricing() throws {
+        struct Response: Decodable { let providers: [ModelOptionsProvider] }
+        let json = """
+        {"providers":[{"slug":"wb","models":["m1","m2"],"context_window":128000,
+          "capabilities":{"m1":{"fast":true,"reasoning":true,"context_window":262144}},
+          "pricing":{"m1":{"input":"$1.20","output":4.8,"cache":"$0.12"},"m2":{"free":true}}}]}
+        """
+        let response = try JSONDecoder().decode(Response.self, from: Data(json.utf8))
+        let provider = try XCTUnwrap(response.providers.first)
+        XCTAssertEqual(provider.capabilities?["m1"]?.contextWindow, 262144)
+        XCTAssertEqual(provider.capabilities?["m1"]?.reasoning, true)
+        XCTAssertEqual(provider.pricing?["m1"]?.input, "$1.20")
+        XCTAssertEqual(provider.pricing?["m1"]?.output, "$4.8")
+        XCTAssertEqual(provider.pricing?["m2"]?.free, true)
+        // A provider-level window still applies when the model has no override.
+        XCTAssertEqual(provider.capabilities?["m2"]?.contextWindow ?? provider.contextWindow, 128000)
+    }
+}
+
 final class ModelDisplayTests: XCTestCase {
     func testKnownModelNames() {
         XCTAssertEqual(ModelDisplay.pretty("deepseek-v4-1-flash-1017"), "DeepSeek V4.1")

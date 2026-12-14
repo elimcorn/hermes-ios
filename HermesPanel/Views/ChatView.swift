@@ -26,6 +26,8 @@ struct ChatView: View {
     /// Height of the whole screen's safe area, used to size the model picker
     /// instead of a hard-coded 300pt that squeezes small phones.
     let viewportHeight: CGFloat
+    /// Hidden on iPad where the conversation list is pinned beside the chat.
+    var showsDrawerButton = true
 
     @State private var draft = ""
     @FocusState private var inputFocused: Bool
@@ -277,15 +279,17 @@ struct ChatView: View {
             .padding(.top, 2)
 
             HStack(spacing: 0) {
-                Button {
-                    Keyboard.dismiss()
-                    withAnimation(.easeOut(duration: 0.22)) { drawerOpen = true }
-                } label: {
-                    HamburgerButton()
+                if showsDrawerButton {
+                    Button {
+                        Keyboard.dismiss()
+                        withAnimation(.easeOut(duration: 0.22)) { drawerOpen = true }
+                    } label: {
+                        HamburgerButton()
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("drawer.button")
+                    .accessibilityLabel("对话列表")
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("drawer.button")
-                .accessibilityLabel("对话列表")
 
                 Spacer(minLength: 8)
 

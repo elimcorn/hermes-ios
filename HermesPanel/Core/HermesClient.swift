@@ -36,6 +36,8 @@ struct ModelOptionsProvider: Decodable {
     let contextWindow: Int?
     /// Per-model capability flags keyed by the raw model name.
     let capabilities: [String: ModelCapabilities]?
+    /// Optional per-model pricing keyed by the raw model name.
+    let pricing: [String: ModelPricing]?
 
     enum CodingKeys: String, CodingKey {
         case slug
@@ -43,12 +45,21 @@ struct ModelOptionsProvider: Decodable {
         case isCurrent = "is_current"
         case contextWindow = "context_window"
         case capabilities
+        case pricing
     }
 }
 
 struct ModelCapabilities: Decodable {
     let fast: Bool?
     let reasoning: Bool?
+    /// Optional per-model context window reported by newer gateways.
+    let contextWindow: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case fast
+        case reasoning
+        case contextWindow = "context_window"
+    }
 }
 
 private struct ModelOptionsResponse: Decodable {
@@ -195,8 +206,9 @@ final class HermesClient {
                 let entry = ModelEntry.seeded(provider: provider.slug,
                                               model: name,
                                               displayName: ModelDisplay.pretty(name),
-                                              contextWindow: provider.contextWindow,
-                                              reasoning: provider.capabilities?[name]?.reasoning)
+                                              contextWindow: provider.capabilities?[name]?.contextWindow ?? provider.contextWindow,
+                                              reasoning: provider.capabilities?[name]?.reasoning,
+                                              pricing: provider.pricing?[name])
                 if seen.insert(entry.id).inserted {
                     entries.append(entry)
                 }

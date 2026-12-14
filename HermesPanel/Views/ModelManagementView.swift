@@ -128,6 +128,14 @@ struct ModelManagementView: View {
                     .font(.system(size: 10.5))
                     .foregroundStyle(Theme.textSecondary)
                     .lineLimit(1)
+
+                if let specs = entry.specsText {
+                    Text(specs)
+                        .font(.system(size: 10))
+                        .foregroundStyle(Theme.textSecondary.opacity(0.85))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
             }
 
             Spacer(minLength: 6)

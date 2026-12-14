@@ -3,6 +3,9 @@ import SwiftUI
 struct RootView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    /// On iPad (regular width) the drawer stays pinned beside the chat.
+    private var isSplitLayout: Bool { sizeClass == .regular }
 
     @State private var drawerOpen = false
     @State private var showSettings = false
@@ -22,6 +25,39 @@ struct RootView: View {
 
                 if store.needsSetup {
                     ConnectView(isFirstRun: true)
+                } else if isSplitLayout {
+                    HStack(spacing: 0) {
+                        ConversationDrawer(width: Theme.drawerWidth,
+                                           frames: frames,
+                                           onSelect: { id in
+                                               Keyboard.dismiss()
+                                               store.select(id)
+                                           },
+                                           onNew: {
+                                               Keyboard.dismiss()
+                                               store.startNewConversation()
+                                           },
+                                           onLongPress: { conversation, frame in
+                                               menu = MenuTarget(conversationID: conversation.id, anchor: frame)
+                                           },
+                                           onOpenServer: { session in
+                                               Keyboard.dismiss()
+                                               Task { await store.openServerSession(session) }
+                                           },
+                                           onForkServer: { session in
+                                               Keyboard.dismiss()
+                                               Task { await store.forkServerSession(sessionID: session.id) }
+                                           })
+                        ChatView(drawerOpen: $drawerOpen,
+                                 showSettings: $showSettings,
+                                 viewportHeight: geo.size.height,
+                                 showsDrawerButton: false)
+                    }
+
+                    if let menu,
+                       let conversation = store.conversations.first(where: { $0.id == menu.conversationID }) {
+                        menuLayer(menu: menu, conversation: conversation, size: geo.size)
+                    }
                 } else {
                     ChatView(drawerOpen: $drawerOpen,
                              showSettings: $showSettings,

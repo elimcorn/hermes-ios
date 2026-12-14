@@ -1,5 +1,65 @@
 import Foundation
 
+/// Price per million tokens as reported by `/api/model/options`.
+/// Values are already display-ready strings (e.g. `"$1.20"`, `"free"`).
+struct ModelPricing: Codable, Hashable {
+    var input: String?
+    var output: String?
+    var cache: String?
+    var free: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case input, output, cache, free
+    }
+
+    init(input: String? = nil, output: String? = nil, cache: String? = nil, free: Bool? = nil) {
+        self.input = input
+        self.output = output
+        self.cache = cache
+        self.free = free
+    }
+
+    /// Tolerates gateways that send numbers instead of pre-formatted strings.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        input = Self.string(c, .input)
+        output = Self.string(c, .output)
+        cache = Self.string(c, .cache)
+        if let flag = try? c.decode(Bool.self, forKey: .free) {
+            free = flag
+        } else if let text = try? c.decode(String.self, forKey: .free) {
+            let lower = text.lowercased()
+            free = (lower == "true" || lower == "free") ? true : nil
+        } else {
+            free = nil
+        }
+    }
+
+    private static func string(_ c: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> String? {
+        if let text = try? c.decode(String.self, forKey: key) { return text }
+        if let number = try? c.decode(Double.self, forKey: key) {
+            let formatted = number == number.rounded() && abs(number) < 1e9
+                ? String(Int(number))
+                : String(number)
+            return "$\(formatted)"
+        }
+        return nil
+    }
+
+    /// `输入 $1.20 · 输出 $4.80 · 缓存 $0.12`, or `免费`; nil when nothing usable.
+    var summary: String? {
+        if free == true { return "免费" }
+        var parts: [String] = []
+        for (label, value) in [("输入", input), ("输出", output), ("缓存", cache)] {
+            guard let value else { continue }
+            let trimmed = value.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty, trimmed != "?", trimmed.lowercased() != "unknown" else { continue }
+            parts.append(trimmed.lowercased() == "free" ? "\(label)免费" : "\(label) \(trimmed)")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
 struct ModelEntry: Identifiable, Codable, Hashable {
     var id: String
     var provider: String
@@ -12,8 +72,19 @@ struct ModelEntry: Identifiable, Codable, Hashable {
     var contextWindow: Int?
     /// Whether the gateway advertises reasoning support for this model.
     var reasoning: Bool? = nil
+    /// Pricing reported by `/api/model/options`; nil when the gateway has none.
+    var pricing: ModelPricing? = nil
 
     var isCustom: Bool { baseURL != nil }
+
+    /// Third line in the model list: context window plus pricing when known.
+    var specsText: String? {
+        var parts: [String] = []
+        if let pricing, let summary = pricing.summary { parts.append(summary) }
+        guard !parts.isEmpty else { return nil }
+        parts.insert("上下文 \(ContextLimits.kValue(ContextLimits.limit(for: self)))", at: 0)
+        return parts.joined(separator: " · ")
+    }
 
     /// The picker row format from the spec: `{provider} / {model name}`.
     var label: String { "\(provider) / \(displayName)" }
@@ -27,7 +98,8 @@ struct ModelEntry: Identifiable, Codable, Hashable {
                        model: String,
                        displayName: String,
                        contextWindow: Int? = nil,
-                       reasoning: Bool? = nil) -> ModelEntry {
+                       reasoning: Bool? = nil,
+                       pricing: ModelPricing? = nil) -> ModelEntry {
         ModelEntry(id: "\(provider)|\(model)",
                    provider: provider,
                    model: model,
@@ -35,7 +107,8 @@ struct ModelEntry: Identifiable, Codable, Hashable {
                    baseURL: nil,
                    keychainAccount: nil,
                    contextWindow: contextWindow,
-                   reasoning: reasoning)
+                   reasoning: reasoning,
+                   pricing: pricing)
     }
 }
 
