@@ -41,6 +41,8 @@ struct MessageBubble: View {
 
                 if !message.steps.isEmpty { activitySection }
 
+                if !message.steersList.isEmpty { steersBlock }
+
                 if !message.text.isEmpty {
                     Text(message.text)
                         .font(.system(size: 15))
@@ -85,7 +87,7 @@ struct MessageBubble: View {
                 Button("取消", role: .cancel) { confirmChoice = nil }
             }
         } message: {
-            Text("选择“始终允许”后，该工具在之后不再询问。请确认你信任这项操作。")
+            Text(confirmMessage)
         }
     }
 
@@ -136,8 +138,8 @@ struct MessageBubble: View {
                     }
                     .frame(height: min(max(stepsHeight, 1), Self.stepsMaxHeight))
                     .onPreferenceChange(StepsHeightKey.self) { stepsHeight = $0 }
-                    .onChange(of: steps) { _, newSteps in
-                        guard let last = newSteps.last else { return }
+                    .onChange(of: steps.count) { _, _ in
+                        guard let last = steps.last else { return }
                         withAnimation(.easeOut(duration: 0.15)) {
                             proxy.scrollTo(last.id, anchor: .bottom)
                         }
@@ -158,6 +160,7 @@ struct MessageBubble: View {
     }
 
     private func activityHeader(steps: [TurnActivity], failed: Bool) -> String {
+        if message.approval != nil { return "等待你的授权 · \(steps.count) 步" }
         let running = steps.contains { $0.state == .running }
         if running { return "正在执行 · \(steps.count) 步" }
         if failed { return "执行了 \(steps.count) 步 · 有失败" }
@@ -244,6 +247,17 @@ struct MessageBubble: View {
         return "确认\(approvalLabel(choice))？"
     }
 
+    private var confirmMessage: String {
+        switch confirmChoice {
+        case "always":
+            return "选择“始终允许”后，该工具在之后不再询问。请确认你信任这项操作。"
+        case "session":
+            return "选择“本会话内允许”后，该工具在本会话中不再询问，会话结束后失效。"
+        default:
+            return "请确认你信任这项操作。"
+        }
+    }
+
     private func confirmActionTitle(_ choice: String) -> String {
         "确认\(approvalLabel(choice))"
     }
@@ -289,13 +303,20 @@ struct MessageBubble: View {
                     )
             }
 
-            HStack(spacing: 8) {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8),
+                                GridItem(.flexible(), spacing: 8)], spacing: 8) {
                 ForEach(orderedChoices, id: \.self) { choice in
                     approvalButton(choice)
                 }
             }
             .opacity(approvalBusy ? 0.55 : 1)
             .disabled(approvalBusy)
+
+            if approvalBusy {
+                Text("正在提交授权…")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Theme.textSecondary)
+            }
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -333,21 +354,50 @@ struct MessageBubble: View {
                 )
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("approval.\(choice)")
+    }
+
+    /// Shows what was injected into the running turn, so a steer is not invisible.
+    private var steersBlock: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(message.steersList.enumerated()), id: \.offset) { _, text in
+                HStack(alignment: .top, spacing: 4) {
+                    Image(systemName: "text.append")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                        .padding(.top, 1)
+                    Text("插入指令：\(text)")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Theme.accent.opacity(0.08))
+        )
     }
 
     /// The failure reason is a separate field, so it never enters the request history.
     private var failureBlock: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let stopped = message.failureReason == "已停止"
+        let tint = stopped ? Theme.textSecondary : Theme.danger
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
-                Image(systemName: "exclamationmark.circle")
+                Image(systemName: stopped ? "stop.circle" : "exclamationmark.circle")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Theme.danger)
-                Text("失败")
+                    .foregroundStyle(tint)
+                Text(stopped ? "已停止" : "失败")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Theme.danger)
+                    .foregroundStyle(tint)
             }
 
-            if let reason = message.failureReason, !reason.isEmpty {
+            if let reason = message.failureReason, !reason.isEmpty, !stopped {
                 Text(reason)
                     .font(.system(size: 10.5))
                     .foregroundStyle(Theme.textSecondary)

@@ -23,7 +23,7 @@
 
 模型列表来自网关 `/api/model/options`（列出每个提供方的全部模型，DeepSeek V4.1 排最前），"添加新模型"为本地自定义端点，直接调用其 `/chat/completions`，显示名与模型 ID 可分别填写。
 
-聊天走 `POST /v1/chat/completions`，`stream: true`，带 `provider` / `model` 与 `X-Hermes-Session-Key`；每个对话独立 session key、独立模型。
+聊天在网关支持 `/v1/runs` 时走可恢复的 run：`POST /v1/runs` 提交，`GET /v1/runs/{id}/events` 订阅事件（文本、工具步骤、审批），断线或后台回来后可重新 attach；带图片等非纯文本输入时降级为 `POST /v1/chat/completions`（`stream: true`）。两者都带 `provider` / `model` 与 `X-Hermes-Session-Key`；每个对话独立 session key、独立模型。
 
 ## 构建
 

@@ -71,9 +71,13 @@ struct ChatMessage: Identifiable, Codable, Hashable {
     var activity: [TurnActivity]?
     /// Pending authorization prompt of this turn, if the run is waiting for one.
     var approval: ApprovalRequest?
+    /// Instructions injected into this turn while it was running, shown so the
+    /// user can tell what was already sent. Never replayed as history.
+    var steers: [String]?
 
     /// Non-optional view over `activity`.
     var steps: [TurnActivity] { activity ?? [] }
+    var steersList: [String] { steers ?? [] }
 }
 
 /// One tool call observed on a run's event stream.

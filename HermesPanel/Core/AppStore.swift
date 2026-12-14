@@ -811,6 +811,7 @@ final class AppStore: ObservableObject {
             }
             conversations[conversationIndex].messages[messageIndex].runID = nil
             conversations[conversationIndex].messages[messageIndex].approval = nil
+            closeOpenSteps(conversationIndex: conversationIndex, messageIndex: messageIndex, failed: false)
             if let model = runtime?.model, !model.isEmpty {
                 conversations[conversationIndex].messages[messageIndex].servedModel = model
             }
@@ -831,9 +832,25 @@ final class AppStore: ObservableObject {
            let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID }) {
             conversations[conversationIndex].messages[messageIndex].runID = nil
             conversations[conversationIndex].messages[messageIndex].approval = nil
+            closeOpenSteps(conversationIndex: conversationIndex, messageIndex: messageIndex,
+                           failed: message != "已停止")
         }
         persist()
         return .failed(message)
+    }
+
+    /// No event will arrive for a step that was still running when the turn ended,
+    /// so close it here; otherwise the window would look live forever.
+    private func closeOpenSteps(conversationIndex: Int, messageIndex: Int, failed: Bool) {
+        guard var steps = conversations[conversationIndex].messages[messageIndex].activity,
+              steps.contains(where: { $0.state == .running }) else { return }
+        for index in steps.indices where steps[index].state == .running {
+            steps[index].state = failed ? .failed : .done
+            if steps[index].duration == nil, let started = steps[index].startedAt {
+                steps[index].duration = max(0, Date().timeIntervalSince(started))
+            }
+        }
+        conversations[conversationIndex].messages[messageIndex].activity = steps
     }
 
     /// Reattaches runs that were still on the gateway when the app was suspended or
@@ -972,6 +989,7 @@ final class AppStore: ObservableObject {
         }
         do {
             try await client.runSteer(base: serverURL, token: token, runID: runID, input: trimmed)
+            recordSteer(trimmed, conversationID: conversationID, runID: runID)
             notice = "已插入指令，模型会在下一步看到"
             return nil
         } catch {
@@ -980,6 +998,20 @@ final class AppStore: ObservableObject {
             }
             return Self.friendly(error)
         }
+    }
+
+    /// Keeps a visible trace of what was injected into the running turn.
+    private func recordSteer(_ text: String, conversationID: String, runID: String) {
+        guard let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+              let messageIndex = conversations[conversationIndex].messages.firstIndex(where: {
+                  $0.role == .assistant && $0.runID == runID
+              })
+        else { return }
+        var steers = conversations[conversationIndex].messages[messageIndex].steers ?? []
+        steers.append(text)
+        conversations[conversationIndex].messages[messageIndex].steers = steers
+        conversations[conversationIndex].updatedAt = Date()
+        persist()
     }
 
     /// Records one tool step of the current turn, keyed by its call id so a replay
@@ -1216,6 +1248,7 @@ final class AppStore: ObservableObject {
             if !pending {
                 conversations[index].messages[messageIndex].runID = nil
                 conversations[index].messages[messageIndex].approval = nil
+                closeOpenSteps(conversationIndex: index, messageIndex: messageIndex, failed: failure != nil)
                 if let failure {
                     conversations[index].messages[messageIndex].failed = true
                     conversations[index].messages[messageIndex].failureReason = failure
@@ -1323,10 +1356,19 @@ final class AppStore: ObservableObject {
             // The run was told to stop; a late background delivery for it must not
             // mark the message failed or reattach the watcher.
             for messageIndex in conversations[index].messages.indices {
+                closeOpenSteps(conversationIndex: index, messageIndex: messageIndex, failed: false)
                 conversations[index].messages[messageIndex].runID = nil
                 conversations[index].messages[messageIndex].approval = nil
             }
             conversations[index].messages.removeAll { $0.role == .assistant && $0.text.isEmpty }
+            // A stopped answer keeps its partial text, but it should read as
+            // "已停止" rather than look like a complete reply.
+            if let last = conversations[index].messages.indices.last,
+               conversations[index].messages[last].role == .assistant,
+               !conversations[index].messages[last].text.isEmpty {
+                conversations[index].messages[last].failed = true
+                conversations[index].messages[last].failureReason = "已停止"
+            }
         }
         persist()
     }
