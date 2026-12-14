@@ -84,7 +84,16 @@ struct ChatView: View {
     }
 
     private var pickerMaxHeight: CGFloat {
-        min(320, max(150, viewportHeight * 0.36))
+        min(300, max(150, viewportHeight * 0.36))
+    }
+
+    private let pickerRowHeight: CGFloat = 40
+
+    /// Fit the card to the rows it actually has: a greedy ScrollView with only a
+    /// max height used to stretch a 2-model list into a ~300 pt empty box.
+    private var pickerContentHeight: CGFloat {
+        let rows = filteredModels.isEmpty ? 56 : CGFloat(filteredModels.count) * pickerRowHeight + 8
+        return min(rows, pickerMaxHeight)
     }
 
     private var scrollTick: String {
@@ -527,7 +536,7 @@ struct ChatView: View {
                 }
                 .padding(.vertical, 4)
             }
-            .frame(maxHeight: pickerMaxHeight)
+            .frame(height: pickerContentHeight)
         }
         .frame(maxWidth: .infinity)
         .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Theme.card))
@@ -568,7 +577,7 @@ struct ChatView: View {
         .padding(.bottom, 8)
     }
 
-    /// One line per model, right-aligned against the card edge, tick furthest right.
+    /// One line per model, left-aligned like a normal list, tick on the right.
     private func modelRow(_ entry: ModelEntry) -> some View {
         Button {
             if let conversation {
@@ -582,19 +591,20 @@ struct ChatView: View {
                         .fill(Theme.danger)
                         .frame(width: 5, height: 5)
                 }
-                Spacer(minLength: 8)
                 Text(entry.label)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 13))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 8)
                 Image(systemName: "checkmark")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(Theme.accent)
                     .frame(width: 14)
                     .opacity(entry.id == activeModel?.id ? 1 : 0)
             }
-            .padding(.horizontal, 12)
-            .frame(height: 38)
+            .padding(.horizontal, 14)
+            .frame(height: pickerRowHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

@@ -389,6 +389,20 @@ final class AppStore: ObservableObject {
     func retry(_ conversationID: String) {
         guard let index = conversations.firstIndex(where: { $0.id == conversationID }),
               !streaming.contains(conversationID) else { return }
+        // A half-written answer is already in the transcript. Re-running the turn
+        // would regenerate it from scratch and repeat any tool side effects, so
+        // keep the partial text and ask the model to carry on from it instead.
+        if let last = conversations[index].messages.last, last.role == .assistant,
+           last.failed, !last.text.isEmpty {
+            let tail = conversations[index].messages.count - 1
+            conversations[index].messages[tail].failed = false
+            conversations[index].messages[tail].failureReason = nil
+            conversations[index].messages.append(
+                ChatMessage(role: .user, text: "请接着上一条回复继续写，不要重复已经输出的内容。")
+            )
+            startStream(conversationID: conversationID)
+            return
+        }
         while let last = conversations[index].messages.last, last.role == .assistant,
               last.failed || last.text.isEmpty {
             conversations[index].messages.removeLast()
@@ -697,9 +711,12 @@ final class AppStore: ObservableObject {
     /// After coming back, a turn whose stream died silently is re-run once when it
     /// produced no text; partial answers are only flagged, never replayed.
     private func resumeInterruptedTurns() {
+        // A live turn can legitimately wait ~100 s for its first token (same
+        // threshold as the stream watchdog). 8 s here cancelled healthy turns on
+        // every quick app switch and replayed them upstream.
         let stale = streaming.filter { id in
             guard let last = lastActivity[id] else { return true }
-            return Date().timeIntervalSince(last) > 8
+            return Date().timeIntervalSince(last) > 100
         }
         for id in stale {
             guard let conversation = conversations.first(where: { $0.id == id }) else { continue }
