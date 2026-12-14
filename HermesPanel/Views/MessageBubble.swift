@@ -9,6 +9,14 @@ struct MessageBubble: View {
     var selectedDisplayName: String?
     var onRetry: (() -> Void)?
     var onRetryWithModel: (() -> Void)?
+    /// Called with the server-provided choice when the user answers an approval prompt.
+    var onApproval: ((String) -> Void)?
+    /// True while the approval answer is being submitted; buttons are disabled.
+    var approvalBusy: Bool = false
+
+    /// nil = follow the default (open while running, collapsed once finished).
+    @State private var expanded: Bool?
+    @State private var confirmChoice: String?
 
     private var isUser: Bool { message.role == .user }
 
@@ -19,6 +27,8 @@ struct MessageBubble: View {
             VStack(alignment: .leading, spacing: 7) {
                 attachments
 
+                if !message.steps.isEmpty { activitySection }
+
                 if !message.text.isEmpty {
                     Text(message.text)
                         .font(.system(size: 15))
@@ -26,6 +36,8 @@ struct MessageBubble: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 }
+
+                if message.approval != nil { approvalCard }
 
                 if message.failed { failureBlock }
 
@@ -45,6 +57,246 @@ struct MessageBubble: View {
             if !isUser { Spacer(minLength: 44) }
         }
         .padding(.bottom, isLastOfRun ? 2 : -3)
+        .confirmationDialog(
+            confirmTitle,
+            isPresented: Binding(
+                get: { confirmChoice != nil },
+                set: { if !$0 { confirmChoice = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let choice = confirmChoice {
+                Button(confirmActionTitle(choice)) {
+                    confirmChoice = nil
+                    onApproval?(choice)
+                }
+                Button("取消", role: .cancel) { confirmChoice = nil }
+            }
+        } message: {
+            Text("选择“始终允许”后，该工具在之后不再询问。请确认你信任这项操作。")
+        }
+    }
+
+    // MARK: - Activity steps
+
+    private var stepsExpanded: Bool {
+        expanded ?? (isStreaming || message.steps.contains { $0.state == .running })
+    }
+
+    private var activitySection: some View {
+        let steps = message.steps
+        let failed = steps.contains { $0.state == .failed }
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) { expanded = !stepsExpanded }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: failed ? "exclamationmark.triangle.fill" : "wrench.and.screwdriver")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(failed ? Theme.danger : Theme.textSecondary)
+                    Text(activityHeader(steps: steps, failed: failed))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                    Image(systemName: stepsExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if stepsExpanded {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(steps) { step in activityRow(step) }
+                }
+                .padding(.leading, 2)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Theme.stroke.opacity(0.06))
+        )
+    }
+
+    private func activityHeader(steps: [TurnActivity], failed: Bool) -> String {
+        let running = steps.contains { $0.state == .running }
+        if running { return "正在执行 · \(steps.count) 步" }
+        if failed { return "执行了 \(steps.count) 步 · 有失败" }
+        return "执行了 \(steps.count) 步"
+    }
+
+    private func activityRow(_ step: TurnActivity) -> some View {
+        HStack(alignment: .top, spacing: 5) {
+            Image(systemName: stepIcon(step))
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(stepColor(step.state))
+                .frame(width: 12, alignment: .center)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(step.tool)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                if !step.summary.isEmpty {
+                    Text(step.summary)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(step.state == .failed ? Theme.danger : Theme.textSecondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 4)
+            if let duration = step.durationText {
+                Text(duration)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(Theme.textSecondary)
+                    .padding(.top, 1)
+            }
+        }
+    }
+
+    private func stepColor(_ state: TurnActivity.State) -> Color {
+        switch state {
+        case .running: return Theme.accent
+        case .done: return Theme.textSecondary
+        case .failed: return Theme.danger
+        }
+    }
+
+    private func stepIcon(_ step: TurnActivity) -> String {
+        switch step.state {
+        case .running: return "circle.dotted"
+        case .done: return Self.toolIcon(step.tool)
+        case .failed: return "xmark.octagon.fill"
+        }
+    }
+
+    static func toolIcon(_ tool: String) -> String {
+        let name = tool.lowercased()
+        if name.contains("terminal") || name.contains("shell") { return "terminal.fill" }
+        if name.contains("code") || name.contains("python") { return "chevron.left.forwardslash.chevron.right" }
+        if name.contains("browser") || name.contains("browse") { return "globe" }
+        if name.contains("search") || name.contains("web") { return "magnifyingglass" }
+        if name.contains("file") || name.contains("read") || name.contains("write") || name.contains("patch") {
+            return "doc.text"
+        }
+        if name.contains("agent") || name.contains("delegate") { return "person.2.fill" }
+        if name.contains("memory") { return "brain" }
+        if name.contains("skill") { return "sparkles" }
+        if name.contains("cron") || name.contains("job") { return "clock" }
+        return "wrench.and.screwdriver.fill"
+    }
+
+    // MARK: - Approval card
+
+    /// Deny first (most prominent), then once, then the broader grants.
+    private var orderedChoices: [String] {
+        guard let choices = message.approval?.choices else { return [] }
+        let rank: [String: Int] = ["deny": 0, "once": 1, "approve": 1, "session": 2, "always": 3]
+        return choices.enumerated().sorted { lhs, rhs in
+            let l = rank[lhs.element] ?? 9
+            let r = rank[rhs.element] ?? 9
+            return l == r ? lhs.offset < rhs.offset : l < r
+        }.map { $0.element }
+    }
+
+    private var confirmTitle: String {
+        guard let choice = confirmChoice else { return "" }
+        return "确认\(approvalLabel(choice))？"
+    }
+
+    private func confirmActionTitle(_ choice: String) -> String {
+        "确认\(approvalLabel(choice))"
+    }
+
+    private func approvalLabel(_ choice: String) -> String {
+        switch choice {
+        case "once", "approve": return "仅本次允许"
+        case "session": return "本会话内允许"
+        case "always": return "始终允许"
+        case "deny": return "拒绝"
+        default: return choice
+        }
+    }
+
+    private var approvalCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 4) {
+                Image(systemName: "exclamationmark.shield.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.danger)
+                Text("需要你的授权")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.textPrimary)
+            }
+
+            if let detail = message.approval?.detail, !detail.isEmpty {
+                Text(detail)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let command = message.approval?.command, !command.isEmpty {
+                Text(command)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(Theme.textPrimary)
+                    .textSelection(.enabled)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Theme.stroke.opacity(0.08))
+                    )
+            }
+
+            HStack(spacing: 8) {
+                ForEach(orderedChoices, id: \.self) { choice in
+                    approvalButton(choice)
+                }
+            }
+            .opacity(approvalBusy ? 0.55 : 1)
+            .disabled(approvalBusy)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Theme.danger.opacity(0.07))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Theme.danger.opacity(0.35), lineWidth: 1)
+        )
+    }
+
+    private func approvalButton(_ choice: String) -> some View {
+        let isDeny = choice == "deny"
+        let isPrimary = choice == "once" || choice == "approve"
+        let tint: Color = isDeny ? Theme.danger : (isPrimary ? Theme.accent : Theme.textSecondary)
+        return Button {
+            if choice == "always" || choice == "session" {
+                confirmChoice = choice
+            } else {
+                onApproval?(choice)
+            }
+        } label: {
+            Text(approvalLabel(choice))
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(isDeny ? Color.white : tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(isDeny ? Theme.danger : tint.opacity(isPrimary ? 0.14 : 0.08))
+                )
+        }
+        .buttonStyle(.plain)
     }
 
     /// The failure reason is a separate field, so it never enters the request history.

@@ -10,6 +10,8 @@ final class AppStore: ObservableObject {
     @Published private(set) var hasToken = false
     @Published var selectedID: String?
     @Published private(set) var streaming: Set<String> = []
+    /// Message ids whose approval answer is in flight; their buttons are disabled.
+    @Published private(set) var approvalSubmitting: Set<String> = []
     @Published var lastError: String?
     @Published var notice: String?
     @Published private(set) var appearance: AppAppearance = .system
@@ -719,12 +721,21 @@ final class AppStore: ObservableObject {
                     case let .interrupted(message):
                         return failRun(message ?? "网关重启，运行已中断",
                                        conversationID: conversationID, messageID: messageID)
-                    case let .approval(detail):
-                        if let detail, !detail.isEmpty {
-                            notice = "工具请求授权：\(String(detail.prefix(60)))"
-                        } else {
-                            notice = "工具请求授权，超时后会自动拒绝"
-                        }
+                    case let .toolStarted(event):
+                        applyActivity(event, finished: false,
+                                      conversationID: conversationID, messageID: messageID)
+                    case let .toolCompleted(event):
+                        applyActivity(event, finished: true,
+                                      conversationID: conversationID, messageID: messageID)
+                    case let .reasoning(text):
+                        // The typing bubble already says the model is busy; the text is
+                        // only useful for a detailed reasoning view later.
+                        _ = text
+                    case let .approval(request):
+                        setApproval(request, conversationID: conversationID, messageID: messageID)
+                    case let .approvalResolved(requestID, _):
+                        clearApproval(requestID: requestID,
+                                      conversationID: conversationID, messageID: messageID)
                     case .truncated:
                         // Early deltas fell out of the replay window; the final text
                         // comes from the terminal event or the status anyway.
@@ -744,6 +755,13 @@ final class AppStore: ObservableObject {
                 statusFailures = 0
                 if status.terminal {
                     return apply(status, conversationID: conversationID, messageID: messageID)
+                }
+                // The stream may have been detached while the run paused on an approval
+                // prompt; the status carries the request, so the card is restored here.
+                if let approval = status.approval {
+                    setApproval(approval, conversationID: conversationID, messageID: messageID)
+                } else if status.status == "running" {
+                    clearApproval(requestID: nil, conversationID: conversationID, messageID: messageID)
                 }
                 lastActivity[conversationID] = Date()
             } catch is CancellationError {
@@ -792,6 +810,7 @@ final class AppStore: ObservableObject {
                 conversations[conversationIndex].messages[messageIndex].text = output
             }
             conversations[conversationIndex].messages[messageIndex].runID = nil
+            conversations[conversationIndex].messages[messageIndex].approval = nil
             if let model = runtime?.model, !model.isEmpty {
                 conversations[conversationIndex].messages[messageIndex].servedModel = model
             }
@@ -811,6 +830,7 @@ final class AppStore: ObservableObject {
         if let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
            let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID }) {
             conversations[conversationIndex].messages[messageIndex].runID = nil
+            conversations[conversationIndex].messages[messageIndex].approval = nil
         }
         persist()
         return .failed(message)
@@ -843,6 +863,154 @@ final class AppStore: ObservableObject {
                 }
             }
         }
+    }
+
+    /// After returning to the foreground an approval prompt may have been raised while
+    /// the stream was suspended. Ask the status once and restore the card.
+    private func refreshPendingApprovals() {
+        guard !Self.isDemoMode, !serverURL.isEmpty,
+              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+        let base = serverURL
+        for conversation in conversations {
+            guard let pending = conversation.messages.last(where: { $0.role == .assistant && $0.runID != nil }),
+                  let runID = pending.runID else { continue }
+            let conversationID = conversation.id
+            let messageID = pending.id
+            Task { [weak self] in
+                guard let self,
+                      let status = try? await self.client.runStatus(base: base, token: token, runID: runID) else { return }
+                if let approval = status.approval {
+                    self.setApproval(approval, conversationID: conversationID, messageID: messageID)
+                } else if status.status == "running" {
+                    self.clearApproval(requestID: nil, conversationID: conversationID, messageID: messageID)
+                }
+            }
+        }
+    }
+
+    private func setApproval(_ request: ApprovalRequest, conversationID: String, messageID: String) {
+        guard let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+              let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID })
+        else { return }
+        guard conversations[conversationIndex].messages[messageIndex].approval != request else { return }
+        conversations[conversationIndex].messages[messageIndex].approval = request
+        conversations[conversationIndex].updatedAt = Date()
+        lastActivity[conversationID] = Date()
+        persist()
+    }
+
+    /// Clears the pending approval. With a request id, only that exact request is
+    /// cleared, so a late event for an older prompt cannot wipe a newer one.
+    private func clearApproval(requestID: String?, conversationID: String, messageID: String) {
+        guard let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+              let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID }),
+              let current = conversations[conversationIndex].messages[messageIndex].approval
+        else { return }
+        if let requestID, let currentID = current.requestID, requestID != currentID { return }
+        conversations[conversationIndex].messages[messageIndex].approval = nil
+        persist()
+    }
+
+    /// Answers an approval prompt of a run. The card is cleared on success; a 409
+    /// means another surface (or the timeout) already resolved it.
+    func respondApproval(conversationID: String, messageID: String, choice: String) {
+        guard !approvalSubmitting.contains(messageID),
+              let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+              let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID }),
+              let request = conversations[conversationIndex].messages[messageIndex].approval,
+              let runID = conversations[conversationIndex].messages[messageIndex].runID,
+              !serverURL.isEmpty,
+              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+        approvalSubmitting.insert(messageID)
+        let base = serverURL
+        let requestID = request.requestID
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.approvalSubmitting.remove(messageID) }
+            do {
+                try await self.client.runApproval(base: base, token: token, runID: runID,
+                                                  choice: choice, requestID: requestID)
+                self.clearApproval(requestID: requestID, conversationID: conversationID, messageID: messageID)
+                self.notice = Self.approvalNotice(choice)
+            } catch {
+                if let hermes = error as? HermesError, case let .server(status, _) = hermes, status == 409 {
+                    self.clearApproval(requestID: requestID, conversationID: conversationID, messageID: messageID)
+                    self.notice = "这次授权已被处理或已超时"
+                } else {
+                    self.notice = "提交授权失败：\(Self.friendly(error))"
+                }
+            }
+        }
+    }
+
+    private static func approvalNotice(_ choice: String) -> String {
+        switch choice {
+        case "once", "approve": return "已允许本次执行"
+        case "session": return "已允许本次会话内执行"
+        case "always": return "已设为始终允许"
+        case "deny": return "已拒绝执行"
+        default: return "已回应授权"
+        }
+    }
+
+    /// Whether the conversation has a run on the gateway that can accept steer input.
+    func hasActiveRun(_ conversationID: String) -> Bool {
+        guard let conversation = conversations.first(where: { $0.id == conversationID }) else { return false }
+        return conversation.messages.last(where: { $0.role == .assistant && $0.runID != nil })?.runID != nil
+    }
+
+    /// Injects guidance into the running turn. Returns nil on success, else the text
+    /// to show in the steer sheet.
+    func steer(conversationID: String, text: String) async -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "请输入要插入的指令" }
+        guard let conversation = conversations.first(where: { $0.id == conversationID }),
+              let runID = conversation.messages.last(where: { $0.role == .assistant && $0.runID != nil })?.runID,
+              !serverURL.isEmpty,
+              let token = Keychain.value(account: Self.serverTokenAccount) else {
+            return "当前没有正在运行的回合"
+        }
+        do {
+            try await client.runSteer(base: serverURL, token: token, runID: runID, input: trimmed)
+            notice = "已插入指令，模型会在下一步看到"
+            return nil
+        } catch {
+            if let hermes = error as? HermesError, case let .server(status, _) = hermes, status == 409 {
+                return "当前回合已不接受指令（可能已结束）"
+            }
+            return Self.friendly(error)
+        }
+    }
+
+    /// Records one tool step of the current turn, keyed by its call id so a replay
+    /// after reattach updates the same row instead of adding a duplicate.
+    private func applyActivity(_ event: ToolActivityEvent, finished: Bool,
+                               conversationID: String, messageID: String) {
+        guard let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+              let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID })
+        else { return }
+        var steps = conversations[conversationIndex].messages[messageIndex].activity ?? []
+        let key = event.callID ?? "\(event.tool)-\(steps.count)"
+        if let index = steps.firstIndex(where: { $0.id == key }) {
+            if let preview = event.preview, !preview.isEmpty { steps[index].preview = preview }
+            if let duration = event.duration { steps[index].duration = duration }
+            if finished {
+                steps[index].state = event.failed ? .failed : .done
+                if steps[index].duration == nil, let started = steps[index].startedAt {
+                    steps[index].duration = Date().timeIntervalSince(started)
+                }
+            }
+        } else {
+            var step = TurnActivity(id: key, tool: event.tool,
+                                    preview: event.preview ?? "",
+                                    state: finished ? (event.failed ? .failed : .done) : .running,
+                                    duration: event.duration,
+                                    startedAt: Date())
+            if finished, step.duration == nil { step.duration = 0 }
+            steps.append(step)
+        }
+        conversations[conversationIndex].messages[messageIndex].activity = steps
+        conversations[conversationIndex].updatedAt = Date()
     }
 
     private func setRunID(_ runID: String, conversationID: String, messageID: String) {
@@ -967,6 +1135,7 @@ final class AppStore: ObservableObject {
             endBackgroundWork()
             resumePendingRuns()
             resumeInterruptedTurns()
+            refreshPendingApprovals()
         default:
             break
         }
@@ -1041,6 +1210,7 @@ final class AppStore: ObservableObject {
             }
             if !pending {
                 conversations[index].messages[messageIndex].runID = nil
+                conversations[index].messages[messageIndex].approval = nil
                 if let failure {
                     conversations[index].messages[messageIndex].failed = true
                     conversations[index].messages[messageIndex].failureReason = failure
@@ -1149,6 +1319,7 @@ final class AppStore: ObservableObject {
             // mark the message failed or reattach the watcher.
             for messageIndex in conversations[index].messages.indices {
                 conversations[index].messages[messageIndex].runID = nil
+                conversations[index].messages[messageIndex].approval = nil
             }
             conversations[index].messages.removeAll { $0.role == .assistant && $0.text.isEmpty }
         }
@@ -1188,6 +1359,7 @@ final class AppStore: ObservableObject {
             return
         }
         let text = conversations[conversationIndex].messages[messageIndex].text
+        conversations[conversationIndex].messages[messageIndex].approval = nil
         if let failure {
             // The reason lives beside the text, never inside it: the next request
             // must not replay "发送失败：…" as if the model had said it.

@@ -36,6 +36,10 @@ struct ChatView: View {
     @State private var showPhotoPicker = false
     @State private var showFilePicker = false
     @State private var showServerSheet = false
+    @State private var showSteer = false
+    @State private var steerText = ""
+    @State private var steerError: String?
+    @State private var steering = false
     /// True while the list should follow new content. Only the user changes it:
     /// a growing message must not be mistaken for "scrolled up".
     @State private var isNearBottom = true
@@ -137,6 +141,76 @@ struct ChatView: View {
         .sheet(isPresented: $showServerSheet) {
             ConnectView(isFirstRun: false)
                 .environmentObject(store)
+        }
+        .sheet(isPresented: $showSteer) { steerSheet }
+    }
+
+    // MARK: - Steer
+
+    private var steerSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("插入指令")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Theme.textPrimary)
+            Text("模型会在下一步看到这句话，用来纠偏，不会中断当前回合。")
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("例如：先别改文件，只检查一下", text: $steerText, axis: .vertical)
+                .font(.system(size: 14))
+                .lineLimit(2...5)
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.inputBG)
+                )
+                .tint(Theme.accent)
+                .disabled(steering)
+            if let steerError, !steerError.isEmpty {
+                Text(steerError)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.danger)
+            }
+            Spacer(minLength: 0)
+            HStack {
+                Button("取消") {
+                    showSteer = false
+                }
+                .font(.system(size: 14))
+                .foregroundStyle(Theme.textSecondary)
+                .disabled(steering)
+                Spacer()
+                Button {
+                    let text = steerText
+                    steering = true
+                    steerError = nil
+                    Task {
+                        let error = await store.steer(conversationID: conversation?.id ?? "", text: text)
+                        steering = false
+                        if let error {
+                            steerError = error
+                        } else {
+                            steerText = ""
+                            showSteer = false
+                        }
+                    }
+                } label: {
+                    Text(steering ? "发送中…" : "发送")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(Theme.accent))
+                }
+                .disabled(steering || steerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .opacity(steerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1)
+            }
+        }
+        .padding(18)
+        .presentationDetents([.height(260)])
+        .presentationDragIndicator(.visible)
+        .onAppear {
+            steerText = ""
+            steerError = nil
         }
     }
 
@@ -267,7 +341,15 @@ struct ChatView: View {
                                         : nil,
                                     onRetryWithModel: message.failed
                                         ? { store.retryWithAvailableModel(conversation.id) }
-                                        : nil
+                                        : nil,
+                                    onApproval: message.approval != nil
+                                        ? { choice in
+                                            store.respondApproval(conversationID: conversation.id,
+                                                                  messageID: message.id,
+                                                                  choice: choice)
+                                        }
+                                        : nil,
+                                    approvalBusy: store.approvalSubmitting.contains(message.id)
                                 )
                                 .id(message.id)
                             }
@@ -390,6 +472,24 @@ struct ChatView: View {
             }
 
             if !pending.isEmpty { pendingStrip }
+
+            if let conversation, isStreaming, store.hasActiveRun(conversation.id) {
+                HStack(spacing: 0) {
+                    Button {
+                        inputFocused = false
+                        showSteer = true
+                    } label: {
+                        Label("插入指令", systemImage: "text.append")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Theme.accent.opacity(0.12)))
+                    }
+                    .accessibilityIdentifier("chat.steer")
+                    Spacer(minLength: 0)
+                }
+            }
 
             HStack(alignment: .bottom, spacing: 8) {
                 Menu {

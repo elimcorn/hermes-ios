@@ -66,6 +66,46 @@ struct ChatMessage: Identifiable, Codable, Hashable {
     /// Gateway run id while this answer still lives on the server. Persisted so a
     /// relaunch can reattach instead of losing the turn.
     var runID: String?
+    /// Tool steps of this turn, shown under the bubble. Nil on messages saved by
+    /// older builds that never recorded them.
+    var activity: [TurnActivity]?
+    /// Pending authorization prompt of this turn, if the run is waiting for one.
+    var approval: ApprovalRequest?
+
+    /// Non-optional view over `activity`.
+    var steps: [TurnActivity] { activity ?? [] }
+}
+
+/// One tool call observed on a run's event stream.
+struct TurnActivity: Identifiable, Codable, Hashable {
+    enum State: String, Codable {
+        case running
+        case done
+        case failed
+    }
+
+    var id: String
+    var tool: String
+    /// One-line summary: the call preview while running, the result preview once done.
+    var preview: String = ""
+    var state: State = .running
+    var duration: Double?
+    var startedAt: Date?
+
+    var summary: String {
+        let flat = preview
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if flat.isEmpty { return "" }
+        return flat.count > 90 ? String(flat.prefix(90)) + "…" : flat
+    }
+
+    var durationText: String? {
+        guard let duration, duration >= 0 else { return nil }
+        if duration < 1 { return "\(Int((duration * 1000).rounded()))ms" }
+        if duration < 60 { return String(format: "%.1fs", duration) }
+        return String(format: "%d:%02d", Int(duration) / 60, Int(duration) % 60)
+    }
 }
 
 struct Conversation: Identifiable, Codable, Hashable {

@@ -6,6 +6,59 @@ import Foundation
 // the gateway: the client can attach, drop, reattach or poll status without the turn
 // depending on any single HTTP connection.
 
+/// One `tool.started` / `tool.completed` / `tool.failed` event of a run.
+struct ToolActivityEvent: Equatable {
+    let callID: String?
+    let tool: String
+    let preview: String?
+    let duration: Double?
+    let failed: Bool
+}
+
+/// A pending authorization request from the gateway (`approval.request` event or the
+/// `approval` field of a run whose status is `waiting_for_approval`). `command` and
+/// `detail` are already redacted by the server before egress.
+struct ApprovalRequest: Codable, Equatable, Hashable, Identifiable {
+    var requestID: String?
+    var command: String
+    var detail: String?
+    var choices: [String]
+    var timeoutSeconds: Double?
+
+    var id: String { requestID ?? command }
+
+    enum CodingKeys: String, CodingKey {
+        case requestID = "request_id"
+        case command
+        case detail = "description"
+        case choices
+        case timeoutSeconds = "timeout_s"
+    }
+
+    init(requestID: String?, command: String, detail: String?, choices: [String], timeoutSeconds: Double? = nil) {
+        self.requestID = requestID
+        self.command = command
+        self.detail = detail
+        self.choices = choices
+        self.timeoutSeconds = timeoutSeconds
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        requestID = try? container.decode(String.self, forKey: .requestID)
+        command = (try? container.decode(String.self, forKey: .command)) ?? ""
+        detail = try? container.decode(String.self, forKey: .detail)
+        choices = (try? container.decode([String].self, forKey: .choices)) ?? ["once", "deny"]
+        if let value = try? container.decode(Double.self, forKey: .timeoutSeconds) {
+            timeoutSeconds = value
+        } else if let value = try? container.decode(Int.self, forKey: .timeoutSeconds) {
+            timeoutSeconds = Double(value)
+        } else {
+            timeoutSeconds = nil
+        }
+    }
+}
+
 struct RunUsage: Decodable, Equatable {
     let inputTokens: Int?
     let outputTokens: Int?
@@ -78,13 +131,15 @@ struct RunStatus: Decodable {
     let error: String?
     let usage: RunUsage?
     let runtime: RunRuntime?
+    /// Present while the run waits for the user to answer an approval prompt.
+    let approval: ApprovalRequest?
 
     static let terminalStates: Set<String> = ["completed", "failed", "cancelled", "interrupted"]
 
     var terminal: Bool { Self.terminalStates.contains(status) }
 
     enum CodingKeys: String, CodingKey {
-        case status, output, error, usage, runtime
+        case status, output, error, usage, runtime, approval
     }
 
     init(from decoder: Decoder) throws {
@@ -94,6 +149,7 @@ struct RunStatus: Decodable {
         error = try? container.decode(String.self, forKey: .error)
         usage = try? container.decode(RunUsage.self, forKey: .usage)
         runtime = try? container.decode(RunRuntime.self, forKey: .runtime)
+        approval = try? container.decode(ApprovalRequest.self, forKey: .approval)
     }
 }
 
@@ -105,7 +161,11 @@ enum RunEventKind: Equatable {
     case failed(message: String, partial: Bool)
     case cancelled
     case interrupted(message: String?)
-    case approval(String?)
+    case approval(ApprovalRequest)
+    case approvalResolved(requestID: String?, choice: String?)
+    case toolStarted(ToolActivityEvent)
+    case toolCompleted(ToolActivityEvent)
+    case reasoning(String)
     case activity
     case truncated
     case other
@@ -190,15 +250,53 @@ struct RunEventParser {
         case "run.interrupted":
             return RunFrame(seq: seq, kind: .interrupted(message: object["error"] as? String))
         case "approval.request":
-            let text = (object["command"] as? String) ?? (object["description"] as? String)
-            return RunFrame(seq: seq, kind: .approval(text))
-        case "tool.started", "tool.completed", "tool.progress", "tool.delta":
+            return RunFrame(seq: seq, kind: .approval(approval(from: object)))
+        case "approval.responded":
+            return RunFrame(seq: seq, kind: .approvalResolved(requestID: object["request_id"] as? String,
+                                                               choice: object["choice"] as? String))
+        case "tool.started":
+            return RunFrame(seq: seq, kind: .toolStarted(toolEvent(object, failed: false)))
+        case "tool.completed", "tool.failed":
+            let failed = name == "tool.failed" || (object["error"] as? Bool) == true
+                || (object["is_error"] as? Bool) == true
+            return RunFrame(seq: seq, kind: .toolCompleted(toolEvent(object, failed: failed)))
+        case "tool.progress", "tool.delta":
             return RunFrame(seq: seq, kind: .activity)
+        case "reasoning.available":
+            let text = (object["text"] as? String) ?? (object["delta"] as? String) ?? ""
+            guard !text.isEmpty else { return nil }
+            return RunFrame(seq: seq, kind: .reasoning(text))
         case "replay.truncated":
             return RunFrame(seq: nil, kind: .truncated)
         default:
             return RunFrame(seq: seq, kind: .other)
         }
+    }
+
+    private func toolEvent(_ object: [String: Any], failed: Bool) -> ToolActivityEvent {
+        let tool = (object["tool"] as? String) ?? (object["name"] as? String) ?? "tool"
+        let callID = (object["tool_call_id"] as? String) ?? (object["call_id"] as? String)
+        let preview = object["preview"] as? String
+        var duration: Double?
+        if let value = object["duration"] as? NSNumber { duration = value.doubleValue }
+        else if let value = object["duration"] as? Double { duration = value }
+        return ToolActivityEvent(callID: callID, tool: tool, preview: preview,
+                                 duration: duration, failed: failed)
+    }
+
+    /// Lenient: missing fields fall back to sensible defaults so a gateway that
+    /// adds or drops keys never breaks the stream.
+    private func approval(from object: [String: Any]) -> ApprovalRequest {
+        let choices = (object["choices"] as? [String]) ?? ["once", "deny"]
+        var timeout: Double?
+        if let value = object["timeout_s"] as? NSNumber { timeout = value.doubleValue }
+        return ApprovalRequest(
+            requestID: object["request_id"] as? String,
+            command: (object["command"] as? String) ?? "",
+            detail: object["description"] as? String,
+            choices: choices,
+            timeoutSeconds: timeout
+        )
     }
 
     private func decode<T: Decodable>(_ type: T.Type, _ value: Any?) -> T? {

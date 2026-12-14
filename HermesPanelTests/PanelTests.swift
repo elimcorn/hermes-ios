@@ -259,7 +259,7 @@ final class RunEventParserTests: XCTestCase {
         ])
     }
 
-    func testIgnoresKeepalivesAndToolActivity() {
+    func testIgnoresKeepalivesAndEmptyDeltas() {
         let body = """
         : keepalive
 
@@ -268,7 +268,97 @@ final class RunEventParserTests: XCTestCase {
         data: {"event":"message.delta","run_id":"r1","delta":"","seq":2}
 
         """
-        XCTAssertEqual(RunEventParser.parse(body).map(\.kind), [.activity])
+        let frames = RunEventParser.parse(body)
+        XCTAssertEqual(frames.map(\.seq), [1])
+        guard case let .toolStarted(event) = frames[0].kind else {
+            return XCTFail("expected toolStarted")
+        }
+        XCTAssertEqual(event.tool, "browser")
+    }
+
+    func testParsesToolEvents() {
+        let body = """
+        data: {"event":"tool.started","run_id":"r1","tool":"terminal","preview":"ls -la","tool_call_id":"call_1","seq":1}
+
+        data: {"event":"tool.progress","run_id":"r1","tool":"terminal","seq":2}
+
+        data: {"event":"tool.completed","run_id":"r1","tool":"terminal","tool_call_id":"call_1","duration":1.25,"preview":"total 12","error":false,"seq":3}
+
+        data: {"event":"tool.failed","run_id":"r1","tool":"terminal","tool_call_id":"call_2","error":true,"seq":4}
+
+        data: {"event":"reasoning.available","run_id":"r1","text":"thinking","seq":5}
+
+        data: {"event":"something.new","run_id":"r1","seq":6}
+
+        """
+        let frames = RunEventParser.parse(body)
+        XCTAssertEqual(frames.map(\.seq), [1, 2, 3, 4, 5, 6])
+        guard case let .toolStarted(started) = frames[0].kind else { return XCTFail() }
+        XCTAssertEqual(started.tool, "terminal")
+        XCTAssertEqual(started.preview, "ls -la")
+        XCTAssertEqual(started.callID, "call_1")
+        XCTAssertFalse(started.failed)
+        XCTAssertEqual(frames[1].kind, .activity)
+        guard case let .toolCompleted(done) = frames[2].kind else { return XCTFail() }
+        XCTAssertEqual(done.duration, 1.25)
+        XCTAssertEqual(done.preview, "total 12")
+        XCTAssertFalse(done.failed)
+        guard case let .toolCompleted(failed) = frames[3].kind else { return XCTFail() }
+        XCTAssertTrue(failed.failed)
+        guard case let .reasoning(text) = frames[4].kind else { return XCTFail() }
+        XCTAssertEqual(text, "thinking")
+        XCTAssertEqual(frames[5].kind, .other)
+    }
+
+    func testParsesApprovalRequestAndResponse() {
+        let body = """
+        data: {"event":"approval.request","run_id":"r1","request_id":"req_1","command":"rm -rf /tmp/x","description":"删除临时目录","choices":["once","session","always","deny"],"timeout_s":60,"seq":1}
+
+        data: {"event":"approval.responded","run_id":"r1","request_id":"req_1","choice":"deny","seq":2}
+
+        """
+        let frames = RunEventParser.parse(body)
+        guard case let .approval(request) = frames[0].kind else { return XCTFail() }
+        XCTAssertEqual(request.requestID, "req_1")
+        XCTAssertEqual(request.command, "rm -rf /tmp/x")
+        XCTAssertEqual(request.detail, "删除临时目录")
+        XCTAssertEqual(request.choices, ["once", "session", "always", "deny"])
+        XCTAssertEqual(request.timeoutSeconds, 60)
+        XCTAssertEqual(frames[1].kind, .approvalResolved(requestID: "req_1", choice: "deny"))
+    }
+
+    func testApprovalDefaultsWhenFieldsMissing() {
+        let body = """
+        data: {"event":"approval.request","run_id":"r1","command":"ls","seq":1}
+
+        """
+        guard case let .approval(request) = RunEventParser.parse(body).first?.kind else {
+            return XCTFail()
+        }
+        XCTAssertEqual(request.choices, ["once", "deny"])
+        XCTAssertNil(request.requestID)
+        XCTAssertNil(request.detail)
+        XCTAssertNil(request.timeoutSeconds)
+    }
+
+    func testRunStatusDecodesApproval() throws {
+        let json = """
+        {"object":"hermes.run","run_id":"r1","status":"waiting_for_approval","approval":{"request_id":"req_1","command":"rm -rf /tmp/x","description":"删除临时目录","choices":["once","deny"],"timeout_s":30}}
+        """.data(using: .utf8)!
+        let status = try JSONDecoder().decode(RunStatus.self, from: json)
+        XCTAssertEqual(status.status, "waiting_for_approval")
+        XCTAssertEqual(status.approval?.command, "rm -rf /tmp/x")
+        XCTAssertEqual(status.approval?.requestID, "req_1")
+        XCTAssertEqual(status.approval?.choices, ["once", "deny"])
+        XCTAssertFalse(status.terminal)
+    }
+
+    func testRunStatusWithoutApproval() throws {
+        let json = """
+        {"object":"hermes.run","run_id":"r1","status":"running"}
+        """.data(using: .utf8)!
+        let status = try JSONDecoder().decode(RunStatus.self, from: json)
+        XCTAssertNil(status.approval)
     }
 }
 

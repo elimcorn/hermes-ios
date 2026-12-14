@@ -391,6 +391,45 @@ final class HermesClient {
         _ = try? await session.data(for: request)
     }
 
+    /// Answers a pending approval of a run. A 409 means it was already answered or
+    /// timed out on the server (`approval_not_pending`), so the caller clears the card.
+    func runApproval(base: String, token: String, runID: String,
+                     choice: String, requestID: String?) async throws {
+        guard let url = Self.endpointURL(base: base, path: "/v1/runs/\(runID)/approval") else {
+            throw HermesError.badURL
+        }
+        var payload: [String: Any] = ["choice": choice]
+        if let requestID, !requestID.isEmpty { payload["request_id"] = requestID }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        var request = self.request(url: url, token: token, method: "POST", body: body)
+        request.timeoutInterval = 20
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw HermesError.transport("服务器没有响应")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw HermesError.server(status: http.statusCode, message: Self.errorMessage(data))
+        }
+    }
+
+    /// Injects guidance into a running agent. 409 means the run no longer accepts
+    /// steer input (finished, stopped, or not steerable).
+    func runSteer(base: String, token: String, runID: String, input: String) async throws {
+        guard let url = Self.endpointURL(base: base, path: "/v1/runs/\(runID)/steer") else {
+            throw HermesError.badURL
+        }
+        let body = try JSONSerialization.data(withJSONObject: ["input": input])
+        var request = self.request(url: url, token: token, method: "POST", body: body)
+        request.timeoutInterval = 20
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw HermesError.transport("服务器没有响应")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw HermesError.server(status: http.statusCode, message: Self.errorMessage(data))
+        }
+    }
+
     /// The request a background download task uses to follow a run to completion.
     func runWatchRequest(base: String, token: String, runID: String) -> URLRequest? {
         guard let url = Self.endpointURL(base: base, path: "/v1/runs/\(runID)/events") else { return nil }
