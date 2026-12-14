@@ -72,12 +72,20 @@ enum Persistence {
     }
 
     static var file: URL {
-        directory.appendingPathComponent("state.json")
+        file(for: BackendStore.legacyID)
     }
 
-    static func load() throws -> PersistedState? {
-        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
-        let data = try Data(contentsOf: file)
+    /// Each backend keeps its own state file. The original gateway keeps the old
+    /// `state.json` name so existing installs read their history after upgrading.
+    static func file(for backendID: String) -> URL {
+        if backendID == BackendStore.legacyID { return directory.appendingPathComponent("state.json") }
+        return directory.appendingPathComponent("state-\(backendID).json")
+    }
+
+    static func load(backendID: String = BackendStore.legacyID) throws -> PersistedState? {
+        let url = file(for: backendID)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let data = try Data(contentsOf: url)
         guard let state = decode(data) else { throw PersistenceError.unreadable }
         return state
     }
@@ -93,7 +101,8 @@ enum Persistence {
         return nil
     }
 
-    static func save(_ state: PersistedState) throws {
+    static func save(_ state: PersistedState, backendID: String = BackendStore.legacyID) throws {
+        let url = file(for: backendID)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(state)
@@ -102,19 +111,27 @@ enum Persistence {
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? target.setResourceValues(values)
-        try data.write(to: file, options: .atomic)
+        try data.write(to: url, options: .atomic)
+    }
+
+    /// Removes a deleted backend's history file.
+    static func remove(backendID: String) {
+        guard backendID != BackendStore.legacyID else { return }
+        try? FileManager.default.removeItem(at: file(for: backendID))
     }
 
     /// Moves an unreadable state file aside instead of overwriting it, so a failed
     /// migration never destroys the only copy of the user's history.
     @discardableResult
-    static func backupUnreadable() -> URL? {
-        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+    static func backupUnreadable(backendID: String = BackendStore.legacyID) -> URL? {
+        let source = file(for: backendID)
+        guard FileManager.default.fileExists(atPath: source.path) else { return nil }
         let stamp = ISO8601DateFormatter().string(from: Date())
             .replacingOccurrences(of: ":", with: "-")
-        let target = directory.appendingPathComponent("state.bak-\(stamp).json")
+        let suffix = backendID == BackendStore.legacyID ? "" : "-\(backendID)"
+        let target = directory.appendingPathComponent("state\(suffix).bak-\(stamp).json")
         do {
-            try FileManager.default.moveItem(at: file, to: target)
+            try FileManager.default.moveItem(at: source, to: target)
             return target
         } catch {
             return nil

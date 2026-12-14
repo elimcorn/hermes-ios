@@ -17,6 +17,7 @@ struct SettingsView: View {
         case server
         case capabilities
         case routines
+        case servers
     }
 
     var body: some View {
@@ -40,6 +41,9 @@ struct SettingsView: View {
                     .environmentObject(store)
             case .routines:
                 RoutinesView(onBack: { route = .root })
+                    .environmentObject(store)
+            case .servers:
+                BackendsView(onBack: { route = .root })
                     .environmentObject(store)
             }
         }
@@ -95,11 +99,17 @@ struct SettingsView: View {
 
                     appearancePicker
 
+                    navRow(title: "服务器",
+                           detail: store.backends.isEmpty
+                               ? (store.serverURL.isEmpty ? "未连接" : store.serverURL)
+                               : "\(store.backends.count) 个") { route = .servers }
+                        .accessibilityIdentifier("settings.servers")
+
                     Button {
                         route = .server
                     } label: {
                         HStack(spacing: 10) {
-                            Text("服务器")
+                            Text("当前服务器地址")
                                 .font(.system(size: 13))
                                 .foregroundStyle(Theme.textSecondary)
                             Spacer(minLength: 8)
@@ -119,6 +129,7 @@ struct SettingsView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("settings.serverAddress")
 
                     Text(appVersionText)
                         .font(.system(size: 11))
