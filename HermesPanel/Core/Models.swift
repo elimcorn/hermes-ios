@@ -63,6 +63,9 @@ struct ChatMessage: Identifiable, Codable, Hashable {
     /// Why the turn failed. Kept out of `text` so the next request never sees it.
     var failureReason: String?
     var servedModel: String?
+    /// Gateway run id while this answer still lives on the server. Persisted so a
+    /// relaunch can reattach instead of losing the turn.
+    var runID: String?
 }
 
 struct Conversation: Identifiable, Codable, Hashable {

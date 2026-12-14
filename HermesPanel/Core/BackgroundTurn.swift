@@ -38,7 +38,7 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessi
         config.isDiscretionary = false
         config.waitsForConnectivity = true
         config.timeoutIntervalForRequest = 900
-        config.timeoutIntervalForResource = 1800
+        config.timeoutIntervalForResource = 3600
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         session = URLSession(configuration: config, delegate: self, delegateQueue: queue)
@@ -74,6 +74,30 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessi
         return true
     }
 
+    /// Follows a gateway run through its event stream from a background download
+    /// task. The stream closes once the run reaches a terminal state; iOS keeps
+    /// the download alive while the app is suspended and hands the whole body
+    /// over when it finishes.
+    @discardableResult
+    func watch(request: URLRequest,
+               conversationID: String,
+               messageID: String,
+               model: String,
+               runID: String) -> Bool {
+        activate()
+        guard let session else { return false }
+        let task = session.downloadTask(with: request)
+        task.taskDescription = "\(conversationID)|\(messageID)|\(model)|\(runID)"
+        lock.lock()
+        jobs[task.taskIdentifier] = ["conversation": conversationID,
+                                     "message": messageID,
+                                     "model": model,
+                                     "run": runID]
+        lock.unlock()
+        task.resume()
+        return true
+    }
+
     // MARK: - URLSessionDownloadDelegate
 
     func urlSession(_ session: URLSession,
@@ -100,6 +124,10 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessi
             deliver(text: nil, failure: error.localizedDescription, info: takeJob(task))
             return
         }
+        // Download tasks deliver their body in `didFinishDownloadingTo`; this
+        // callback fires again afterwards with an empty buffer. Without the
+        // guard a finished run was reported a second time as "still running".
+        if task is URLSessionDownloadTask { return }
         // Upload tasks report success only here; the body sits in `buffers`.
         let data = takeBuffer(task)
         let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
@@ -115,14 +143,14 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessi
 
     // MARK: - Helpers
 
-    private func deliver(text: String?, failure: String?, info: [String: String]) {
+    private func deliver(text: String?, failure: String?, info: [String: String], notify: Bool = true) {
         guard !info.isEmpty else { return }
         var payload = info
         if let text { payload["text"] = text }
         if let failure { payload["failure"] = failure }
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: Self.finished, object: nil, userInfo: payload)
-            Self.notifyUser(text: text, failure: failure)
+            if notify { Self.notifyUser(text: text, failure: failure) }
         }
     }
 
@@ -141,6 +169,10 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessi
     }
 
     private func finish(data: Data, status: Int, info: [String: String]) {
+        if info["run"] != nil {
+            finishRun(data: data, status: status, info: info)
+            return
+        }
         if let text = Self.answer(from: data), !text.isEmpty {
             deliver(text: text, failure: nil, info: info)
         } else if status >= 400 {
@@ -150,10 +182,67 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessi
         }
     }
 
+    /// Turns a downloaded run event stream into the payload the app applies. The
+    /// terminal event is authoritative; deltas only fill in when its output is
+    /// missing. A body without a terminal event means the run was still going
+    /// when the stream closed: the run id stays on the message so the foreground
+    /// watcher reattaches, and no "completed" notification is posted.
+    private func finishRun(data: Data, status: Int, info: [String: String]) {
+        var info = info
+        if status >= 400 {
+            deliver(text: nil, failure: Self.message(from: data) ?? "服务器返回 \(status)", info: info)
+            return
+        }
+        let frames = RunEventParser.parse(String(decoding: data, as: UTF8.self))
+        var streamed = ""
+        var terminal: RunEventKind?
+        for frame in frames {
+            switch frame.kind {
+            case let .delta(chunk), let .interim(chunk):
+                streamed += chunk
+            case let .usage(usage):
+                info["prompt"] = String(usage.prompt)
+                info["completion"] = String(usage.completion)
+            case let .completed(output, usage, runtime):
+                if let usage {
+                    info["prompt"] = String(usage.prompt)
+                    info["completion"] = String(usage.completion)
+                }
+                if let model = runtime?.model, !model.isEmpty { info["model"] = model }
+                if !output.isEmpty { streamed = output }
+                terminal = frame.kind
+            case .failed, .cancelled, .interrupted:
+                terminal = frame.kind
+            default:
+                break
+            }
+        }
+        let text: String? = streamed.isEmpty ? nil : streamed
+        guard let terminal else {
+            info["pending"] = "1"
+            deliver(text: text, failure: nil, info: info, notify: false)
+            return
+        }
+        switch terminal {
+        case .completed:
+            deliver(text: text, failure: nil, info: info)
+        case let .failed(message, _):
+            deliver(text: text, failure: message, info: info)
+        case .cancelled:
+            deliver(text: text, failure: "已停止", info: info)
+        case let .interrupted(message):
+            deliver(text: text, failure: message ?? "网关重启，运行已中断", info: info)
+        default:
+            deliver(text: text, failure: "运行失败", info: info)
+        }
+    }
+
     private static func describe(_ task: URLSessionTask) -> [String: String] {
         let parts = (task.taskDescription ?? "").split(separator: "|").map(String.init)
         guard parts.count >= 3 else { return [:] }
-        return ["conversation": parts[0], "message": parts[1], "model": parts[2]]
+        var info = ["conversation": parts[0], "message": parts[1], "model": parts[2]]
+        if parts.count >= 4, !parts[3].isEmpty { info["run"] = parts[3] }
+        return info
     }
 
     private static func answer(from data: Data) -> String? {

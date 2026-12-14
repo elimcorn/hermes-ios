@@ -212,3 +212,84 @@ final class SSEParserTests: XCTestCase {
         XCTAssertEqual(parser.feed(frames), [.done])
     }
 }
+
+final class RunEventParserTests: XCTestCase {
+    func testParsesDeltasUsageAndTerminalEvent() {
+        let body = """
+        id: 0
+        data: {"event":"run.started","run_id":"r1","seq":0}
+
+        data: {"event":"message.delta","run_id":"r1","delta":"你","seq":1}
+
+        data: {"event":"message.interim","run_id":"r1","text":"注","already_streamed":false,"seq":2}
+
+        data: {"event":"message.interim","run_id":"r1","text":"注","already_streamed":true,"seq":3}
+
+        data: {"event":"usage","run_id":"r1","usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14},"seq":4}
+
+        data: {"event":"run.completed","run_id":"r1","output":"你好","usage":{"input_tokens":10,"output_tokens":4},"runtime":{"provider":"p","model":"m"},"seq":5}
+
+        """
+        let frames = RunEventParser.parse(body)
+        XCTAssertEqual(frames.map(\.kind), [
+            .other,
+            .delta("你"),
+            .interim("注"),
+            .usage(RunUsage(inputTokens: 10, outputTokens: 4, totalTokens: 14)),
+            .completed(output: "你好",
+                       usage: RunUsage(inputTokens: 10, outputTokens: 4),
+                       runtime: RunRuntime(provider: "p", model: "m")),
+        ])
+        XCTAssertEqual(frames.map(\.seq), [0, 1, 2, 4, 5])
+    }
+
+    func testParsesFailureInterruptedAndTruncation() {
+        let body = """
+        data: {"event":"replay.truncated","run_id":"r1","oldest_retained_seq":3}
+
+        data: {"event":"run.failed","run_id":"r1","error":"boom","partial":true,"seq":7}
+
+        data: {"event":"run.interrupted","run_id":"r1","error":"网关重启","seq":8}
+
+        """
+        XCTAssertEqual(RunEventParser.parse(body).map(\.kind), [
+            .truncated,
+            .failed(message: "boom", partial: true),
+            .interrupted(message: "网关重启"),
+        ])
+    }
+
+    func testIgnoresKeepalivesAndToolActivity() {
+        let body = """
+        : keepalive
+
+        data: {"event":"tool.started","run_id":"r1","name":"browser","seq":1}
+
+        data: {"event":"message.delta","run_id":"r1","delta":"","seq":2}
+
+        """
+        XCTAssertEqual(RunEventParser.parse(body).map(\.kind), [.activity])
+    }
+}
+
+@MainActor
+final class RunPayloadTests: XCTestCase {
+    func testSplitsLastUserMessageIntoInput() {
+        let history: [[String: Any]] = [
+            ["role": "user", "content": "你好"],
+            ["role": "assistant", "content": "你好，有什么可以帮你？"],
+            ["role": "user", "content": "讲个笑话"],
+        ]
+        let split = AppStore.split(history: history)
+        XCTAssertEqual(split.input, "讲个笑话")
+        XCTAssertEqual(split.history.count, 2)
+        XCTAssertEqual(split.history.last?["role"], "assistant")
+    }
+
+    func testImageTurnsAreNotPlainText() {
+        let plain: [[String: Any]] = [["role": "user", "content": "看图"]]
+        let withImage: [[String: Any]] = [["role": "user", "content": [["type": "text", "text": "看图"]]]]
+        XCTAssertTrue(AppStore.isPlainText(history: plain))
+        XCTAssertFalse(AppStore.isPlainText(history: withImage))
+    }
+}

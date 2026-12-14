@@ -30,6 +30,9 @@ final class AppStore: ObservableObject {
     }
 
     private let client = HermesClient()
+    /// Gateway resumable-run support, probed once per connection.
+    private var supportsRuns = false
+    private var runsProbed = false
     private var tasks: [String: Task<Void, Never>] = [:]
     private var lastActivity: [String: Date] = [:]
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
@@ -79,6 +82,8 @@ final class AppStore: ObservableObject {
             if conversations.isEmpty {
                 startNewConversation()
             }
+            Task { await probeRunsIfNeeded() }
+            resumePendingRuns()
         }
     }
 
@@ -147,6 +152,8 @@ final class AppStore: ObservableObject {
             }
             serverURL = address
             hasToken = true
+            supportsRuns = false
+            runsProbed = false
             applyGatewayEntries(entries)
             if conversations.isEmpty {
                 startNewConversation()
@@ -154,6 +161,8 @@ final class AppStore: ObservableObject {
                 selectedID = activeConversations.first?.id
             }
             persist()
+            Task { await probeRunsIfNeeded() }
+            resumePendingRuns()
             return nil
         } catch {
             return Self.friendly(error)
@@ -389,6 +398,9 @@ final class AppStore: ObservableObject {
     func retry(_ conversationID: String) {
         guard let index = conversations.firstIndex(where: { $0.id == conversationID }),
               !streaming.contains(conversationID) else { return }
+        // A run still on the gateway is resumed by the watcher; re-sending here
+        // would start a second turn for the same question.
+        if conversations[index].messages.contains(where: { $0.role == .assistant && $0.runID != nil }) { return }
         // A half-written answer is already in the transcript. Re-running the turn
         // would regenerate it from scratch and repeat any tool side effects, so
         // keep the partial text and ask the model to carry on from it instead.
@@ -454,88 +466,401 @@ final class AppStore: ObservableObject {
 
         tasks[conversationID] = Task { [weak self] in
             guard let self else { return }
+            await self.probeRunsIfNeeded()
             var failure: String?
-            var answered: ModelEntry?
+            var answered = false
 
             outer: for (position, candidate) in candidates.enumerated() {
                 if Task.isCancelled { break }
-                var received = false
-                var retriedTransport = false
-                var failedHere = false
-
-                while true {
+                // Gateway models go through `/v1/runs`: the turn then lives on the
+                // server and can be reattached from any connection. Custom OpenAI
+                // endpoints only offer chat completions, so they stream as before.
+                let outcome: TurnOutcome
+                if self.supportsRuns, candidate.entry.baseURL == nil, Self.isPlainText(history: history) {
+                    outcome = await self.runTurn(candidate: candidate,
+                                                 history: history,
+                                                 conversationID: conversationID,
+                                                 messageID: assistant.id)
+                } else {
+                    outcome = await self.legacyTurn(candidate: candidate,
+                                                    history: history,
+                                                    conversationID: conversationID,
+                                                    messageID: assistant.id)
+                }
+                switch outcome {
+                case .answered:
+                    answered = true
+                    break outer
+                case .cancelled:
+                    break outer
+                case let .failed(message):
+                    failure = message
+                    break outer
+                case let .retryable(message):
+                    failure = message
                     if Task.isCancelled { break outer }
-                    var buffer = ""
-                    var lastFlush = Date()
-                    do {
-                        for try await event in self.client.streamChat(endpoint: candidate.endpoint,
-                                                                      messages: history) {
-                            switch event {
-                            case let .delta(chunk):
-                                if !received { received = true }
-                                buffer += chunk
-                                if Date().timeIntervalSince(lastFlush) >= Self.flushInterval {
-                                    let pending = buffer
-                                    buffer = ""
-                                    lastFlush = Date()
-                                    self.append(pending, to: conversationID, messageID: assistant.id)
-                                }
-                            case let .usage(prompt, completion):
-                                self.updateUsage(conversationID: conversationID, prompt: prompt, completion: completion)
-                            case let .served(name):
-                                self.setServedModel(name, conversationID: conversationID, messageID: assistant.id)
-                            case .done:
-                                break
-                            }
-                        }
-                        if !buffer.isEmpty {
-                            self.append(buffer, to: conversationID, messageID: assistant.id)
-                            buffer = ""
-                        }
-                        failure = nil
-                        answered = candidate.entry
-                        self.recordHealth(candidate.entry, state: "ok", cooldown: 0)
-                        break
-                    } catch is CancellationError {
-                        if !buffer.isEmpty {
-                            self.append(buffer, to: conversationID, messageID: assistant.id)
-                        }
-                        failure = nil
-                        break outer
-                    } catch {
-                        if !buffer.isEmpty {
-                            self.append(buffer, to: conversationID, messageID: assistant.id)
-                            buffer = ""
-                        }
-                        failure = Self.friendly(error)
-                        // A partial answer must not be replayed on another model.
-                        if received { break }
-                        let verdict = Self.classify(error)
-                        self.recordHealth(candidate.entry, state: verdict.0, cooldown: verdict.1)
-                        if !retriedTransport, Self.isTransportDrop(error) {
-                            retriedTransport = true
-                            self.notice = "连接中断，正在重试"
-                            try? await Task.sleep(nanoseconds: 1_500_000_000)
-                            continue
-                        }
-                        failedHere = true
-                        break
+                    if position < candidates.count - 1 {
+                        self.notice = "\(candidate.entry.displayName) 不可用，本次改用 \(candidates[position + 1].entry.displayName)"
+                        continue
                     }
+                    break outer
                 }
-
-                if answered != nil || Task.isCancelled { break }
-                if failedHere, position < candidates.count - 1 {
-                    self.notice = "\(candidate.entry.displayName) 不可用，本次改用 \(candidates[position + 1].entry.displayName)"
-                    continue
-                }
-                break
             }
 
-            if answered == nil, failure == nil, !Task.isCancelled {
+            if !answered, failure == nil, !Task.isCancelled {
                 failure = "没有可用的模型"
             }
             self.finish(conversationID: conversationID, messageID: assistant.id, failure: failure)
         }
+    }
+
+    /// What one attempt at a turn produced. `retryable` means nothing was generated
+    /// yet, so the next model in the chain may try; `failed` means text may already
+    /// be on screen and replaying it would repeat the turn.
+    private enum TurnOutcome {
+        case answered
+        case retryable(String)
+        case failed(String)
+        case cancelled
+    }
+
+    /// Streaming chat completions, used for custom endpoints and gateways without
+    /// the run API.
+    private func legacyTurn(candidate: (entry: ModelEntry, endpoint: ChatEndpoint),
+                            history: [[String: Any]],
+                            conversationID: String,
+                            messageID: String) async -> TurnOutcome {
+        var received = false
+        var retriedTransport = false
+        while true {
+            if Task.isCancelled { return .cancelled }
+            var buffer = ""
+            var lastFlush = Date()
+            do {
+                for try await event in client.streamChat(endpoint: candidate.endpoint,
+                                                         messages: history) {
+                    switch event {
+                    case let .delta(chunk):
+                        if !received { received = true }
+                        buffer += chunk
+                        if Date().timeIntervalSince(lastFlush) >= Self.flushInterval {
+                            let pending = buffer
+                            buffer = ""
+                            lastFlush = Date()
+                            append(pending, to: conversationID, messageID: messageID)
+                        }
+                    case let .usage(prompt, completion):
+                        updateUsage(conversationID: conversationID, prompt: prompt, completion: completion)
+                    case let .served(name):
+                        setServedModel(name, conversationID: conversationID, messageID: messageID)
+                    case .done:
+                        break
+                    }
+                }
+                if !buffer.isEmpty {
+                    append(buffer, to: conversationID, messageID: messageID)
+                }
+                recordHealth(candidate.entry, state: "ok", cooldown: 0)
+                return .answered
+            } catch is CancellationError {
+                if !buffer.isEmpty {
+                    append(buffer, to: conversationID, messageID: messageID)
+                }
+                return .cancelled
+            } catch {
+                if !buffer.isEmpty {
+                    append(buffer, to: conversationID, messageID: messageID)
+                    buffer = ""
+                }
+                let failure = Self.friendly(error)
+                // A partial answer must not be replayed on another model.
+                if received { return .failed(failure) }
+                let verdict = Self.classify(error)
+                recordHealth(candidate.entry, state: verdict.0, cooldown: verdict.1)
+                if !retriedTransport, Self.isTransportDrop(error) {
+                    retriedTransport = true
+                    notice = "连接中断，正在重试"
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    continue
+                }
+                return .retryable(failure)
+            }
+        }
+    }
+
+    // MARK: - Runs
+
+    /// `/v1/runs` carries plain-text history, so turns that still include image
+    /// parts keep using chat completions where the images survive.
+    static func isPlainText(history: [[String: Any]]) -> Bool {
+        history.allSatisfy { ($0["content"] as? String) != nil }
+    }
+
+    /// Splits the chat payload into the new input plus plain-text history, which is
+    /// what `POST /v1/runs` expects.
+    static func split(history: [[String: Any]]) -> (input: String, history: [[String: String]]) {
+        var rows: [[String: String]] = []
+        var input = ""
+        for (index, item) in history.enumerated() {
+            let role = item["role"] as? String ?? "user"
+            var text = ""
+            if let plain = item["content"] as? String {
+                text = plain
+            } else if let parts = item["content"] as? [[String: Any]] {
+                text = parts.compactMap { $0["text"] as? String }.joined(separator: "\n")
+            }
+            if index == history.count - 1, role == "user" {
+                input = text
+            } else if !text.isEmpty {
+                rows.append(["role": role, "content": text])
+            }
+        }
+        if input.isEmpty {
+            input = rows.last?["content"] ?? ""
+            if !rows.isEmpty { rows.removeLast() }
+        }
+        return (input, rows)
+    }
+
+    private func probeRunsIfNeeded() async {
+        if runsProbed { return }
+        runsProbed = true
+        guard !serverURL.isEmpty,
+              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+        supportsRuns = await client.supportsRuns(base: serverURL, token: token)
+    }
+
+    private func runTurn(candidate: (entry: ModelEntry, endpoint: ChatEndpoint),
+                         history: [[String: Any]],
+                         conversationID: String,
+                         messageID: String) async -> TurnOutcome {
+        let split = Self.split(history: history)
+        guard !split.input.isEmpty else { return .failed("没有可发送的内容") }
+        let endpoint = candidate.endpoint
+        // One key per attempt: retrying the POST replays the same run instead of
+        // starting a second one.
+        let idempotencyKey = "\(messageID)-\(UUID().uuidString)"
+        var handle: RunHandle?
+        var lastError: Error?
+        var retried = false
+        while handle == nil {
+            if Task.isCancelled { return .cancelled }
+            do {
+                handle = try await client.submitRun(base: serverURL, token: endpoint.token,
+                                                    model: endpoint.model,
+                                                    provider: endpoint.provider,
+                                                    sessionKey: endpoint.sessionKey,
+                                                    input: split.input,
+                                                    history: split.history,
+                                                    idempotencyKey: idempotencyKey)
+            } catch is CancellationError {
+                return .cancelled
+            } catch {
+                lastError = error
+                if !retried, Self.isTransportDrop(error) || (error as? URLError) != nil {
+                    retried = true
+                    notice = "连接中断，正在重试"
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    continue
+                }
+                break
+            }
+        }
+        guard let handle else {
+            let error = lastError ?? HermesError.transport("请求失败")
+            let verdict = Self.classify(error)
+            recordHealth(candidate.entry, state: verdict.0, cooldown: verdict.1)
+            return .retryable(Self.friendly(error))
+        }
+        setRunID(handle.runID, conversationID: conversationID, messageID: messageID)
+        recordHealth(candidate.entry, state: "ok", cooldown: 0)
+        return await watchRun(runID: handle.runID,
+                              conversationID: conversationID,
+                              messageID: messageID,
+                              resetText: false)
+    }
+
+    /// Follows a run until it reaches a terminal state. Losing the stream is not a
+    /// failure: the status is asked, and the stream reattached while it is running.
+    private func watchRun(runID: String,
+                          conversationID: String,
+                          messageID: String,
+                          resetText: Bool) async -> TurnOutcome {
+        guard !serverURL.isEmpty,
+              let token = Keychain.value(account: Self.serverTokenAccount) else {
+            return .failed("尚未连接 Hermes 服务器")
+        }
+        if resetText {
+            // Replays start from the first retained event, so the text is rebuilt
+            // from scratch instead of being appended twice.
+            setText("", conversationID: conversationID, messageID: messageID)
+        }
+        var backoff: UInt64 = 1_000_000_000
+        var statusFailures = 0
+        while !Task.isCancelled {
+            do {
+                for try await frame in client.runEvents(base: serverURL, token: token, runID: runID) {
+                    lastActivity[conversationID] = Date()
+                    switch frame.kind {
+                    case let .delta(chunk):
+                        append(chunk, to: conversationID, messageID: messageID)
+                    case let .interim(chunk):
+                        append(chunk, to: conversationID, messageID: messageID)
+                    case let .usage(usage):
+                        updateUsage(conversationID: conversationID,
+                                    prompt: usage.prompt, completion: usage.completion)
+                    case let .completed(output, usage, runtime):
+                        return completeRun(output: output, usage: usage, runtime: runtime,
+                                           conversationID: conversationID, messageID: messageID)
+                    case let .failed(message, _):
+                        return failRun(message, conversationID: conversationID, messageID: messageID)
+                    case .cancelled:
+                        return failRun("已停止", conversationID: conversationID, messageID: messageID)
+                    case let .interrupted(message):
+                        return failRun(message ?? "网关重启，运行已中断",
+                                       conversationID: conversationID, messageID: messageID)
+                    case let .approval(detail):
+                        if let detail, !detail.isEmpty {
+                            notice = "工具请求授权：\(String(detail.prefix(60)))"
+                        } else {
+                            notice = "工具请求授权，超时后会自动拒绝"
+                        }
+                    case .truncated:
+                        // Early deltas fell out of the replay window; the final text
+                        // comes from the terminal event or the status anyway.
+                        break
+                    case .activity, .other:
+                        break
+                    }
+                }
+            } catch is CancellationError {
+                return .cancelled
+            } catch {
+                // Broken or closed stream: fall through and ask the gateway.
+            }
+            if Task.isCancelled { return .cancelled }
+            do {
+                let status = try await client.runStatus(base: serverURL, token: token, runID: runID)
+                statusFailures = 0
+                if status.terminal {
+                    return apply(status, conversationID: conversationID, messageID: messageID)
+                }
+                lastActivity[conversationID] = Date()
+            } catch is CancellationError {
+                return .cancelled
+            } catch {
+                statusFailures += 1
+                if let hermes = error as? HermesError, case let .server(code, _) = hermes, code == 404 {
+                    return failRun("找不到这次运行，请重新发送",
+                                   conversationID: conversationID, messageID: messageID)
+                }
+                if statusFailures >= 4 {
+                    return failRun("连接中断，无法获取运行状态",
+                                   conversationID: conversationID, messageID: messageID)
+                }
+            }
+            try? await Task.sleep(nanoseconds: backoff)
+            backoff = min(backoff * 2, 15_000_000_000)
+        }
+        return .cancelled
+    }
+
+    private func apply(_ status: RunStatus,
+                       conversationID: String,
+                       messageID: String) -> TurnOutcome {
+        switch status.status {
+        case "completed":
+            return completeRun(output: status.output ?? "", usage: status.usage, runtime: status.runtime,
+                               conversationID: conversationID, messageID: messageID)
+        case "cancelled":
+            return failRun("已停止", conversationID: conversationID, messageID: messageID)
+        case "interrupted":
+            return failRun(status.error ?? "网关重启，运行已中断",
+                           conversationID: conversationID, messageID: messageID)
+        default:
+            return failRun(status.error ?? "运行失败", conversationID: conversationID, messageID: messageID)
+        }
+    }
+
+    private func completeRun(output: String, usage: RunUsage?, runtime: RunRuntime?,
+                             conversationID: String, messageID: String) -> TurnOutcome {
+        if let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+           let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID }) {
+            // The terminal output is authoritative: it also repairs any delta lost
+            // while the stream was detached.
+            if !output.isEmpty {
+                conversations[conversationIndex].messages[messageIndex].text = output
+            }
+            conversations[conversationIndex].messages[messageIndex].runID = nil
+            if let model = runtime?.model, !model.isEmpty {
+                conversations[conversationIndex].messages[messageIndex].servedModel = model
+            }
+            conversations[conversationIndex].updatedAt = Date()
+        }
+        if let usage {
+            updateUsage(conversationID: conversationID, prompt: usage.prompt, completion: usage.completion)
+        }
+        lastActivity[conversationID] = Date()
+        persist()
+        return .answered
+    }
+
+    private func failRun(_ message: String,
+                         conversationID: String,
+                         messageID: String) -> TurnOutcome {
+        if let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+           let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID }) {
+            conversations[conversationIndex].messages[messageIndex].runID = nil
+        }
+        persist()
+        return .failed(message)
+    }
+
+    /// Reattaches runs that were still on the gateway when the app was suspended or
+    /// killed. The answer is rebuilt from the replay, so nothing is lost.
+    private func resumePendingRuns() {
+        for conversation in conversations {
+            guard let pending = conversation.messages.last(where: { $0.role == .assistant && $0.runID != nil }),
+                  let runID = pending.runID,
+                  tasks[conversation.id] == nil else { continue }
+            streaming.insert(conversation.id)
+            lastActivity[conversation.id] = Date()
+            let conversationID = conversation.id
+            let messageID = pending.id
+            tasks[conversationID] = Task { [weak self] in
+                guard let self else { return }
+                let outcome = await self.watchRun(runID: runID,
+                                                  conversationID: conversationID,
+                                                  messageID: messageID,
+                                                  resetText: true)
+                switch outcome {
+                case .answered:
+                    self.finish(conversationID: conversationID, messageID: messageID, failure: nil)
+                case let .failed(message):
+                    self.finish(conversationID: conversationID, messageID: messageID, failure: message)
+                case .cancelled, .retryable:
+                    break
+                }
+            }
+        }
+    }
+
+    private func setRunID(_ runID: String, conversationID: String, messageID: String) {
+        guard let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+              let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID })
+        else { return }
+        conversations[conversationIndex].messages[messageIndex].runID = runID
+        lastActivity[conversationID] = Date()
+        persist()
+    }
+
+    private func setText(_ text: String, conversationID: String, messageID: String) {
+        guard let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+              let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID })
+        else { return }
+        conversations[conversationIndex].messages[messageIndex].text = text
+        conversations[conversationIndex].updatedAt = Date()
+        lastActivity[conversationID] = Date()
     }
 
     // MARK: - Model health
@@ -640,6 +965,7 @@ final class AppStore: ObservableObject {
             beginBackgroundWork()
         case .active:
             endBackgroundWork()
+            resumePendingRuns()
             resumeInterruptedTurns()
         default:
             break
@@ -655,6 +981,20 @@ final class AppStore: ObservableObject {
         guard !Self.isDemoMode else { return }
         for id in streaming {
             guard let index = conversations.firstIndex(where: { $0.id == id }) else { continue }
+            // A gateway run keeps going without the app. Follow it from a background
+            // download task instead: iOS wakes us with the finished stream.
+            if let pending = conversations[index].messages.last(where: { $0.role == .assistant && $0.runID != nil }),
+               let runID = pending.runID,
+               let token = Keychain.value(account: Self.serverTokenAccount),
+               let request = client.runWatchRequest(base: serverURL, token: token, runID: runID),
+               BackgroundTurnRunner.shared.watch(request: request,
+                                                 conversationID: id,
+                                                 messageID: pending.id,
+                                                 model: model(for: conversations[index])?.model ?? "",
+                                                 runID: runID) {
+                notice = "已转到后台继续生成，完成后会通知"
+                continue
+            }
             let partial = conversations[index].messages.last
                 .map { $0.role == .assistant && !$0.text.isEmpty } ?? false
             guard !partial else { continue }
@@ -680,6 +1020,46 @@ final class AppStore: ObservableObject {
         else { return }
         let text = (info["text"] as? String) ?? ""
         let failure = info["failure"] as? String
+        let messageID = (info["message"] as? String) ?? ""
+        // A followed run carries its run id: the answer belongs to the existing
+        // message, not to a new bubble. If the message is gone (stopped) or the
+        // run was already closed locally, drop the late delivery.
+        if info["run"] != nil {
+            guard let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == messageID }),
+                  conversations[index].messages[messageIndex].runID != nil else { return }
+            let pending = (info["pending"] as? String) == "1"
+            if !text.isEmpty {
+                conversations[index].messages[messageIndex].text = text
+            }
+            if let model = info["model"] as? String, !model.isEmpty {
+                conversations[index].messages[messageIndex].servedModel = model
+            }
+            if let prompt = Int((info["prompt"] as? String) ?? ""),
+               let completion = Int((info["completion"] as? String) ?? "") {
+                conversations[index].promptTokens = prompt
+                conversations[index].completionTokens = completion
+            }
+            if !pending {
+                conversations[index].messages[messageIndex].runID = nil
+                if let failure {
+                    conversations[index].messages[messageIndex].failed = true
+                    conversations[index].messages[messageIndex].failureReason = failure
+                    lastError = failure
+                } else if conversations[index].messages[messageIndex].text.isEmpty {
+                    conversations[index].messages[messageIndex].failed = true
+                    conversations[index].messages[messageIndex].failureReason = "模型没有返回内容"
+                }
+                if conversations[index].messages.last?.id == messageID {
+                    streaming.remove(conversationID)
+                    lastActivity[conversationID] = nil
+                    tasks[conversationID]?.cancel()
+                    tasks[conversationID] = nil
+                }
+            }
+            conversations[index].updatedAt = Date()
+            persist()
+            return
+        }
         guard !text.isEmpty || failure != nil else { return }
         var message = ChatMessage(role: .assistant, text: text)
         message.servedModel = info["model"] as? String
@@ -720,6 +1100,11 @@ final class AppStore: ObservableObject {
         }
         for id in stale {
             guard let conversation = conversations.first(where: { $0.id == id }) else { continue }
+            // A run on the gateway outlives the app; the run watcher reattaches on
+            // its own, so a silent stretch here is not a dead turn.
+            if conversation.messages.contains(where: { $0.role == .assistant && $0.runID != nil }) {
+                continue
+            }
             let partial = conversation.messages.last.map { $0.role == .assistant && !$0.text.isEmpty } ?? false
             cancelStream(id)
             if partial {
@@ -745,10 +1130,26 @@ final class AppStore: ObservableObject {
     }
 
     private func cancelStream(_ conversationID: String) {
+        // A run keeps going on the gateway when the local stream stops, so stop it
+        // there too; otherwise the server would keep generating a discarded turn.
+        if let index = conversations.firstIndex(where: { $0.id == conversationID }),
+           let runID = conversations[index].messages.last(where: { $0.role == .assistant && $0.runID != nil })?.runID,
+           !serverURL.isEmpty,
+           let token = Keychain.value(account: Self.serverTokenAccount) {
+            let base = serverURL
+            Task { [weak self] in
+                await self?.client.stopRun(base: base, token: token, runID: runID)
+            }
+        }
         tasks[conversationID]?.cancel()
         tasks[conversationID] = nil
         streaming.remove(conversationID)
         if let index = conversations.firstIndex(where: { $0.id == conversationID }) {
+            // The run was told to stop; a late background delivery for it must not
+            // mark the message failed or reattach the watcher.
+            for messageIndex in conversations[index].messages.indices {
+                conversations[index].messages[messageIndex].runID = nil
+            }
             conversations[index].messages.removeAll { $0.role == .assistant && $0.text.isEmpty }
         }
         persist()
@@ -771,6 +1172,12 @@ final class AppStore: ObservableObject {
     }
 
     private func finish(conversationID: String, messageID: String, failure: String?) {
+        // A background watcher (or a stop) may already have closed this turn; a late
+        // foreground task must not clear the flags of a newer turn in this chat.
+        guard streaming.contains(conversationID) else {
+            persist()
+            return
+        }
         streaming.remove(conversationID)
         tasks[conversationID] = nil
         lastActivity[conversationID] = nil

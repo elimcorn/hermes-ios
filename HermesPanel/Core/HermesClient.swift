@@ -326,4 +326,153 @@ final class HermesClient {
             continuation.onTermination = { _ in task.cancel() }
         }
     }
+
+    // MARK: - Run API (`/v1/runs`)
+
+    /// Whether the gateway offers resumable runs. Anything unexpected (older gateway,
+    /// proxy without `/v1/capabilities`) is a plain "no" so callers keep streaming.
+    func supportsRuns(base: String, token: String) async -> Bool {
+        guard let url = Self.endpointURL(base: base, path: "/v1/capabilities") else { return false }
+        do {
+            let (data, response) = try await session.data(for: request(url: url, token: token))
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let features = object["features"] as? [String: Any],
+                  (features["run_submission"] as? Bool) == true,
+                  (features["run_events_sse"] as? Bool) == true
+            else { return false }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Submits the turn once. The same `idempotencyKey` on a retry returns the run
+    /// that was already created instead of starting a second turn.
+    func submitRun(base: String, token: String,
+                   model: String, provider: String?,
+                   sessionKey: String,
+                   input: String, history: [[String: String]],
+                   idempotencyKey: String) async throws -> RunHandle {
+        guard let url = Self.endpointURL(base: base, path: "/v1/runs") else { throw HermesError.badURL }
+        var payload: [String: Any] = ["input": input, "model": model]
+        if let provider, !provider.isEmpty { payload["provider"] = provider }
+        if !history.isEmpty { payload["conversation_history"] = history }
+        var request = self.request(url: url, token: token, method: "POST",
+                                   body: try JSONSerialization.data(withJSONObject: payload))
+        request.setValue(sessionKey, forHTTPHeaderField: "X-Hermes-Session-Key")
+        request.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
+        request.timeoutInterval = 60
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw HermesError.transport("服务器没有响应") }
+        guard (200...299).contains(http.statusCode) else {
+            throw HermesError.server(status: http.statusCode, message: Self.errorMessage(data))
+        }
+        return try decode(RunHandle.self, from: data)
+    }
+
+    func runStatus(base: String, token: String, runID: String) async throws -> RunStatus {
+        guard let url = Self.endpointURL(base: base, path: "/v1/runs/\(runID)") else { throw HermesError.badURL }
+        var request = self.request(url: url, token: token)
+        request.timeoutInterval = 30
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw HermesError.transport("服务器没有响应") }
+        guard (200...299).contains(http.statusCode) else {
+            throw HermesError.server(status: http.statusCode, message: Self.errorMessage(data))
+        }
+        return try decode(RunStatus.self, from: data)
+    }
+
+    /// Best effort: the local UI clears the turn either way.
+    func stopRun(base: String, token: String, runID: String) async {
+        guard let url = Self.endpointURL(base: base, path: "/v1/runs/\(runID)/stop") else { return }
+        var request = self.request(url: url, token: token, method: "POST")
+        request.timeoutInterval = 15
+        _ = try? await session.data(for: request)
+    }
+
+    /// The request a background download task uses to follow a run to completion.
+    func runWatchRequest(base: String, token: String, runID: String) -> URLRequest? {
+        guard let url = Self.endpointURL(base: base, path: "/v1/runs/\(runID)/events") else { return nil }
+        var request = self.request(url: url, token: token)
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.timeoutInterval = 3600
+        return request
+    }
+
+    func runEvents(base: String, token: String, runID: String) -> AsyncThrowingStream<RunFrame, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    guard let url = Self.endpointURL(base: base, path: "/v1/runs/\(runID)/events") else {
+                        throw HermesError.badURL
+                    }
+                    var request = self.request(url: url, token: token)
+                    request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                    request.timeoutInterval = 3600
+                    let (bytes, response) = try await self.session.bytes(for: request)
+                    if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                        var text = ""
+                        for try await line in bytes.lines {
+                            text += line
+                            if text.count > 300 { break }
+                        }
+                        throw HermesError.server(status: http.statusCode, message: String(text.prefix(300)))
+                    }
+                    let clock = ActivityClock()
+                    let reader = Task {
+                        var parser = RunEventParser()
+                        for try await line in bytes.lines {
+                            // Keepalive comments count too: they prove the link is alive
+                            // even while a tool call is silent for minutes.
+                            clock.touch()
+                            for frame in parser.feed(line + "\n") {
+                                continuation.yield(frame)
+                            }
+                        }
+                        for frame in parser.flush() { continuation.yield(frame) }
+                    }
+                    let watchdog = Task {
+                        while !Task.isCancelled {
+                            try? await Task.sleep(nanoseconds: 5_000_000_000)
+                            if clock.idle > 90 {
+                                reader.cancel()
+                                continuation.finish(throwing: HermesError.transport("事件流超时"))
+                                return
+                            }
+                        }
+                    }
+                    defer { watchdog.cancel() }
+                    do {
+                        try await reader.value
+                    } catch is CancellationError {
+                        return
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch let error as HermesError {
+                    continuation.finish(throwing: error)
+                } catch {
+                    if Task.isCancelled {
+                        continuation.finish()
+                    } else {
+                        continuation.finish(throwing: HermesError.transport(Self.describe(error)))
+                    }
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    static func errorMessage(_ data: Data) -> String {
+        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let error = object["error"] as? [String: Any], let message = error["message"] as? String {
+                return message
+            }
+            if let message = object["error"] as? String { return message }
+            if let message = object["message"] as? String { return message }
+        }
+        return String(decoding: data.prefix(300), as: UTF8.self)
+    }
 }
