@@ -382,7 +382,12 @@ struct ChatView: View {
 
     private var inputBar: some View {
         VStack(spacing: 8) {
-            if showModelPicker { modelPicker }
+            if showModelPicker {
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    modelPicker
+                }
+            }
 
             if !pending.isEmpty { pendingStrip }
 

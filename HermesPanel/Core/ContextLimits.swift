@@ -26,12 +26,12 @@ enum ContextLimits {
         "上下文 " + kValue(limit(forModel: model))
     }
 
-    /// "上下文 12,400 / 1,048,576 · 1.2%" — the exact format from the spec.
+    /// "上下文 12.4k / 1,048k · 1.2%" — both sides use the short k form.
     static func usageText(used: Int, limit: Int) -> String {
         let safeLimit = max(limit, 1)
         let percent = Double(max(used, 0)) / Double(safeLimit) * 100
         let shown = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), percent)
-        return "上下文 \(grouped(max(used, 0))) / \(grouped(safeLimit)) · \(shown)%"
+        return "上下文 \(kValue(max(used, 0))) / \(kValue(safeLimit)) · \(shown)%"
     }
 
     /// Below 100k keeps one decimal ("12.4k"); larger values are truncated whole k

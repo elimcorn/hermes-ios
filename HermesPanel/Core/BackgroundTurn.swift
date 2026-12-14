@@ -12,13 +12,19 @@ import UserNotifications
 ///
 /// Streaming is not possible here — the turn is re-issued with `stream: false` and
 /// the finished text is appended to the conversation when the download completes.
-final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate {
+final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessionDataDelegate {
     static let shared = BackgroundTurnRunner()
     static let sessionIdentifier = "com.example.hermespanel.turns"
     static let finished = Notification.Name("HermesPanel.backgroundTurnFinished")
 
     private var session: URLSession?
     private var jobs: [Int: [String: String]] = [:]
+    /// A background *upload* task delivers its response body through the data
+    /// delegate (spooled to disk, handed over in one chunk), never through
+    /// `didFinishDownloadingTo`. The bytes are collected here until the task
+    /// completes. Without this the answer was silently dropped: the task ended
+    /// with `error == nil` and nothing was ever appended to the conversation.
+    private var buffers: [Int: Data] = [:]
     /// `submit` runs on the main actor while the delegate callbacks arrive on the
     /// session's own queue; every job lookup goes through this lock.
     private let lock = NSLock()
@@ -31,8 +37,8 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate {
         config.sessionSendsLaunchEvents = true
         config.isDiscretionary = false
         config.waitsForConnectivity = true
-        config.timeoutIntervalForRequest = 600
-        config.timeoutIntervalForResource = 900
+        config.timeoutIntervalForRequest = 900
+        config.timeoutIntervalForResource = 1800
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         session = URLSession(configuration: config, delegate: self, delegateQueue: queue)
@@ -73,23 +79,31 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate {
     func urlSession(_ session: URLSession,
                     downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
-        let info = takeJob(downloadTask)
         let data = (try? Data(contentsOf: location)) ?? Data()
         let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
-        if let text = Self.answer(from: data), !text.isEmpty {
-            deliver(text: text, failure: nil, info: info)
-        } else if status >= 400 {
-            deliver(text: nil, failure: Self.message(from: data) ?? "服务器返回 \(status)", info: info)
-        } else {
-            deliver(text: nil, failure: Self.message(from: data) ?? "模型没有返回内容", info: info)
-        }
+        finish(data: data, status: status, info: takeJob(downloadTask))
+    }
+
+    // MARK: - URLSessionDataDelegate
+
+    /// Response body of the background upload task. iOS hands it over in one
+    /// chunk when the request is done; it is applied in `didCompleteWithError`.
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        buffers[dataTask.taskIdentifier, default: Data()].append(data)
+        lock.unlock()
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let error else { return }
-        if (error as? URLError)?.code == .cancelled { return }
-        let info = takeJob(task)
-        deliver(text: nil, failure: error.localizedDescription, info: info)
+        if let error {
+            if (error as? URLError)?.code == .cancelled { return }
+            deliver(text: nil, failure: error.localizedDescription, info: takeJob(task))
+            return
+        }
+        // Upload tasks report success only here; the body sits in `buffers`.
+        let data = takeBuffer(task)
+        let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+        finish(data: data, status: status, info: takeJob(task))
     }
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
@@ -117,6 +131,23 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate {
         let stored = jobs.removeValue(forKey: task.taskIdentifier)
         lock.unlock()
         return stored ?? Self.describe(task)
+    }
+
+    private func takeBuffer(_ task: URLSessionTask) -> Data {
+        lock.lock()
+        let data = buffers.removeValue(forKey: task.taskIdentifier) ?? Data()
+        lock.unlock()
+        return data
+    }
+
+    private func finish(data: Data, status: Int, info: [String: String]) {
+        if let text = Self.answer(from: data), !text.isEmpty {
+            deliver(text: text, failure: nil, info: info)
+        } else if status >= 400 {
+            deliver(text: nil, failure: Self.message(from: data) ?? "服务器返回 \(status)", info: info)
+        } else {
+            deliver(text: nil, failure: Self.message(from: data) ?? "模型没有返回内容", info: info)
+        }
     }
 
     private static func describe(_ task: URLSessionTask) -> [String: String] {

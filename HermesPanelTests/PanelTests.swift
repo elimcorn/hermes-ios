@@ -4,12 +4,12 @@ import XCTest
 final class ContextLimitsTests: XCTestCase {
     func testUsageTextMatchesSpecFormat() {
         XCTAssertEqual(ContextLimits.usageText(used: 12400, limit: 1048576),
-                       "上下文 12,400 / 1,048,576 · 1.2%")
+                       "上下文 12.4k / 1,048k · 1.2%")
     }
 
     func testZeroUsage() {
         XCTAssertEqual(ContextLimits.usageText(used: 0, limit: 1048576),
-                       "上下文 0 / 1,048,576 · 0.0%")
+                       "上下文 0k / 1,048k · 0.0%")
     }
 
     func testKValueBoundaries() {

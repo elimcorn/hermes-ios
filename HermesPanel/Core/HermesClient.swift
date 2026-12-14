@@ -244,6 +244,10 @@ final class HermesClient {
         var request = self.request(url: endpoint.url, token: endpoint.token, method: "POST", body: body)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(endpoint.sessionKey, forHTTPHeaderField: "X-Hermes-Session-Key")
+        // `request(...)` sets a 30 s timeout for short metadata calls. A
+        // non-streaming turn sends nothing until the whole answer is ready, so
+        // 30 s would cancel any task that takes longer than half a minute.
+        request.timeoutInterval = 900
         return (request, body)
     }
 
