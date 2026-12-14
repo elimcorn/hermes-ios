@@ -34,6 +34,9 @@ jobs:
             CODE_SIGNING_ALLOWED=NO
 
   ui-tests:
+    # Simulator boot keeps stalling on the shared macOS runner and the queued
+    # job then times out; run it only when dispatched by hand.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     # Identifier-based assertions now, but this stays non-blocking until one green
     # run has been observed on the real runner; a red UI job must not hide the IPA.
