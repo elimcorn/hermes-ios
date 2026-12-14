@@ -34,13 +34,21 @@ struct ModelOptionsProvider: Decodable {
     let isCurrent: Bool?
     /// Optional: gateways that know the real window can report it per provider.
     let contextWindow: Int?
+    /// Per-model capability flags keyed by the raw model name.
+    let capabilities: [String: ModelCapabilities]?
 
     enum CodingKeys: String, CodingKey {
         case slug
         case models
         case isCurrent = "is_current"
         case contextWindow = "context_window"
+        case capabilities
     }
+}
+
+struct ModelCapabilities: Decodable {
+    let fast: Bool?
+    let reasoning: Bool?
 }
 
 private struct ModelOptionsResponse: Decodable {
@@ -187,7 +195,8 @@ final class HermesClient {
                 let entry = ModelEntry.seeded(provider: provider.slug,
                                               model: name,
                                               displayName: ModelDisplay.pretty(name),
-                                              contextWindow: provider.contextWindow)
+                                              contextWindow: provider.contextWindow,
+                                              reasoning: provider.capabilities?[name]?.reasoning)
                 if seen.insert(entry.id).inserted {
                     entries.append(entry)
                 }
@@ -598,6 +607,24 @@ final class HermesClient {
             throw HermesError.badURL
         }
         _ = try await sessionSend(request(url: url, token: token, method: "DELETE"))
+    }
+
+    // MARK: - Capabilities (`/v1/skills`, `/v1/toolsets`)
+
+    /// Skills the gateway has installed. Read-only browsing from the phone.
+    func listSkills(base: String, token: String) async throws -> [SkillInfo] {
+        guard let url = Self.endpointURL(base: base, path: "/v1/skills") else { throw HermesError.badURL }
+        let data = try await sessionSend(request(url: url, token: token))
+        struct Page: Decodable { var data: [SkillInfo] }
+        return try decode(Page.self, from: data).data
+    }
+
+    /// Toolsets and their tool names as configured on the server.
+    func listToolsets(base: String, token: String) async throws -> [ToolsetInfo] {
+        guard let url = Self.endpointURL(base: base, path: "/v1/toolsets") else { throw HermesError.badURL }
+        let data = try await sessionSend(request(url: url, token: token))
+        struct Page: Decodable { var data: [ToolsetInfo] }
+        return try decode(Page.self, from: data).data
     }
 
     static func errorMessage(_ data: Data) -> String {

@@ -10,6 +10,8 @@ struct ModelEntry: Identifiable, Codable, Hashable {
     var keychainAccount: String?
     /// Context window reported by the gateway; nil falls back to the built-in table.
     var contextWindow: Int?
+    /// Whether the gateway advertises reasoning support for this model.
+    var reasoning: Bool? = nil
 
     var isCustom: Bool { baseURL != nil }
 
@@ -24,14 +26,16 @@ struct ModelEntry: Identifiable, Codable, Hashable {
     static func seeded(provider: String,
                        model: String,
                        displayName: String,
-                       contextWindow: Int? = nil) -> ModelEntry {
+                       contextWindow: Int? = nil,
+                       reasoning: Bool? = nil) -> ModelEntry {
         ModelEntry(id: "\(provider)|\(model)",
                    provider: provider,
                    model: model,
                    displayName: displayName,
                    baseURL: nil,
                    keychainAccount: nil,
-                   contextWindow: contextWindow)
+                   contextWindow: contextWindow,
+                   reasoning: reasoning)
     }
 }
 

@@ -163,6 +163,10 @@ final class AppStore: ObservableObject {
             supportsServerSessions = false
             serverSessions = []
             serverSessionsError = nil
+            skills = []
+            toolsets = []
+            capabilitiesLoaded = false
+            capabilitiesError = nil
             runsProbed = false
             applyGatewayEntries(entries)
             if conversations.isEmpty {
@@ -967,6 +971,9 @@ final class AppStore: ObservableObject {
         conversations[conversationIndex].updatedAt = Date()
         lastActivity[conversationID] = Date()
         persist()
+        let command = request.command.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = command.isEmpty ? "有操作等待你的授权" : "等待授权：\(String(command.prefix(90)))"
+        LocalNotifications.post(title: "Hermes 需要授权", body: body, identifier: "approval-\(request.id)")
     }
 
     /// Clears the pending approval. With a request id, only that exact request is
@@ -1549,6 +1556,38 @@ final class AppStore: ObservableObject {
             if !text.isEmpty { parts.append(["type": "text", "text": text]) }
             parts.append(contentsOf: imageParts)
             return ["role": message.role.rawValue, "content": parts]
+        }
+    }
+
+    // MARK: - Capabilities (skills / toolsets)
+
+    @Published private(set) var skills: [SkillInfo] = []
+    @Published private(set) var toolsets: [ToolsetInfo] = []
+    @Published private(set) var capabilitiesLoading = false
+    @Published private(set) var capabilitiesLoaded = false
+    @Published var capabilitiesError: String?
+
+    /// Loads the server's installed skills and toolsets. Cached after the first
+    /// success; pass `force` to pull again (pull-to-refresh in the browser).
+    func refreshCapabilities(force: Bool = false) async {
+        guard !Self.isDemoMode, !serverURL.isEmpty,
+              let token = Keychain.value(account: Self.serverTokenAccount) else { return }
+        if capabilitiesLoading { return }
+        if capabilitiesLoaded && !force { return }
+        capabilitiesLoading = true
+        defer { capabilitiesLoading = false }
+        let base = serverURL
+        do {
+            async let skillsTask = client.listSkills(base: base, token: token)
+            async let toolsetsTask = client.listToolsets(base: base, token: token)
+            let (loadedSkills, loadedToolsets) = try await (skillsTask, toolsetsTask)
+            skills = loadedSkills.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            toolsets = loadedToolsets
+            capabilitiesError = nil
+            capabilitiesLoaded = true
+        } catch is CancellationError {
+        } catch {
+            capabilitiesError = Self.friendly(error)
         }
     }
 

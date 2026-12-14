@@ -15,6 +15,7 @@ struct SettingsView: View {
         case models
         case archive
         case server
+        case capabilities
     }
 
     var body: some View {
@@ -32,6 +33,9 @@ struct SettingsView: View {
                     .environmentObject(store)
             case .server:
                 ConnectView(isFirstRun: false, onFinished: { route = .root })
+                    .environmentObject(store)
+            case .capabilities:
+                CapabilitiesView(onBack: { route = .root })
                     .environmentObject(store)
             }
         }
@@ -60,6 +64,15 @@ struct SettingsView: View {
                     navRow(title: "模型管理",
                            detail: "\(store.models.count)") { route = .models }
                         .accessibilityIdentifier("settings.models")
+
+                    SectionTitle("服务器能力")
+                        .padding(.top, 12)
+
+                    navRow(title: "技能与工具",
+                           detail: store.capabilitiesLoaded ? "\(store.skills.count) / \(store.toolsets.count)" : "") {
+                        route = .capabilities
+                    }
+                        .accessibilityIdentifier("settings.capabilities")
 
                     SectionTitle("归档")
                         .padding(.top, 12)

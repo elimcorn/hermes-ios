@@ -717,6 +717,14 @@ struct ChatView: View {
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                if entry.reasoning == true {
+                    Text("思考")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Theme.accent.opacity(0.14)))
+                }
                 Spacer(minLength: 8)
                 Image(systemName: "checkmark")
                     .font(.system(size: 11, weight: .bold))
