@@ -214,6 +214,9 @@ struct ChatMessage: Identifiable, Codable, Hashable {
     /// Instructions injected into this turn while it was running, shown so the
     /// user can tell what was already sent. Never replayed as history.
     var steers: [String]?
+    /// Model reasoning / chain-of-thought streamed via `reasoning.available`.
+    /// Shown in a collapsible section; never replayed as history.
+    var reasoning: String? = nil
 
     /// Non-optional view over `activity`.
     var steps: [TurnActivity] { activity ?? [] }
@@ -235,13 +238,43 @@ struct TurnActivity: Identifiable, Codable, Hashable {
     var state: State = .running
     var duration: Double?
     var startedAt: Date?
+    /// Optional serialized tool call arguments for expandable inspection.
+    var arguments: String? = nil
+    /// Optional full tool output/result text for expandable inspection.
+    var output: String? = nil
 
     var summary: String {
-        let flat = preview
+        let source = preview.isEmpty ? (output ?? "") : preview
+        let flat = source
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if flat.isEmpty { return "" }
         return flat.count > 90 ? String(flat.prefix(90)) + "…" : flat
+    }
+
+    /// True when this step represents a delegated subagent / worker task.
+    var isSubagent: Bool {
+        let lower = tool.lowercased()
+        return lower.contains("delegate")
+            || lower.contains("subagent")
+            || lower.contains("sub_agent")
+            || lower.contains("spawn_agent")
+    }
+
+    /// Full expandable output text (prefers explicit `output`, falls back to full `preview`).
+    var detailText: String? {
+        let trimmedOut = output?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedOut.isEmpty { return trimmedOut }
+        let trimmedPreview = preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedPreview.count > 90 || trimmedPreview.contains("\n") {
+            return trimmedPreview
+        }
+        return nil
+    }
+
+    var hasExpandableDetail: Bool {
+        let hasArgs = !(arguments?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return hasArgs || detailText != nil
     }
 
     var durationText: String? {

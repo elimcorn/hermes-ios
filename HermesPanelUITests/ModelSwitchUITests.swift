@@ -49,10 +49,26 @@ final class ModelSwitchUITests: XCTestCase {
         wait(for: [closed], timeout: 5)
     }
 
+    func testDrawerHasManageBarAndPinnedSettingsButton() {
+        let app = launch()
+
+        let hamburger = app.buttons["drawer.button"]
+        XCTAssertTrue(hamburger.waitForExistence(timeout: 15), "hamburger button missing")
+        hamburger.tap()
+
+        let manageButton = app.buttons["drawer.selectMode"]
+        XCTAssertTrue(manageButton.waitForExistence(timeout: 5), "manage conversations bar missing")
+
+        let settingsButton = app.buttons["settings.button"]
+        XCTAssertTrue(settingsButton.waitForExistence(timeout: 5), "drawer settings button missing")
+        settingsButton.tap()
+
+        XCTAssertTrue(app.buttons["settings.models"].waitForExistence(timeout: 5),
+                      "settings hub did not open from drawer")
+    }
+
     func testSettingsOpensModelManagement() {
         let app = XCUIApplication()
-        // The overflow Menu cannot be driven reliably through accessibility, so the
-        // settings sheet is opened by its demo flag and only the navigation is tested.
         app.launchArguments = ["-uiDemo", "1", "-uiDemoSettings"]
         app.launch()
 
@@ -62,6 +78,37 @@ final class ModelSwitchUITests: XCTestCase {
 
         XCTAssertTrue(app.buttons["settings.addModel"].waitForExistence(timeout: 5),
                       "add model button missing")
+    }
+
+    func testSettingsSubpagesNavigateAndReturn() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "1", "-uiDemoSettings"]
+        app.launch()
+
+        // Conversation settings sub-page
+        let conversationRow = app.buttons["settings.conversation"]
+        XCTAssertTrue(conversationRow.waitForExistence(timeout: 15), "conversation settings row missing")
+        conversationRow.tap()
+        XCTAssertTrue(app.otherElements["settings.imageBudget"].waitForExistence(timeout: 5)
+                      || app.steppers["settings.imageBudget"].exists,
+                      "image budget stepper missing in conversation subpage")
+        app.buttons["返回"].tap()
+
+        // Storage sub-page
+        let storageRow = app.buttons["settings.storage"]
+        XCTAssertTrue(storageRow.waitForExistence(timeout: 5), "storage row missing")
+        storageRow.tap()
+        XCTAssertTrue(app.buttons["settings.storage.clearMedia"].waitForExistence(timeout: 5),
+                      "clear media cache row missing in storage subpage")
+        app.buttons["返回"].tap()
+
+        // Diagnostics sub-page
+        let diagnosticsRow = app.buttons["settings.diagnostics"]
+        XCTAssertTrue(diagnosticsRow.waitForExistence(timeout: 5), "diagnostics row missing")
+        diagnosticsRow.tap()
+        XCTAssertTrue(app.buttons["settings.diagnostics.export"].waitForExistence(timeout: 5),
+                      "export diagnostics row missing in diagnostics subpage")
+        app.buttons["返回"].tap()
     }
 
     func testConnectionScreenHasStableSaveControl() {

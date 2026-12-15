@@ -71,27 +71,130 @@ enum Theme {
     static var bubbleStroke: Color { Color.cc.border.opacity(0.75) }
 }
 
+/// Hermes little-robot avatar matching the 1.25 App Icon.
+/// Animates lightly with `TimelineView` only while `isStreaming` is true and the view is active/visible;
+/// completely static when idle, off-screen, or backgrounded.
 struct AvatarView: View {
     var size: CGFloat = 34
+    var isStreaming: Bool = false
+
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isVisible = false
+
+    private var shouldAnimate: Bool {
+        isStreaming && isVisible && scenePhase == .active
+    }
 
     var body: some View {
-        ZStack {
+        Group {
+            if shouldAnimate {
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                    robotBadge(time: timeline.date.timeIntervalSinceReferenceDate, active: true)
+                }
+            } else {
+                robotBadge(time: 0, active: false)
+            }
+        }
+        .frame(width: size, height: size)
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
+        .accessibilityIdentifier("chat.avatar")
+        .accessibilityLabel(isStreaming ? "Hermes 正在回复" : "Hermes 头像")
+    }
+
+    private func robotBadge(time: TimeInterval, active: Bool) -> some View {
+        // Gentle 1.6s breathing cycle for antenna orb & eye luminance, plus an occasional soft blink.
+        let pulse = active ? (0.5 + 0.5 * sin(time * (.pi * 2.0 / 1.6))) : 0.0
+        let blinkCycle = active ? time.truncatingRemainder(dividingBy: 3.4) : 0.0
+        let eyeScaleY: CGFloat = (active && blinkCycle > 3.22) ? 0.25 : 1.0
+        let orbScale: CGFloat = active ? (0.94 + 0.16 * pulse) : 1.0
+        let haloOpacity: Double = active ? (0.28 + 0.42 * pulse) : 0.0
+        let eyeOpacity: Double = active ? (0.82 + 0.18 * pulse) : 1.0
+
+        return ZStack {
             Circle()
                 .fill(
                     LinearGradient(
-                        colors: [Color.cc.primary.opacity(0.82), Color.cc.primary],
+                        colors: [Color.cc.primary.opacity(0.86), Color.cc.primary],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                 )
-            Text("H")
-                .font(.system(size: size * 0.46, weight: .bold, design: .rounded))
-                .foregroundStyle(.white)
+
+            // Vector little robot matching AppIcon proportions
+            ZStack {
+                // Antenna pulse halo when streaming
+                Circle()
+                    .fill(Color(hex: 0x78ECFF).opacity(haloOpacity))
+                    .frame(width: size * 0.30, height: size * 0.30)
+                    .offset(y: -size * 0.30)
+                    .scaleEffect(orbScale)
+
+                // Antenna stem
+                Capsule()
+                    .fill(Color.white.opacity(0.94))
+                    .frame(width: max(1.4, size * 0.055), height: size * 0.15)
+                    .offset(y: -size * 0.21)
+
+                // Antenna orb
+                Circle()
+                    .fill(active ? Color(hex: 0x8CF2FF) : Color(hex: 0xB8F5FF))
+                    .overlay(Circle().stroke(Color.white, lineWidth: max(0.8, size * 0.025)))
+                    .frame(width: size * 0.135, height: size * 0.135)
+                    .scaleEffect(orbScale)
+                    .offset(y: -size * 0.30)
+
+                // Ear pods
+                HStack(spacing: size * 0.50) {
+                    RoundedRectangle(cornerRadius: size * 0.05, style: .continuous)
+                        .fill(Color.white.opacity(0.84))
+                        .frame(width: size * 0.095, height: size * 0.20)
+                    RoundedRectangle(cornerRadius: size * 0.05, style: .continuous)
+                        .fill(Color.white.opacity(0.84))
+                        .frame(width: size * 0.095, height: size * 0.20)
+                }
+                .offset(y: size * 0.06)
+
+                // Head shell
+                RoundedRectangle(cornerRadius: size * 0.18, style: .continuous)
+                    .fill(Color.white)
+                    .frame(width: size * 0.58, height: size * 0.46)
+                    .offset(y: size * 0.06)
+
+                // Dark visor
+                RoundedRectangle(cornerRadius: size * 0.11, style: .continuous)
+                    .fill(Color(hex: 0x12223E))
+                    .frame(width: size * 0.44, height: size * 0.28)
+                    .offset(y: size * 0.06)
+
+                // Eyes + smile inside visor
+                VStack(spacing: size * 0.035) {
+                    HStack(spacing: size * 0.085) {
+                        Capsule()
+                            .fill(Color(hex: 0x54E0FF).opacity(eyeOpacity))
+                            .frame(width: size * 0.085, height: size * 0.105)
+                            .scaleEffect(y: eyeScaleY)
+                        Capsule()
+                            .fill(Color(hex: 0x54E0FF).opacity(eyeOpacity))
+                            .frame(width: size * 0.085, height: size * 0.105)
+                            .scaleEffect(y: eyeScaleY)
+                    }
+                    Capsule()
+                        .fill(Color(hex: 0x76E4FF).opacity(0.92))
+                        .frame(width: size * 0.11, height: max(1.2, size * 0.032))
+                }
+                .offset(y: size * 0.065)
+            }
         }
         .frame(width: size, height: size)
-        .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 1))
-        .shadow(color: Color.cc.primary.opacity(0.24), radius: 6, y: 2)
-        .accessibilityLabel("Hermes 头像")
+        .overlay(
+            Circle()
+                .stroke(
+                    active ? Color(hex: 0x8CF2FF).opacity(0.45 + 0.35 * pulse) : Color.white.opacity(0.22),
+                    lineWidth: active ? 1.5 : 1
+                )
+        )
+        .shadow(color: Color.cc.primary.opacity(active ? (0.28 + 0.18 * pulse) : 0.22), radius: 6, y: 2)
     }
 }
 

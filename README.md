@@ -63,3 +63,10 @@ CI（GitHub Actions, macos-15）在 push 时运行单测和阻塞式 UI 测试�
 ### 网关与更新服务
 
 设置页会读取 `/v1/capabilities` 返回的 `version` 或 `gateway_version`。更新检查读取 `https://dl.lcorn.top/version.json`，字段为 `build`、`download_url`、`release_notes`、`minimum_supported_version`；服务端需另行托管该清单。
+
+## 1.25 界面改版与功能对齐（Build 40）
+
+- 完成小机器人 App 图标（默认/深色/Tinted，`scripts/generate-app-icon.py`）与顶栏小机器人回复动画（`TimelineView`，无 `repeatForever`）。
+- 抽屉顶栏精简为整行“管理对话”入口，设置入口移至抽屉左下角固定，重做左上角抽屉按钮。
+- 输入区重构为全宽多行输入 + 紧凑模型胶囊；设置页二级化，“外观”置顶，“网关版本”改名“Hermes 版本”。
+- 补齐现有 `/v1` 能力：可折叠“思考过程”、实时子代理任务监控与可展开工具参数/长输出详情。详见 `docs/实施状态-1.25.md`。

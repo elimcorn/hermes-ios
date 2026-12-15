@@ -35,11 +35,18 @@ struct MessageBubble: View {
 
     /// nil = follow the default (open while running, collapsed once finished).
     @State private var expanded: Bool?
+    /// nil = follow the default (open while streaming with no answer text yet, collapsed once answer arrives).
+    @State private var reasoningExpanded: Bool?
+    /// Expanded tool-step IDs showing full arguments / output detail (2.2.6).
+    @State private var expandedStepIDs: Set<String> = []
+    /// Step IDs whose long output (> 320 chars) has been expanded in full.
+    @State private var fullOutputStepIDs: Set<String> = []
     /// Measured height of the expanded step list, clamped so it scrolls inside a
     /// bounded window instead of stretching the bubble without limit.
     @State private var stepsHeight: CGFloat = 0
 
-    private static let stepsMaxHeight: CGFloat = 156
+    private static let stepsMaxHeight: CGFloat = 220
+    private static let longOutputLimit: Int = 320
 
     private var isUser: Bool { message.role == .user }
     private var effectiveText: String { displayText ?? message.text }
@@ -50,6 +57,12 @@ struct MessageBubble: View {
 
             VStack(alignment: .leading, spacing: 7) {
                 attachments
+
+                if let reasoning = message.reasoning, !reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    reasoningSection(reasoning)
+                }
+
+                if !subagentSteps.isEmpty { subagentSection }
 
                 if !message.steps.isEmpty { activitySection }
 
@@ -196,34 +209,237 @@ struct MessageBubble: View {
         return "执行了 \(steps.count) 步"
     }
 
-    private func activityRow(_ step: TurnActivity) -> some View {
-        HStack(alignment: .top, spacing: 5) {
-            Image(systemName: stepIcon(step))
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(stepColor(step.state))
-                .frame(width: 12, alignment: .center)
-                .padding(.top, 1)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(step.tool)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                if !step.summary.isEmpty {
-                    Text(step.summary)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(step.state == .failed ? Theme.danger : Theme.textSecondary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
+    // MARK: - Reasoning Section (2.2.5)
+
+    private var isReasoningExpanded: Bool {
+        reasoningExpanded ?? (isStreaming && effectiveText.isEmpty)
+    }
+
+    private func reasoningSection(_ reasoning: String) -> some View {
+        let trimmed = reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    reasoningExpanded = !isReasoningExpanded
                 }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "brain")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                    Text(isStreaming && effectiveText.isEmpty ? "正在思考…" : "思考过程")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                    Text("· \(trimmed.count) 字")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Theme.textSecondary.opacity(0.8))
+                    Image(systemName: isReasoningExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
             }
-            Spacer(minLength: 4)
-            if let duration = step.durationText {
-                Text(duration)
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(Theme.textSecondary)
-                    .padding(.top, 1)
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("message.reasoning.toggle")
+
+            if isReasoningExpanded {
+                ScrollView(.vertical, showsIndicators: true) {
+                    Text(trimmed)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                .frame(maxHeight: 160)
+                .padding(.top, 2)
             }
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Theme.accent.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Theme.accent.opacity(0.18), lineWidth: 0.75)
+        )
+    }
+
+    // MARK: - Live Subagents / Delegate Monitor (2.2.4)
+
+    private var subagentSteps: [TurnActivity] {
+        message.steps.filter(\.isSubagent)
+    }
+
+    private var subagentSection: some View {
+        let agents = subagentSteps
+        let activeCount = agents.filter { $0.state == .running }.count
+        let failedCount = agents.filter { $0.state == .failed }.count
+        let header: String = {
+            if activeCount > 0 { return "子代理运行中 · \(activeCount)/\(agents.count)" }
+            if failedCount > 0 { return "子代理任务 · \(agents.count) 项（有失败）" }
+            return "子代理任务 · \(agents.count) 项已完成"
+        }()
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                Image(systemName: "person.2.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(activeCount > 0 ? Theme.accent : (failedCount > 0 ? Theme.danger : Theme.online))
+                Text(header)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                Spacer(minLength: 0)
+            }
+
+            ForEach(agents) { agent in
+                HStack(alignment: .top, spacing: 6) {
+                    Circle()
+                        .fill(agent.state == .running ? Theme.accent : (agent.state == .failed ? Theme.danger : Theme.online))
+                        .frame(width: 6, height: 6)
+                        .padding(.top, 4)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(agent.tool)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                        if !agent.summary.isEmpty {
+                            Text(agent.summary)
+                                .font(.system(size: 10))
+                                .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(2)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if let duration = agent.durationText {
+                        Text(duration)
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Theme.stroke.opacity(0.06))
+        )
+        .accessibilityIdentifier("message.subagents")
+    }
+
+    // MARK: - Expandable Tool Step Row (2.2.6)
+
+    private func activityRow(_ step: TurnActivity) -> some View {
+        let isDetailOpen = expandedStepIDs.contains(step.id)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .top, spacing: 5) {
+                Image(systemName: stepIcon(step))
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(stepColor(step.state))
+                    .frame(width: 12, alignment: .center)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 4) {
+                        Text(step.tool)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                        if step.hasExpandableDetail {
+                            Image(systemName: isDetailOpen ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                    }
+                    if !isDetailOpen, !step.summary.isEmpty {
+                        Text(step.summary)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(step.state == .failed ? Theme.danger : Theme.textSecondary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 4)
+                if let duration = step.durationText {
+                    Text(duration)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.top, 1)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard step.hasExpandableDetail else { return }
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    if isDetailOpen {
+                        expandedStepIDs.remove(step.id)
+                    } else {
+                        expandedStepIDs.insert(step.id)
+                    }
+                }
+            }
+
+            if isDetailOpen {
+                stepDetailBox(step)
+            }
+        }
+    }
+
+    private func stepDetailBox(_ step: TurnActivity) -> some View {
+        let isFull = fullOutputStepIDs.contains(step.id)
+        return VStack(alignment: .leading, spacing: 6) {
+            if let args = step.arguments?.trimmingCharacters(in: .whitespacesAndNewlines), !args.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("参数")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                    Text(args)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Theme.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+
+            if let detail = step.detailText, !detail.isEmpty {
+                let isLong = detail.count > Self.longOutputLimit
+                let shown = (isLong && !isFull) ? String(detail.prefix(Self.longOutputLimit)) + "…" : detail
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("输出")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                    Text(shown)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(step.state == .failed ? Theme.danger : Theme.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                    if isLong {
+                        Button(isFull ? "收起长输出" : "展开全部（\(detail.count) 字）") {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                if isFull {
+                                    fullOutputStepIDs.remove(step.id)
+                                } else {
+                                    fullOutputStepIDs.insert(step.id)
+                                }
+                            }
+                        }
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Theme.codeBG)
+        )
+        .padding(.leading, 17)
     }
 
     private func stepColor(_ state: TurnActivity.State) -> Color {

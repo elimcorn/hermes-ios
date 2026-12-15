@@ -84,7 +84,7 @@ struct ChatView: View {
 
     private var pillTitle: String {
         guard let name = activeModel?.displayName, !name.isEmpty else { return "模型" }
-        return name.count > 12 ? String(name.prefix(12)) + "…" : name
+        return name.count > 10 ? String(name.prefix(10)) + "…" : name
     }
 
     /// The header shows the context usage only — no provider, no bot name.
@@ -283,7 +283,7 @@ struct ChatView: View {
     private var topBar: some View {
         ZStack {
             VStack(spacing: 2) {
-                AvatarView(size: 30)
+                AvatarView(size: 32, isStreaming: isStreaming)
                 Text(conversation?.title ?? "新对话")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Theme.textPrimary)
@@ -315,14 +315,14 @@ struct ChatView: View {
                         .accessibilityIdentifier("chat.context.newConversation")
                 }
             }
-            .frame(maxWidth: 210)
+            .frame(maxWidth: 224)
             .padding(.top, 2)
 
             HStack(spacing: 0) {
                 if showsDrawerButton {
                     Button {
                         Keyboard.dismiss()
-                        withAnimation(.easeOut(duration: 0.22)) { drawerOpen = true }
+                        withAnimation(CCMotion.reveal) { drawerOpen = true }
                     } label: {
                         HamburgerButton()
                     }
@@ -332,23 +332,10 @@ struct ChatView: View {
                 }
 
                 Spacer(minLength: 8)
-
-                Button {
-                    showSettings = true
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(Theme.textSecondary)
-                        .frame(width: 34, height: 40)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("settings.button")
-                .accessibilityLabel("设置")
             }
         }
-        .padding(.horizontal, 12)
-        .frame(height: 82)
+        .padding(.horizontal, 10)
+        .frame(height: 84)
         .background(
             LinearGradient(colors: [Theme.barBG, Theme.barBG.opacity(0.96)],
                            startPoint: .top, endPoint: .bottom)
@@ -577,52 +564,17 @@ struct ChatView: View {
                 }
             }
 
-            HStack(alignment: .bottom, spacing: 8) {
-                if attachmentsAllowed {
-                    Menu {
-                        Button {
-                            showPhotoPicker = true
-                        } label: {
-                            Label("照片", systemImage: "photo")
-                        }
-                        Button {
-                            showFilePicker = true
-                        } label: {
-                            Label("文件", systemImage: "folder")
-                        }
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 40, height: 40)
-                            .background(Circle().fill(Theme.accent))
-                    }
-                    .accessibilityLabel("添加图片或文件")
-                } else {
-                    Button {
-                        store.notice = "服务器会话暂不支持图片或文件，只能发送文字"
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 40, height: 40)
-                            .background(Circle().fill(Theme.accent.opacity(0.35)))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("当前服务器会话暂不支持附件")
-                }
-
-                TextField("消息", text: $draft, axis: .vertical)
+            VStack(spacing: 6) {
+                TextField("给 Hermes 发消息…", text: $draft, axis: .vertical)
                     .accessibilityIdentifier("chat.input")
-                    .font(.system(size: 15))
+                    .font(.system(size: 15.5))
                     .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1...5)
+                    .lineLimit(2...6)
                     .focused($inputFocused)
+                    .frame(minHeight: 46, alignment: .topLeading)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Theme.inputBG)
-                    )
+                    .padding(.top, 10)
+                    .padding(.bottom, 4)
                     .tint(Theme.accent)
                     .simultaneousGesture(
                         TapGesture().onEnded { closeModelPicker() }
@@ -635,63 +587,120 @@ struct ChatView: View {
                         }
                     }
 
-                Button {
-                    UISelectionFeedbackGenerator().selectionChanged()
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    // Keyboard + a tall picker would squeeze the transcript away.
-                    inputFocused = false
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        showModelPicker.toggle()
+                HStack(spacing: 8) {
+                    if attachmentsAllowed {
+                        Menu {
+                            Button {
+                                showPhotoPicker = true
+                            } label: {
+                                Label("照片", systemImage: "photo")
+                            }
+                            Button {
+                                showFilePicker = true
+                            } label: {
+                                Label("文件", systemImage: "folder")
+                            }
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                                .frame(width: 32, height: 32)
+                                .background(Circle().fill(Color.cc.card))
+                                .overlay(Circle().stroke(Color.cc.border, lineWidth: 1))
+                        }
+                        .accessibilityLabel("添加图片或文件")
+                    } else {
+                        Button {
+                            store.notice = "服务器会话暂不支持图片或文件，只能发送文字"
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(Theme.textSecondary.opacity(0.5))
+                                .frame(width: 32, height: 32)
+                                .background(Circle().fill(Color.cc.card.opacity(0.6)))
+                                .overlay(Circle().stroke(Color.cc.border.opacity(0.6), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("当前服务器会话暂不支持附件")
                     }
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(pillTitle)
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Theme.textPrimary)
-                            .lineLimit(1)
-                        Image(systemName: showModelPicker ? "chevron.down" : "chevron.up")
-                            .font(.system(size: 7, weight: .bold))
-                            .foregroundStyle(Theme.textSecondary)
+
+                    Button {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        // Keyboard + a tall picker would squeeze the transcript away.
+                        inputFocused = false
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showModelPicker.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(Theme.accent)
+                                .frame(width: 5, height: 5)
+                            Text(pillTitle)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Image(systemName: showModelPicker ? "chevron.down" : "chevron.up")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                        .padding(.horizontal, 9)
+                        .frame(height: 28)
+                        .frame(maxWidth: 132)
+                        .background(Capsule().fill(Color.cc.card))
+                        .overlay(Capsule().stroke(Color.cc.border, lineWidth: 1))
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 8)
-                    .background(Capsule().fill(Theme.inputBG))
-                    .overlay(Capsule().stroke(Theme.stroke.opacity(0.06), lineWidth: 1))
-                    .fixedSize(horizontal: true, vertical: false)
-                }
-                .accessibilityIdentifier("model.pill")
-                .accessibilityLabel("当前模型 \(activeModel?.label ?? "未选择")")
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("model.pill")
+                    .accessibilityLabel("当前模型 \(activeModel?.label ?? "未选择")")
 
-                Button {
-                    toggleVoiceInput()
-                } label: {
-                    Image(systemName: voice.isListening ? "stop.circle.fill" : "mic.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(voice.isListening ? .white : Theme.textPrimary)
-                        .frame(width: 36, height: 36)
-                        .background(
-                            Circle().fill(voice.isListening ? Theme.danger : Theme.inputBG)
-                        )
-                }
-                .buttonStyle(.plain)
-                .disabled(isStreaming || voice.isFinalizing)
-                .opacity(isStreaming || voice.isFinalizing ? 0.45 : 1)
-                .accessibilityLabel(voice.isListening ? "停止语音输入" : "语音输入")
-                .accessibilityIdentifier("voice.mic")
+                    Spacer(minLength: 4)
 
-                Button(action: sendOrStop) {
-                    Image(systemName: isStreaming ? "stop.fill" : "arrow.up")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 40, height: 40)
-                        .background(
-                            Circle().fill(canSend || isStreaming ? Theme.accent : Theme.accent.opacity(0.35))
-                        )
+                    Button {
+                        toggleVoiceInput()
+                    } label: {
+                        Image(systemName: voice.isListening ? "stop.circle.fill" : "mic.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(voice.isListening ? .white : Theme.textSecondary)
+                            .frame(width: 32, height: 32)
+                            .background(
+                                Circle().fill(voice.isListening ? Theme.danger : Color.cc.card)
+                            )
+                            .overlay(
+                                Circle().stroke(voice.isListening ? Color.clear : Color.cc.border, lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isStreaming || voice.isFinalizing)
+                    .opacity(isStreaming || voice.isFinalizing ? 0.45 : 1)
+                    .accessibilityLabel(voice.isListening ? "停止语音输入" : "语音输入")
+                    .accessibilityIdentifier("voice.mic")
+
+                    Button(action: sendOrStop) {
+                        Image(systemName: isStreaming ? "stop.fill" : "arrow.up")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(
+                                Circle().fill(canSend || isStreaming ? Theme.accent : Theme.accent.opacity(0.35))
+                            )
+                    }
+                    .disabled((!canSend && !isStreaming) || voice.isFinalizing)
+                    .accessibilityLabel(isStreaming ? "停止" : "发送")
+                    .accessibilityIdentifier("chat.send")
                 }
-                .disabled((!canSend && !isStreaming) || voice.isFinalizing)
-                .accessibilityLabel(isStreaming ? "停止" : "发送")
-                .accessibilityIdentifier("chat.send")
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
             }
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Theme.inputBG)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .stroke(Color.cc.border, lineWidth: 1)
+            )
         }
         .padding(.horizontal, 10)
         .padding(.top, 8)
@@ -1031,13 +1040,29 @@ struct ChatView: View {
 /// Two bars in a circle, matching the Muse-style button in the approved design.
 private struct HamburgerButton: View {
     var body: some View {
-        VStack(spacing: 5) {
-            Capsule().fill(Theme.textPrimary).frame(width: 15, height: 1.8)
-            Capsule().fill(Theme.textPrimary).frame(width: 15, height: 1.8)
+        ZStack {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.cc.card)
+                .frame(width: 36, height: 36)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Color.cc.border, lineWidth: 1)
+                )
+
+            VStack(alignment: .leading, spacing: 4) {
+                Capsule()
+                    .fill(Theme.textPrimary)
+                    .frame(width: 15, height: 1.9)
+                Capsule()
+                    .fill(Theme.textPrimary)
+                    .frame(width: 11, height: 1.9)
+                Capsule()
+                    .fill(Theme.accent)
+                    .frame(width: 15, height: 1.9)
+            }
         }
-        .frame(width: 34, height: 34)
-        .background(Circle().fill(Theme.inputBG))
-        .contentShape(Circle())
+        .frame(width: 44, height: 44)
+        .contentShape(Rectangle())
     }
 }
 

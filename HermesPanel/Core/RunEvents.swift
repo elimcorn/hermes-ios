@@ -13,6 +13,8 @@ struct ToolActivityEvent: Equatable {
     let preview: String?
     let duration: Double?
     let failed: Bool
+    var arguments: String? = nil
+    var output: String? = nil
 }
 
 /// A pending authorization request from the gateway (`approval.request` event or the
@@ -376,11 +378,29 @@ struct RunEventParser {
         let tool = (object["tool"] as? String) ?? (object["name"] as? String) ?? "tool"
         let callID = (object["tool_call_id"] as? String) ?? (object["call_id"] as? String)
         let preview = object["preview"] as? String
+        let arguments = stringifyField(object["arguments"] ?? object["args"] ?? object["input"])
+        let output = stringifyField(object["output"] ?? object["result"] ?? object["content"])
         var duration: Double?
         if let value = object["duration"] as? NSNumber { duration = value.doubleValue }
         else if let value = object["duration"] as? Double { duration = value }
         return ToolActivityEvent(callID: callID, tool: tool, preview: preview,
-                                 duration: duration, failed: failed)
+                                 duration: duration, failed: failed,
+                                 arguments: arguments, output: output)
+    }
+
+    private func stringifyField(_ value: Any?) -> String? {
+        guard let value else { return nil }
+        if let str = value as? String {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if JSONSerialization.isValidJSONObject(value),
+           let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]),
+           let str = String(data: data, encoding: .utf8) {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return nil
     }
 
     /// Lenient: missing fields fall back to sensible defaults so a gateway that

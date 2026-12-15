@@ -1195,9 +1195,7 @@ final class AppStore: ObservableObject {
                         applyActivity(event, finished: true,
                                       conversationID: conversationID, messageID: messageID)
                     case let .reasoning(text):
-                        // The typing bubble already says the model is busy; the text is
-                        // only useful for a detailed reasoning view later.
-                        _ = text
+                        appendReasoning(text, conversationID: conversationID, messageID: messageID)
                     case let .approval(request):
                         setApproval(request, conversationID: conversationID, messageID: messageID)
                     case let .approvalResolved(requestID, _):
@@ -1508,6 +1506,8 @@ final class AppStore: ObservableObject {
         let key = event.callID ?? "\(event.tool)-\(steps.count)"
         if let index = steps.firstIndex(where: { $0.id == key }) {
             if let preview = event.preview, !preview.isEmpty { steps[index].preview = preview }
+            if let args = event.arguments, !args.isEmpty { steps[index].arguments = args }
+            if let out = event.output, !out.isEmpty { steps[index].output = out }
             if finished {
                 steps[index].state = event.failed ? .failed : .done
                 if let duration = event.duration, duration > 0 {
@@ -1526,10 +1526,30 @@ final class AppStore: ObservableObject {
                                     preview: event.preview ?? "",
                                     state: finished ? (event.failed ? .failed : .done) : .running,
                                     duration: (event.duration ?? 0) > 0 ? event.duration : nil,
-                                    startedAt: Date())
+                                    startedAt: Date(),
+                                    arguments: event.arguments,
+                                    output: event.output)
             steps.append(step)
         }
         conversations[conversationIndex].messages[messageIndex].activity = steps
+        conversations[conversationIndex].updatedAt = Date()
+    }
+
+    private func appendReasoning(_ chunk: String, conversationID: String, messageID: String) {
+        let trimmed = chunk.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+              let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID })
+        else { return }
+        let existing = conversations[conversationIndex].messages[messageIndex].reasoning ?? ""
+        if existing.isEmpty {
+            conversations[conversationIndex].messages[messageIndex].reasoning = chunk
+        } else if chunk.hasPrefix(existing) {
+            // Gateway sent a cumulative reasoning snapshot instead of a delta.
+            conversations[conversationIndex].messages[messageIndex].reasoning = chunk
+        } else if !existing.hasSuffix(chunk) {
+            conversations[conversationIndex].messages[messageIndex].reasoning = existing + chunk
+        }
         conversations[conversationIndex].updatedAt = Date()
     }
 

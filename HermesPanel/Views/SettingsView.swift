@@ -4,8 +4,8 @@ import UniformTypeIdentifiers
 import UserNotifications
 import ChunUI
 
-/// Settings screen built with ChunUI CCFormSection / CCFormRow / CCSegmentedControl,
-/// imperative BottomAlert confirmations, and UIKit share sheets.
+/// Settings hub built with ChunUI CCFormSection / CCFormRow / CCSegmentedControl,
+/// two-level navigation sub-pages, imperative BottomAlert confirmations, and UIKit share sheets.
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
 
@@ -28,11 +28,15 @@ struct SettingsView: View {
     enum Route {
         case root
         case models
+        case conversation
         case archive
         case server
         case capabilities
         case routines
         case servers
+        case storage
+        case notifications
+        case diagnostics
     }
 
     var body: some View {
@@ -45,6 +49,8 @@ struct SettingsView: View {
             case .models:
                 ModelManagementView(onBack: { route = .root })
                     .environmentObject(store)
+            case .conversation:
+                conversationSubpage
             case .archive:
                 ArchiveView(onBack: { route = .root })
                     .environmentObject(store)
@@ -60,14 +66,49 @@ struct SettingsView: View {
             case .servers:
                 BackendsView(onBack: { route = .root })
                     .environmentObject(store)
+            case .storage:
+                storageSubpage
+            case .notifications:
+                notificationsSubpage
+            case .diagnostics:
+                diagnosticsSubpage
+            }
+        }
+        .fileImporter(isPresented: $showBackupPicker, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
+            guard case let .success(urls) = result, let url = urls.first else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let package = try DataTransfer.decodeBackup(Data(contentsOf: url))
+                AppHelper.shared.showBottomAlert(
+                    title: "导入备份？",
+                    message: "\(package.conversationCount) 个对话、\(package.servers.count) 台服务器。系统会先备份当前数据；备份不含访问密钥。",
+                    actions: [
+                        CCAlertAction(title: "导入并替换本机存档", role: .destructive) {
+                            do {
+                                let msg = try store.importBackupData(try DataTransfer.encode(package))
+                                CCToastCenter.shared.show(.success, msg)
+                            } catch {
+                                CCToastCenter.shared.show(.error, "备份导入失败：\(error.localizedDescription)")
+                            }
+                        }
+                    ]
+                )
+            } catch {
+                CCToastCenter.shared.show(.error, "无法导入备份：\(error.localizedDescription)")
             }
         }
         .onAppear {
-            if ProcessInfo.processInfo.arguments.contains("-uiDemoConnect") { route = .server }
-            if ProcessInfo.processInfo.arguments.contains("-uiDemoCapabilities") { route = .capabilities }
-            if ProcessInfo.processInfo.arguments.contains("-uiDemoRoutines") { route = .routines }
-            if ProcessInfo.processInfo.arguments.contains("-uiDemoArchive") { route = .archive }
-            if ProcessInfo.processInfo.arguments.contains("-uiDemoServers") { route = .servers }
+            let args = ProcessInfo.processInfo.arguments
+            if args.contains("-uiDemoConnect") { route = .server }
+            if args.contains("-uiDemoCapabilities") { route = .capabilities }
+            if args.contains("-uiDemoRoutines") { route = .routines }
+            if args.contains("-uiDemoArchive") { route = .archive }
+            if args.contains("-uiDemoServers") { route = .servers }
+            if args.contains("-uiDemoConversation") { route = .conversation }
+            if args.contains("-uiDemoStorage") { route = .storage }
+            if args.contains("-uiDemoNotifications") { route = .notifications }
+            if args.contains("-uiDemoDiagnostics") { route = .diagnostics }
         }
         .task {
             await refreshStorageAndNotificationStatus()
@@ -86,7 +127,14 @@ struct SettingsView: View {
         return "Hermes Panel \(version) (\(build))"
     }
 
-    // MARK: - Root
+    private var notificationSummaryText: String {
+        if notificationAuthStatus == .denied { return "未授权" }
+        if !notificationsEnabled && !jobFailureNotifications { return "已关闭" }
+        if quietEnabled { return "免打扰 \(quietStart)–\(quietEnd)" }
+        return "已开启"
+    }
+
+    // MARK: - Root Hub (One-Screen Compact IA)
 
     private var rootView: some View {
         VStack(spacing: 0) {
@@ -95,17 +143,33 @@ struct SettingsView: View {
             })
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 16) {
+                    // 1. 外观（置顶）
+                    VStack(alignment: .leading, spacing: 8) {
+                        SectionTitle("外观")
+                        CCSegmentedControl(
+                            selection: Binding(
+                                get: { store.appearance },
+                                set: { store.setAppearance($0) }
+                            ),
+                            items: AppAppearance.allCases.map { ($0, $0.title) }
+                        )
+                        .accessibilityIdentifier("settings.appearance")
+                    }
+
+                    // 2. 服务器
                     CCFormSection(
                         "服务器",
                         footer: "客户端最低版本：\(GatewayCapabilities.minimumVersion) · 协议 \(GatewayCapabilities.requiredProtocol)"
                     ) {
                         CCFormRow(
-                            "网关版本",
+                            "Hermes 版本",
                             icon: nil,
                             value: store.gatewayCapabilities.version ?? "未提供",
                             chevron: false
                         )
+                        .accessibilityIdentifier("settings.hermesVersion")
+
                         CCFormRow(
                             "服务器",
                             icon: nil,
@@ -117,19 +181,30 @@ struct SettingsView: View {
                         .accessibilityIdentifier("settings.servers")
                     }
 
-                    CCFormSection("模型") {
+                    // 3. 对话与模型
+                    CCFormSection("对话与模型") {
                         CCFormRow(
                             "模型管理",
                             icon: nil,
-                            value: "\(store.models.count)",
-                            divider: false
+                            value: "\(store.models.count)"
                         ) {
                             route = .models
                         }
                         .accessibilityIdentifier("settings.models")
+
+                        CCFormRow(
+                            "对话设置",
+                            icon: nil,
+                            value: "保留 \(store.imageTurnBudget) 轮图片",
+                            divider: false
+                        ) {
+                            route = .conversation
+                        }
+                        .accessibilityIdentifier("settings.conversation")
                     }
 
-                    CCFormSection("服务器能力") {
+                    // 4. 功能
+                    CCFormSection("功能") {
                         CCFormRow(
                             "技能与工具",
                             icon: nil,
@@ -142,15 +217,12 @@ struct SettingsView: View {
                         CCFormRow(
                             "定时任务",
                             icon: nil,
-                            value: store.jobsLoaded ? "\(store.jobs.count)" : nil,
-                            divider: false
+                            value: store.jobsLoaded ? "\(store.jobs.count)" : nil
                         ) {
                             route = .routines
                         }
                         .accessibilityIdentifier("settings.routines")
-                    }
 
-                    CCFormSection("归档") {
                         CCFormRow(
                             "已归档的对话",
                             icon: nil,
@@ -159,13 +231,90 @@ struct SettingsView: View {
                         ) {
                             route = .archive
                         }
+                        .accessibilityIdentifier("settings.archive")
                     }
 
-                    CCFormSection("对话") {
+                    // 5. 本机
+                    CCFormSection("本机") {
+                        CCFormRow(
+                            "存储",
+                            icon: nil,
+                            value: mediaCacheSizeText
+                        ) {
+                            route = .storage
+                        }
+                        .accessibilityIdentifier("settings.storage")
+
+                        CCFormRow(
+                            "通知",
+                            icon: nil,
+                            value: notificationSummaryText
+                        ) {
+                            route = .notifications
+                        }
+                        .accessibilityIdentifier("settings.notifications")
+
+                        CCFormRow(
+                            "诊断与更新",
+                            icon: nil,
+                            value: updates.available != nil ? "有新版本" : nil,
+                            divider: false
+                        ) {
+                            route = .diagnostics
+                        }
+                        .accessibilityIdentifier("settings.diagnostics")
+                    }
+
+                    Text(appVersionText)
+                        .ccText(font: .cc.sm, color: .cc.mutedForeground.opacity(0.75))
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.top, 4)
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 14)
+                .padding(.bottom, 28)
+            }
+        }
+    }
+
+    // MARK: - Sub-page: 对话设置
+
+    private var conversationSubpage: some View {
+        VStack(spacing: 0) {
+            DarkHeader(title: "对话设置", leadingTitle: "返回", onLeading: {
+                route = .root
+            })
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    CCFormSection(
+                        "图片上下文",
+                        footer: "仅控制发送给模型的最近图片轮数，本地消息中的原图不会被删除。"
+                    ) {
                         imageBudgetRow
                     }
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 14)
+                .padding(.bottom, 28)
+            }
+        }
+    }
 
-                    CCFormSection("存储") {
+    // MARK: - Sub-page: 存储
+
+    private var storageSubpage: some View {
+        VStack(spacing: 0) {
+            DarkHeader(title: "存储", leadingTitle: "返回", onLeading: {
+                route = .root
+            })
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    CCFormSection(
+                        "本机缓存与草稿",
+                        footer: "清理缓存不会影响服务器会话与本地文字聊天记录。"
+                    ) {
                         CCFormRow(
                             "清理媒体缓存",
                             icon: nil,
@@ -206,52 +355,49 @@ struct SettingsView: View {
                         .opacity(store.drafts.isEmpty ? 0.5 : 1)
                         .accessibilityIdentifier("settings.storage.clearDrafts")
                     }
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 14)
+                .padding(.bottom, 28)
+            }
+        }
+        .task {
+            mediaCacheSizeText = MediaCache.shared.formattedSize()
+        }
+    }
 
+    // MARK: - Sub-page: 通知
+
+    private var notificationsSubpage: some View {
+        VStack(spacing: 0) {
+            DarkHeader(title: "通知", leadingTitle: "返回", onLeading: {
+                route = .root
+            })
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
                     notificationsSection
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 14)
+                .padding(.bottom, 28)
+            }
+        }
+        .task {
+            notificationAuthStatus = await LocalNotifications.authorizationStatus()
+        }
+    }
 
-                    CCFormSection("诊断与更新") {
-                        CCFormRow("导出诊断信息", icon: nil, subtitle: "最近 500 条脱敏事件") {
-                            ChunUIBridge.presentShareSheet(items: [Diagnostics.shared.export()])
-                        }
-                        .accessibilityIdentifier("settings.diagnostics.export")
+    // MARK: - Sub-page: 诊断与更新
 
-                        CCFormRow("分享异常退出诊断", icon: nil, subtitle: "MetricKit 本机记录") {
-                            ChunUIBridge.presentShareSheet(items: [CrashDiagnostics.export()])
-                        }
-                        .accessibilityIdentifier("settings.crash.export")
+    private var diagnosticsSubpage: some View {
+        VStack(spacing: 0) {
+            DarkHeader(title: "诊断与更新", leadingTitle: "返回", onLeading: {
+                route = .root
+            })
 
-                        CCFormRow("清空诊断日志", icon: nil, subtitle: "仅清除本机日志") {
-                            AppHelper.shared.showBottomAlert(
-                                title: "清空本机诊断日志？",
-                                message: "仅删除本机诊断记录，不影响对话与设置。",
-                                actions: [
-                                    CCAlertAction(title: "清空", role: .destructive) {
-                                        Diagnostics.shared.clear()
-                                        CCToastCenter.shared.show(.success, "已清空诊断日志")
-                                    }
-                                ]
-                            )
-                        }
-                        .accessibilityIdentifier("settings.diagnostics.clear")
-
-                        CCFormRow("导出完整备份", icon: nil, subtitle: "会话、设置和服务器信息，不含密钥") {
-                            do {
-                                let data = try store.exportBackupData()
-                                let url = FileManager.default.temporaryDirectory.appendingPathComponent("HermesPanel-Backup.json")
-                                try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-                                ChunUIBridge.presentShareSheet(items: [url])
-                            } catch {
-                                CCToastCenter.shared.show(.error, "备份导出失败：\(error.localizedDescription)")
-                            }
-                        }
-                        .accessibilityIdentifier("settings.backup.export")
-
-                        CCFormRow("导入备份", icon: nil, subtitle: "导入前自动备份现有数据", divider: false) {
-                            showBackupPicker = true
-                        }
-                        .accessibilityIdentifier("settings.backup.import")
-                    }
-
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
                     if let update = updates.available {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("发现新版本 Build \(update.build)")
@@ -274,49 +420,59 @@ struct SettingsView: View {
                         .accessibilityIdentifier("settings.update.available")
                     }
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        SectionTitle("外观")
-                        CCSegmentedControl(
-                            selection: Binding(
-                                get: { store.appearance },
-                                set: { store.setAppearance($0) }
-                            ),
-                            items: AppAppearance.allCases.map { ($0, $0.title) }
-                        )
+                    CCFormSection("诊断日志") {
+                        CCFormRow("导出诊断信息", icon: nil, subtitle: "最近 500 条脱敏事件") {
+                            ChunUIBridge.presentShareSheet(items: [Diagnostics.shared.export()])
+                        }
+                        .accessibilityIdentifier("settings.diagnostics.export")
+
+                        CCFormRow("分享异常退出诊断", icon: nil, subtitle: "MetricKit 本机记录") {
+                            ChunUIBridge.presentShareSheet(items: [CrashDiagnostics.export()])
+                        }
+                        .accessibilityIdentifier("settings.crash.export")
+
+                        CCFormRow("清空诊断日志", icon: nil, subtitle: "仅清除本机日志", divider: false) {
+                            AppHelper.shared.showBottomAlert(
+                                title: "清空本机诊断日志？",
+                                message: "仅删除本机诊断记录，不影响对话与设置。",
+                                actions: [
+                                    CCAlertAction(title: "清空", role: .destructive) {
+                                        Diagnostics.shared.clear()
+                                        CCToastCenter.shared.show(.success, "已清空诊断日志")
+                                    }
+                                ]
+                            )
+                        }
+                        .accessibilityIdentifier("settings.diagnostics.clear")
+                    }
+
+                    CCFormSection("数据备份") {
+                        CCFormRow("导出完整备份", icon: nil, subtitle: "会话、设置和服务器信息，不含密钥") {
+                            do {
+                                let data = try store.exportBackupData()
+                                let url = FileManager.default.temporaryDirectory.appendingPathComponent("HermesPanel-Backup.json")
+                                try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                                ChunUIBridge.presentShareSheet(items: [url])
+                            } catch {
+                                CCToastCenter.shared.show(.error, "备份导出失败：\(error.localizedDescription)")
+                            }
+                        }
+                        .accessibilityIdentifier("settings.backup.export")
+
+                        CCFormRow("导入备份", icon: nil, subtitle: "导入前自动备份现有数据", divider: false) {
+                            showBackupPicker = true
+                        }
+                        .accessibilityIdentifier("settings.backup.import")
                     }
 
                     Text(appVersionText)
                         .ccText(font: .cc.sm, color: .cc.mutedForeground.opacity(0.75))
                         .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.top, 8)
+                        .padding(.top, 4)
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 14)
                 .padding(.bottom, 28)
-            }
-        }
-        .fileImporter(isPresented: $showBackupPicker, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
-            guard case let .success(urls) = result, let url = urls.first else { return }
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            do {
-                let package = try DataTransfer.decodeBackup(Data(contentsOf: url))
-                AppHelper.shared.showBottomAlert(
-                    title: "导入备份？",
-                    message: "\(package.conversationCount) 个对话、\(package.servers.count) 台服务器。系统会先备份当前数据；备份不含访问密钥。",
-                    actions: [
-                        CCAlertAction(title: "导入并替换本机存档", role: .destructive) {
-                            do {
-                                let msg = try store.importBackupData(try DataTransfer.encode(package))
-                                CCToastCenter.shared.show(.success, msg)
-                            } catch {
-                                CCToastCenter.shared.show(.error, "备份导入失败：\(error.localizedDescription)")
-                            }
-                        }
-                    ]
-                )
-            } catch {
-                CCToastCenter.shared.show(.error, "无法导入备份：\(error.localizedDescription)")
             }
         }
     }

@@ -53,6 +53,10 @@ struct RootView: View {
                                            onForkServer: { session in
                                                Keyboard.dismiss()
                                                Task { await store.forkServerSession(sessionID: session.id) }
+                                           },
+                                           onOpenSettings: {
+                                               Keyboard.dismiss()
+                                               showSettings = true
                                            })
                         ChatView(drawerOpen: $drawerOpen,
                                  showSettings: $showSettings,
@@ -236,6 +240,11 @@ struct RootView: View {
                                    Keyboard.dismiss()
                                    drawerOpen = false
                                    Task { await store.forkServerSession(sessionID: session.id) }
+                               },
+                               onOpenSettings: {
+                                   Keyboard.dismiss()
+                                   drawerOpen = false
+                                   showSettings = true
                                })
                 .transition(.move(edge: .leading))
         }
