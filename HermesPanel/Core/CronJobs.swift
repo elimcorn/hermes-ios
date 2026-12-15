@@ -111,6 +111,10 @@ struct CronJob: Decodable, Identifiable, Hashable {
     }
 
     var title: String { name.isEmpty ? "未命名任务" : name }
+    /// Gateway `/api/jobs/{job_id}/runs` strictly validates 12-char lowercase hex IDs.
+    var isValidRunHistoryID: Bool {
+        id.count == 12 && id.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+    }
     var isPaused: Bool { !enabled || state == "paused" }
     var isRunning: Bool { state == "running" }
 
@@ -262,4 +266,191 @@ enum BeijingTime {
 
     static func short(_ date: Date) -> String { shortFormatter.string(from: date) }
     static func full(_ date: Date) -> String { fullFormatter.string(from: date) }
+}
+
+
+/// One historical execution of a scheduled job (`GET /api/jobs/{job_id}/runs`).
+struct CronRun: Decodable, Identifiable, Hashable {
+    var id: String
+    var jobID: String?
+    var status: String?
+    var claimedAt: String?
+    var startedAt: String?
+    var finishedAt: String?
+    var durationMS: Int?
+    var error: String?
+    var deliveryOutcome: String?
+    var outputPreview: String?
+    var hasOutput: Bool?
+    var output: String?
+    var outputTruncated: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case id, status, error, output
+        case jobID = "job_id"
+        case claimedAt = "claimed_at"
+        case startedAt = "started_at"
+        case finishedAt = "finished_at"
+        case durationMS = "duration_ms"
+        case deliveryOutcome = "delivery_outcome"
+        case outputPreview = "output_preview"
+        case hasOutput = "has_output"
+        case outputTruncated = "output_truncated"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
+        jobID = try? c.decodeIfPresent(String.self, forKey: .jobID)
+        status = try? c.decodeIfPresent(String.self, forKey: .status)
+        claimedAt = try? c.decodeIfPresent(String.self, forKey: .claimedAt)
+        startedAt = try? c.decodeIfPresent(String.self, forKey: .startedAt)
+        finishedAt = try? c.decodeIfPresent(String.self, forKey: .finishedAt)
+        if let ms = try? c.decode(Int.self, forKey: .durationMS) {
+            durationMS = ms
+        } else if let dbl = try? c.decode(Double.self, forKey: .durationMS) {
+            durationMS = Int(dbl.rounded())
+        } else if let str = try? c.decode(String.self, forKey: .durationMS),
+                  let dbl = Double(str.trimmingCharacters(in: .whitespaces)) {
+            durationMS = Int(dbl.rounded())
+        } else {
+            durationMS = nil
+        }
+        error = try? c.decodeIfPresent(String.self, forKey: .error)
+        deliveryOutcome = try? c.decodeIfPresent(String.self, forKey: .deliveryOutcome)
+        outputPreview = try? c.decodeIfPresent(String.self, forKey: .outputPreview)
+        hasOutput = try? c.decodeIfPresent(Bool.self, forKey: .hasOutput)
+        output = try? c.decodeIfPresent(String.self, forKey: .output)
+        outputTruncated = try? c.decodeIfPresent(Bool.self, forKey: .outputTruncated)
+    }
+
+    init(id: String, jobID: String? = nil, status: String? = nil,
+         claimedAt: String? = nil, startedAt: String? = nil, finishedAt: String? = nil,
+         durationMS: Int? = nil, error: String? = nil, deliveryOutcome: String? = nil,
+         outputPreview: String? = nil, hasOutput: Bool? = nil,
+         output: String? = nil, outputTruncated: Bool? = nil) {
+        self.id = id
+        self.jobID = jobID
+        self.status = status
+        self.claimedAt = claimedAt
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+        self.durationMS = durationMS
+        self.error = error
+        self.deliveryOutcome = deliveryOutcome
+        self.outputPreview = outputPreview
+        self.hasOutput = hasOutput
+        self.output = output
+        self.outputTruncated = outputTruncated
+    }
+
+    var normalizedStatus: String {
+        (status ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    var isRunning: Bool {
+        normalizedStatus == "claimed" || normalizedStatus == "running"
+    }
+
+    var isFailure: Bool {
+        switch normalizedStatus {
+        case "failed", "cancelled", "missed", "unknown": return true
+        default: return false
+        }
+    }
+
+    var statusTitle: String {
+        switch normalizedStatus {
+        case "completed": return "成功"
+        case "failed": return "失败"
+        case "running": return "运行中"
+        case "claimed": return "排队中"
+        case "cancelled": return "已取消"
+        case "missed": return "已错过"
+        default: return "未知"
+        }
+    }
+
+    var statusIcon: String {
+        switch normalizedStatus {
+        case "completed": return "checkmark.circle.fill"
+        case "failed": return "xmark.octagon.fill"
+        case "running": return "arrow.triangle.2.circlepath"
+        case "claimed": return "clock"
+        case "cancelled": return "minus.circle"
+        case "missed": return "exclamationmark.triangle"
+        default: return "questionmark.circle"
+        }
+    }
+
+    var primaryTimestampRaw: String? {
+        if let claimedAt, !claimedAt.isEmpty { return claimedAt }
+        if let startedAt, !startedAt.isEmpty { return startedAt }
+        return nil
+    }
+
+    var primaryTimeText: String {
+        Self.formatTimestamp(primaryTimestampRaw, full: false)
+    }
+
+    static func formatTimestamp(_ raw: String?, full: Bool) -> String {
+        guard let raw, !raw.isEmpty else { return "—" }
+        if let date = CronJobDate.parse(raw) {
+            return full ? BeijingTime.full(date) : BeijingTime.short(date)
+        }
+        return raw
+    }
+
+    /// Formats duration according to the R-05 spec.
+    static func formatDuration(ms: Int?) -> String {
+        guard let ms, ms >= 0 else { return "—" }
+        if ms < 1000 { return "不到 1 秒" }
+        let seconds = Double(ms) / 1000.0
+        if seconds < 60 {
+            return String(format: "%.1f 秒", seconds)
+        }
+        let totalSeconds = Int(seconds.rounded(.down))
+        if totalSeconds < 3600 {
+            let m = totalSeconds / 60
+            let s = totalSeconds % 60
+            return String(format: "%d 分 %02d 秒", m, s)
+        }
+        let h = totalSeconds / 3600
+        let m = (totalSeconds % 3600) / 60
+        return String(format: "%d 小时 %02d 分", h, m)
+    }
+
+    var durationText: String {
+        if isRunning, durationMS == nil { return "运行中" }
+        return Self.formatDuration(ms: durationMS)
+    }
+
+    func mergingDetail(_ detail: CronRun) -> CronRun {
+        var copy = self
+        copy.jobID = detail.jobID ?? copy.jobID
+        copy.status = detail.status ?? copy.status
+        copy.claimedAt = detail.claimedAt ?? copy.claimedAt
+        copy.startedAt = detail.startedAt ?? copy.startedAt
+        copy.finishedAt = detail.finishedAt ?? copy.finishedAt
+        copy.durationMS = detail.durationMS ?? copy.durationMS
+        copy.error = detail.error ?? copy.error
+        copy.deliveryOutcome = detail.deliveryOutcome ?? copy.deliveryOutcome
+        copy.outputPreview = detail.outputPreview ?? copy.outputPreview
+        copy.hasOutput = detail.hasOutput ?? copy.hasOutput
+        copy.output = detail.output ?? copy.output
+        copy.outputTruncated = detail.outputTruncated ?? copy.outputTruncated
+        return copy
+    }
+}
+
+struct JobRunsPage: Decodable {
+    var runs: [CronRun]
+    var hasMore: Bool?
+    var nextBefore: String?
+
+    enum CodingKeys: String, CodingKey {
+        case runs
+        case hasMore = "has_more"
+        case nextBefore = "next_before"
+    }
 }

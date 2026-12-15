@@ -352,6 +352,33 @@ final class HermesClient {
 
     /// Whether the gateway offers resumable runs. Anything unexpected (older gateway,
     /// proxy without `/v1/capabilities`) is a plain "no" so callers keep streaming.
+    /// Fetches `/v1/capabilities` once and returns all known feature flags plus
+    /// whether the gateway supports resumable runs. Missing fields default to false.
+    func fetchCapabilities(base: String, token: String) async -> (capabilities: GatewayCapabilities, supportsRuns: Bool) {
+        guard let url = Self.endpointURL(base: base, path: "/v1/capabilities") else {
+            return (GatewayCapabilities(), false)
+        }
+        do {
+            let (data, response) = try await session.data(for: request(url: url, token: token))
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let features = object["features"] as? [String: Any]
+            else { return (GatewayCapabilities(), false) }
+            let caps = GatewayCapabilities(
+                sessionResources: (features["session_resources"] as? Bool) == true,
+                jobsRuns: (features["jobs_runs"] as? Bool) == true,
+                skillsWrite: (features["skills_write"] as? Bool) == true,
+                toolsetsWrite: (features["toolsets_write"] as? Bool) == true,
+                runsMultimodal: (features["runs_multimodal"] as? Bool) == true
+            )
+            let runs = (features["run_submission"] as? Bool) == true
+                && (features["run_events_sse"] as? Bool) == true
+            return (caps, runs)
+        } catch {
+            return (GatewayCapabilities(), false)
+        }
+    }
+
     func supportsRuns(base: String, token: String) async -> Bool {
         guard let url = Self.endpointURL(base: base, path: "/v1/capabilities") else { return false }
         do {
@@ -647,6 +674,22 @@ final class HermesClient {
         return try decode(Page.self, from: data).data
     }
 
+    func setSkillEnabled(base: String, token: String, name: String, enabled: Bool) async throws -> CapabilityMutationResponse {
+        let escaped = Self.pathSegmentEscape(name)
+        guard let url = Self.endpointURL(base: base, path: "/v1/skills/\(escaped)") else { throw HermesError.badURL }
+        let body = try JSONSerialization.data(withJSONObject: ["enabled": enabled])
+        let data = try await sessionSend(request(url: url, token: token, method: "PATCH", body: body))
+        return try decode(CapabilityMutationResponse.self, from: data)
+    }
+
+    func setToolsetEnabled(base: String, token: String, name: String, enabled: Bool) async throws -> CapabilityMutationResponse {
+        let escaped = Self.pathSegmentEscape(name)
+        guard let url = Self.endpointURL(base: base, path: "/v1/toolsets/\(escaped)") else { throw HermesError.badURL }
+        let body = try JSONSerialization.data(withJSONObject: ["enabled": enabled])
+        let data = try await sessionSend(request(url: url, token: token, method: "PUT", body: body))
+        return try decode(CapabilityMutationResponse.self, from: data)
+    }
+
     // MARK: - Routines (`/api/jobs`)
 
     private struct JobsPage: Decodable { var jobs: [CronJob] }
@@ -712,8 +755,43 @@ final class HermesClient {
         return try decode(JobEnvelope.self, from: data).job
     }
 
+    private struct JobRunEnvelope: Decodable { var run: CronRun }
+
+    func listJobRuns(base: String, token: String, jobID: String, limit: Int = 20, before: String? = nil) async throws -> JobRunsPage {
+        var path = "/api/jobs/\(Self.pathSegmentEscape(jobID))/runs?limit=\(limit)"
+        if let before, !before.isEmpty {
+            let escapedBefore = Self.queryValueEscape(before)
+            path += "&before=\(escapedBefore)"
+        }
+        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
+        let data = try await sessionSend(request(url: url, token: token))
+        return try decode(JobRunsPage.self, from: data)
+    }
+
+    func getJobRun(base: String, token: String, jobID: String, runID: String) async throws -> CronRun {
+        let path = "/api/jobs/\(Self.pathSegmentEscape(jobID))/runs/\(Self.pathSegmentEscape(runID))"
+        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
+        let data = try await sessionSend(request(url: url, token: token))
+        return try decode(JobRunEnvelope.self, from: data).run
+    }
+
+    /// Strict single path-segment percent encoding: escapes `/`, `:`, `?`, `#`,
+    /// `%`, spaces and non-ASCII characters so skill/toolset names like
+    /// `owner:name/sub` never break URL routing.
+    static func pathSegmentEscape(_ value: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/:?#%")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
+    private static func queryValueEscape(_ value: String) -> String {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&=+?#")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
     private static func pathEscape(_ value: String) -> String {
-        value.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? value
+        pathSegmentEscape(value)
     }
 
     static func errorMessage(_ data: Data) -> String {

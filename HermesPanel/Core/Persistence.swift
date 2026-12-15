@@ -149,3 +149,75 @@ enum Persistence {
         }
     }
 }
+
+
+/// Fallback inbox record written when a background turn finishes for a non-active
+/// backend whose state file is corrupt/unreadable, so the result is never lost.
+struct PendingTurnResult: Codable, Equatable {
+    var conversationID: String
+    var messageID: String
+    var text: String?
+    var failure: String?
+    var model: String?
+    var promptTokens: Int?
+    var completionTokens: Int?
+    var isRun: Bool
+    var pending: Bool
+    var savedAt: Date = Date()
+}
+
+extension Persistence {
+    static func pendingResultsFile(for backendID: String) -> URL {
+        directory.appendingPathComponent("pending-results-\(backendID).json")
+    }
+
+    static func savePendingResult(_ item: PendingTurnResult, backendID: String) {
+        let url = pendingResultsFile(for: backendID)
+        var existing = loadPendingResults(backendID: backendID)
+        existing.removeAll { $0.conversationID == item.conversationID && $0.messageID == item.messageID }
+        existing.append(item)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(existing)
+            try data.write(to: url, options: .atomic)
+        } catch {}
+    }
+
+    static func loadPendingResults(backendID: String) -> [PendingTurnResult] {
+        let url = pendingResultsFile(for: backendID)
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return (try? decoder.decode([PendingTurnResult].self, from: data)) ?? []
+    }
+
+    static func clearPendingResults(backendID: String) {
+        try? FileManager.default.removeItem(at: pendingResultsFile(for: backendID))
+    }
+
+    private static var notifiedKeysFile: URL {
+        directory.appendingPathComponent("notified-runs.json")
+    }
+
+    static func loadNotifiedKeys() -> [String] {
+        guard let data = try? Data(contentsOf: notifiedKeysFile) else { return [] }
+        return (try? JSONDecoder().decode([String].self, from: data)) ?? []
+    }
+
+    static func recordNotifiedKey(_ key: String) -> Bool {
+        var keys = loadNotifiedKeys()
+        if keys.contains(key) { return false }
+        keys.append(key)
+        if keys.count > 50 {
+            keys = Array(keys.suffix(50))
+        }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(keys)
+            try data.write(to: notifiedKeysFile, options: .atomic)
+        } catch {}
+        return true
+    }
+}

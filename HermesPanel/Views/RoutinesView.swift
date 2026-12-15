@@ -56,6 +56,7 @@ struct RoutinesView: View {
     let onBack: () -> Void
 
     @State private var editor: JobDraft?
+    @State private var runsJob: CronJob?
     @State private var pendingDelete: CronJob?
     @State private var filter: JobFilter = .all
 
@@ -117,10 +118,15 @@ struct RoutinesView: View {
         }
         .background(Theme.bg)
         .task {
+            await store.probeRunsIfNeeded()
             await store.refreshJobs()
         }
         .sheet(item: $editor) { draft in
             JobEditorView(draft: draft)
+                .environmentObject(store)
+        }
+        .sheet(item: $runsJob) { job in
+            JobRunsView(job: job)
                 .environmentObject(store)
         }
         .confirmationDialog("删除这个定时任务？",
@@ -330,6 +336,15 @@ struct RoutinesView: View {
                     Task { await store.runJobNow(job) }
                 }
                 .disabled(busy)
+
+                if store.gatewayCapabilities.jobsRuns && job.isValidRunHistoryID {
+                    actionButton("记录") {
+                        runsJob = job
+                    }
+                    .disabled(busy)
+                    .accessibilityLabel("查看运行记录")
+                    .accessibilityIdentifier("jobruns.open.\(job.id)")
+                }
 
                 actionButton("编辑") {
                     editor = JobDraft(job: job)

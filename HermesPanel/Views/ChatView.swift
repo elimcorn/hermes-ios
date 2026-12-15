@@ -21,6 +21,7 @@ private final class DistanceBox {
 
 struct ChatView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.scenePhase) private var scenePhase
     @Binding var drawerOpen: Bool
     @Binding var showSettings: Bool
     /// Height of the whole screen's safe area, used to size the model picker
@@ -46,6 +47,7 @@ struct ChatView: View {
     @State private var editingMessage: ChatMessage?
     @State private var editDraft = ""
     @State private var sharePayload: SharePayload?
+    @StateObject private var voice = VoiceInputController()
     /// True while the list should follow new content. Only the user changes it:
     /// a growing message must not be mistaken for "scrolled up".
     @State private var isNearBottom = true
@@ -69,6 +71,10 @@ struct ChatView: View {
 
     private var canSend: Bool {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pending.isEmpty
+    }
+
+    private var attachmentsAllowed: Bool {
+        conversation?.serverSessionID == nil || store.gatewayCapabilities.runsMultimodal
     }
 
     /// Picker rows keep the user's order so the "顺延" priority stays visible.
@@ -137,7 +143,32 @@ struct ChatView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) { inputBar }
         .photosPicker(isPresented: $showPhotoPicker, selection: $photoItem, matching: .images)
         .onChange(of: photoItem) { _, item in loadPhoto(item) }
-        .onChange(of: conversation?.id) { _, _ in closeModelPicker() }
+        .onChange(of: conversation?.id) { _, _ in
+            closeModelPicker()
+            pending = []
+            voice.stopPreservingDraft()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                voice.stopPreservingDraft()
+            }
+        }
+        .onChange(of: voice.errorMessage) { _, message in
+            if let message, !message.isEmpty {
+                store.notice = message
+                voice.errorMessage = nil
+            }
+        }
+        .alert("需要语音与麦克风权限", isPresented: $voice.showPermissionAlert) {
+            Button("去设置") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(voice.permissionAlertMessage)
+        }
         .fileImporter(isPresented: $showFilePicker,
                       allowedContentTypes: [.data, .text, .image],
                       allowsMultipleSelection: true) { result in
@@ -562,6 +593,10 @@ struct ChatView: View {
         VStack(spacing: 8) {
             if !pending.isEmpty { pendingStrip }
 
+            if voice.isListening || voice.isFinalizing {
+                voiceStatusStrip
+            }
+
             if let conversation, isStreaming, store.hasActiveRun(conversation.id) {
                 HStack(spacing: 0) {
                     Button {
@@ -581,25 +616,39 @@ struct ChatView: View {
             }
 
             HStack(alignment: .bottom, spacing: 8) {
-                Menu {
-                    Button {
-                        showPhotoPicker = true
+                if attachmentsAllowed {
+                    Menu {
+                        Button {
+                            showPhotoPicker = true
+                        } label: {
+                            Label("照片", systemImage: "photo")
+                        }
+                        Button {
+                            showFilePicker = true
+                        } label: {
+                            Label("文件", systemImage: "folder")
+                        }
                     } label: {
-                        Label("照片", systemImage: "photo")
+                        Image(systemName: "plus")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .background(Circle().fill(Theme.accent))
                     }
+                    .accessibilityLabel("添加图片或文件")
+                } else {
                     Button {
-                        showFilePicker = true
+                        store.notice = "服务器会话暂不支持图片或文件，只能发送文字"
                     } label: {
-                        Label("文件", systemImage: "folder")
+                        Image(systemName: "plus")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .background(Circle().fill(Theme.accent.opacity(0.35)))
                     }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 40, height: 40)
-                        .background(Circle().fill(Theme.accent))
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("当前服务器会话暂不支持附件")
                 }
-                .accessibilityLabel("添加图片或文件")
 
                 TextField("消息", text: $draft, axis: .vertical)
                     .font(.system(size: 15))
@@ -650,6 +699,23 @@ struct ChatView: View {
                 .accessibilityIdentifier("model.pill")
                 .accessibilityLabel("当前模型 \(activeModel?.label ?? "未选择")")
 
+                Button {
+                    toggleVoiceInput()
+                } label: {
+                    Image(systemName: voice.isListening ? "stop.circle.fill" : "mic.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(voice.isListening ? .white : Theme.textPrimary)
+                        .frame(width: 36, height: 36)
+                        .background(
+                            Circle().fill(voice.isListening ? Theme.danger : Theme.inputBG)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(isStreaming || voice.isFinalizing)
+                .opacity(isStreaming || voice.isFinalizing ? 0.45 : 1)
+                .accessibilityLabel(voice.isListening ? "停止语音输入" : "语音输入")
+                .accessibilityIdentifier("voice.mic")
+
                 Button(action: sendOrStop) {
                     Image(systemName: isStreaming ? "stop.fill" : "arrow.up")
                         .font(.system(size: 16, weight: .bold))
@@ -659,7 +725,7 @@ struct ChatView: View {
                             Circle().fill(canSend || isStreaming ? Theme.accent : Theme.accent.opacity(0.35))
                         )
                 }
-                .disabled(!canSend && !isStreaming)
+                .disabled((!canSend && !isStreaming) || voice.isFinalizing)
                 .accessibilityLabel(isStreaming ? "停止" : "发送")
             }
         }
@@ -679,6 +745,28 @@ struct ChatView: View {
         }
     }
 
+    private var voiceStatusStrip: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(Theme.danger)
+                .frame(width: 8, height: 8)
+            Text(voice.isFinalizing ? "正在整理语音识别结果…" : "正在聆听…（最长 60 秒）")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.textPrimary)
+            Spacer(minLength: 4)
+            Button("取消") {
+                voice.cancel()
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(Theme.danger)
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("voice.cancel")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.inputBG))
+    }
+
     private var pendingStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
@@ -691,6 +779,15 @@ struct ChatView: View {
                             .font(.system(size: 11))
                             .foregroundStyle(Theme.textPrimary)
                             .lineLimit(1)
+                        if attachment.isTruncated == true {
+                            Text("已截断")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(Theme.warning)
+                        } else if let note = attachment.placeholderNote, !note.isEmpty {
+                            Text(note == "空文件" ? "空文件" : "仅文件名")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
                         Button {
                             pending.removeAll { $0.id == attachment.id }
                         } label: {
@@ -864,14 +961,38 @@ struct ChatView: View {
         modelQuery = ""
     }
 
+    private func toggleVoiceInput() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if voice.isListening {
+            Task { await voice.stopAndFinalize() }
+            return
+        }
+        closeModelPicker()
+        voice.start(initialDraft: draft) { updated in
+            draft = updated
+        }
+    }
+
     private func sendOrStop() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         if isStreaming {
             if let conversation { store.stopStreaming(conversation.id) }
             return
         }
+        if voice.isListening {
+            Task {
+                await voice.stopAndFinalize()
+                performSend()
+            }
+            return
+        }
+        performSend()
+    }
+
+    private func performSend() {
         isNearBottom = true
-        store.send(text: draft, attachments: pending)
+        let sent = store.send(text: draft, attachments: pending)
+        guard sent else { return }
         draft = ""
         pending = []
         closeModelPicker()
@@ -894,21 +1015,36 @@ struct ChatView: View {
 
     private func loadFiles(_ result: Result<[URL], Error>) {
         guard case let .success(urls) = result else { return }
+        var truncatedCount = 0
+        var placeholderCount = 0
+        var failedCount = 0
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
 
             let name = url.lastPathComponent
-            guard let data = try? Data(contentsOf: url) else { continue }
+            guard let data = try? Data(contentsOf: url) else {
+                failedCount += 1
+                continue
+            }
             let isImage = (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType?.conforms(to: .image) ?? false
 
             if isImage, let prepared = ImagePrep.prepare(data) {
                 pending.append(ChatAttachment(name: name, kind: .image, data: prepared))
                 warnIfOversized(prepared)
             } else {
-                let snippet = String(data: data.prefix(20_000), encoding: .utf8)
-                pending.append(ChatAttachment(name: name, kind: .file, data: nil, textBody: snippet))
+                let attachment = AttachmentPrep.classifyFile(name: name, data: data)
+                if attachment.isTruncated == true { truncatedCount += 1 }
+                if attachment.placeholderNote != nil { placeholderCount += 1 }
+                pending.append(attachment)
             }
+        }
+        var notes: [String] = []
+        if truncatedCount > 0 { notes.append("\(truncatedCount) 个文本文件超过 20,000 字已截断") }
+        if placeholderCount > 0 { notes.append("\(placeholderCount) 个文件不支持预览或为空，仅保留文件名") }
+        if failedCount > 0 { notes.append("\(failedCount) 个文件读取失败") }
+        if !notes.isEmpty {
+            store.notice = notes.joined(separator: "；")
         }
     }
 

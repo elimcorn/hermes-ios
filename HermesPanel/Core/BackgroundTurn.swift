@@ -2,16 +2,73 @@ import Foundation
 import UIKit
 import UserNotifications
 
-/// Runs a single non-streaming turn in a background `URLSession`.
+/// Structured metadata persisted inside `URLSessionTask.taskDescription` so a
+/// background turn survives app suspension/relaunch with full multi-server context.
+struct BackgroundJobMeta: Codable, Equatable {
+    var backendID: String?
+    var backendName: String?
+    var conversationID: String
+    var messageID: String
+    var model: String
+    var runID: String?
+    var kind: String?
+
+    enum CodingKeys: String, CodingKey {
+        case backendID = "backend_id"
+        case backendName = "backend_name"
+        case conversationID = "conversation_id"
+        case messageID = "message_id"
+        case model
+        case runID = "run_id"
+        case kind
+    }
+
+    func encodeTaskDescription() -> String? {
+        guard let data = try? JSONEncoder().encode(self) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    /// Decodes JSON metadata written by v1.21+ or falls back to the legacy
+    /// pipe-delimited format (`conversationID|messageID|model[|runID]`).
+    static func decodeTaskDescription(_ raw: String?) -> BackgroundJobMeta? {
+        guard let raw, !raw.isEmpty else { return nil }
+        if raw.first == "{", let data = raw.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(BackgroundJobMeta.self, from: data) {
+            return decoded
+        }
+        let parts = raw.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 3, !parts[0].isEmpty else { return nil }
+        let run = (parts.count >= 4 && !parts[3].isEmpty) ? parts[3] : nil
+        return BackgroundJobMeta(backendID: nil,
+                                 backendName: nil,
+                                 conversationID: parts[0],
+                                 messageID: parts[1],
+                                 model: parts[2],
+                                 runID: run,
+                                 kind: run != nil ? "run" : "upload")
+    }
+
+    func toUserInfo() -> [String: String] {
+        var info: [String: String] = [
+            "conversation": conversationID,
+            "message": messageID,
+            "model": model
+        ]
+        if let backendID, !backendID.isEmpty { info["backend_id"] = backendID }
+        if let backendName, !backendName.isEmpty { info["backend_name"] = backendName }
+        if let runID, !runID.isEmpty { info["run"] = runID }
+        if let kind, !kind.isEmpty { info["kind"] = kind }
+        return info
+    }
+}
+
+/// Runs a single non-streaming turn or watches a gateway run in a background `URLSession`.
 ///
 /// iOS suspends an app shortly after it leaves the foreground and a data task
 /// streaming SSE dies with it. Upload/download tasks in a background session are
 /// the one exception: the system keeps them running while the app is suspended,
 /// wakes the app to hand over the response, and even relaunches it after
-/// termination. That is how the answer is still there when the user comes back.
-///
-/// Streaming is not possible here — the turn is re-issued with `stream: false` and
-/// the finished text is appended to the conversation when the download completes.
+/// termination.
 final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessionDataDelegate {
     static let shared = BackgroundTurnRunner()
     static let sessionIdentifier = "com.example.hermespanel.turns"
@@ -19,14 +76,13 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessi
 
     private var session: URLSession?
     private var jobs: [Int: [String: String]] = [:]
+    /// Active `(backendID, runID)` keys currently watched by a background download task
+    /// so repeated `handOffToBackground` calls never spawn duplicate watchers.
+    private var activeWatchKeys: Set<String> = []
     /// A background *upload* task delivers its response body through the data
     /// delegate (spooled to disk, handed over in one chunk), never through
-    /// `didFinishDownloadingTo`. The bytes are collected here until the task
-    /// completes. Without this the answer was silently dropped: the task ended
-    /// with `error == nil` and nothing was ever appended to the conversation.
+    /// `didFinishDownloadingTo`.
     private var buffers: [Int: Data] = [:]
-    /// `submit` runs on the main actor while the delegate callbacks arrive on the
-    /// session's own queue; every job lookup goes through this lock.
     private let lock = NSLock()
     /// Set by the app delegate when iOS relaunches the app for background events.
     var completionHandler: (() -> Void)?
@@ -44,6 +100,10 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessi
         session = URLSession(configuration: config, delegate: self, delegateQueue: queue)
     }
 
+    private static func watchKey(backendID: String, runID: String) -> String {
+        "\(backendID)::\(runID)"
+    }
+
     /// Hands one turn to the system. Returns false when the body cannot be staged,
     /// in which case the caller keeps its normal foreground behaviour.
     @discardableResult
@@ -51,7 +111,9 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessi
                 body: Data,
                 conversationID: String,
                 messageID: String,
-                model: String) -> Bool {
+                model: String,
+                backendID: String = BackendStore.legacyID,
+                backendName: String = "") -> Bool {
         activate()
         guard let session else { return false }
         let file = FileManager.default.temporaryDirectory
@@ -64,35 +126,53 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessi
         var upload = request
         upload.httpBody = nil   // the file is the body for an upload task
         let task = session.uploadTask(with: upload, fromFile: file)
-        task.taskDescription = "\(conversationID)|\(messageID)|\(model)"
+        let meta = BackgroundJobMeta(backendID: backendID,
+                                     backendName: backendName,
+                                     conversationID: conversationID,
+                                     messageID: messageID,
+                                     model: model,
+                                     runID: nil,
+                                     kind: "upload")
+        task.taskDescription = meta.encodeTaskDescription() ?? "\(conversationID)|\(messageID)|\(model)"
         lock.lock()
-        jobs[task.taskIdentifier] = ["conversation": conversationID,
-                                     "message": messageID,
-                                     "model": model]
+        jobs[task.taskIdentifier] = meta.toUserInfo()
         lock.unlock()
         task.resume()
         return true
     }
 
     /// Follows a gateway run through its event stream from a background download
-    /// task. The stream closes once the run reaches a terminal state; iOS keeps
-    /// the download alive while the app is suspended and hands the whole body
-    /// over when it finishes.
+    /// task. Deduplicates by `(backendID, runID)` so the same run isn't watched twice.
     @discardableResult
     func watch(request: URLRequest,
                conversationID: String,
                messageID: String,
                model: String,
-               runID: String) -> Bool {
+               runID: String,
+               backendID: String = BackendStore.legacyID,
+               backendName: String = "") -> Bool {
         activate()
         guard let session else { return false }
-        let task = session.downloadTask(with: request)
-        task.taskDescription = "\(conversationID)|\(messageID)|\(model)|\(runID)"
+        let key = Self.watchKey(backendID: backendID, runID: runID)
         lock.lock()
-        jobs[task.taskIdentifier] = ["conversation": conversationID,
-                                     "message": messageID,
-                                     "model": model,
-                                     "run": runID]
+        if activeWatchKeys.contains(key) {
+            lock.unlock()
+            return false
+        }
+        activeWatchKeys.insert(key)
+        lock.unlock()
+
+        let task = session.downloadTask(with: request)
+        let meta = BackgroundJobMeta(backendID: backendID,
+                                     backendName: backendName,
+                                     conversationID: conversationID,
+                                     messageID: messageID,
+                                     model: model,
+                                     runID: runID,
+                                     kind: "run")
+        task.taskDescription = meta.encodeTaskDescription() ?? "\(conversationID)|\(messageID)|\(model)|\(runID)"
+        lock.lock()
+        jobs[task.taskIdentifier] = meta.toUserInfo()
         lock.unlock()
         task.resume()
         return true
@@ -110,8 +190,6 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessi
 
     // MARK: - URLSessionDataDelegate
 
-    /// Response body of the background upload task. iOS hands it over in one
-    /// chunk when the request is done; it is applied in `didCompleteWithError`.
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         lock.lock()
         buffers[dataTask.taskIdentifier, default: Data()].append(data)
@@ -120,15 +198,14 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessi
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error {
-            if (error as? URLError)?.code == .cancelled { return }
+            if (error as? URLError)?.code == .cancelled {
+                _ = takeJob(task)
+                return
+            }
             deliver(text: nil, failure: error.localizedDescription, info: takeJob(task))
             return
         }
-        // Download tasks deliver their body in `didFinishDownloadingTo`; this
-        // callback fires again afterwards with an empty buffer. Without the
-        // guard a finished run was reported a second time as "still running".
         if task is URLSessionDownloadTask { return }
-        // Upload tasks report success only here; the body sits in `buffers`.
         let data = takeBuffer(task)
         let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
         finish(data: data, status: status, info: takeJob(task))
@@ -148,17 +225,22 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessi
         var payload = info
         if let text { payload["text"] = text }
         if let failure { payload["failure"] = failure }
+        payload["notify"] = notify ? "1" : "0"
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: Self.finished, object: nil, userInfo: payload)
-            if notify { Self.notifyUser(text: text, failure: failure) }
         }
     }
 
     private func takeJob(_ task: URLSessionTask) -> [String: String] {
         lock.lock()
         let stored = jobs.removeValue(forKey: task.taskIdentifier)
+        let resolved = stored ?? Self.describe(task)
+        if let runID = resolved["run"], !runID.isEmpty {
+            let backendID = resolved["backend_id"] ?? BackendStore.legacyID
+            activeWatchKeys.remove(Self.watchKey(backendID: backendID, runID: runID))
+        }
         lock.unlock()
-        return stored ?? Self.describe(task)
+        return resolved
     }
 
     private func takeBuffer(_ task: URLSessionTask) -> Data {
@@ -182,11 +264,6 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessi
         }
     }
 
-    /// Turns a downloaded run event stream into the payload the app applies. The
-    /// terminal event is authoritative; deltas only fill in when its output is
-    /// missing. A body without a terminal event means the run was still going
-    /// when the stream closed: the run id stays on the message so the foreground
-    /// watcher reattaches, and no "completed" notification is posted.
     private func finishRun(data: Data, status: Int, info: [String: String]) {
         var info = info
         if status >= 400 {
@@ -238,11 +315,10 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessi
     }
 
     private static func describe(_ task: URLSessionTask) -> [String: String] {
-        let parts = (task.taskDescription ?? "").split(separator: "|").map(String.init)
-        guard parts.count >= 3 else { return [:] }
-        var info = ["conversation": parts[0], "message": parts[1], "model": parts[2]]
-        if parts.count >= 4, !parts[3].isEmpty { info["run"] = parts[3] }
-        return info
+        guard let meta = BackgroundJobMeta.decodeTaskDescription(task.taskDescription) else {
+            return [:]
+        }
+        return meta.toUserInfo()
     }
 
     private static func answer(from data: Data) -> String? {
@@ -268,20 +344,5 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessi
     /// already in the background, so requesting it at completion time is too late.
     func requestNotificationPermission() {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
-    }
-
-    private static func notifyUser(text: String?, failure: String?) {
-        let center = UNUserNotificationCenter.current()
-        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
-            guard granted else { return }
-            let content = UNMutableNotificationContent()
-            content.title = "Hermes"
-            content.body = failure.map { "回复失败：\($0)" } ?? "回复已完成"
-            content.sound = .default
-            let request = UNNotificationRequest(identifier: UUID().uuidString,
-                                                content: content,
-                                                trigger: nil)
-            center.add(request)
-        }
     }
 }

@@ -31,6 +31,7 @@ struct MessageBubble: View {
     /// nil = follow the default (open while running, collapsed once finished).
     @State private var expanded: Bool?
     @State private var confirmChoice: String?
+    @State private var previewAttachment: ChatAttachment?
     /// Measured height of the expanded step list, clamped so it scrolls inside a
     /// bounded window instead of stretching the bubble without limit.
     @State private var stepsHeight: CGFloat = 0
@@ -126,6 +127,9 @@ struct MessageBubble: View {
             }
         } message: {
             Text(confirmMessage)
+        }
+        .sheet(item: $previewAttachment) { item in
+            ImageAttachmentPreviewSheet(attachment: item)
         }
     }
 
@@ -490,12 +494,49 @@ struct MessageBubble: View {
     @ViewBuilder
     private var attachments: some View {
         ForEach(message.attachments) { attachment in
-            if attachment.kind == .image, let data = attachment.data, let image = UIImage(data: data) {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 168, height: 168)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            if attachment.kind == .image {
+                if let data = attachment.data, let image = UIImage(data: data) {
+                    Button {
+                        previewAttachment = attachment
+                    } label: {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 168, height: 168)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("查看图片 \(attachment.name)")
+                } else if let rawURL = attachment.remoteURL, let url = URL(string: rawURL) {
+                    Button {
+                        previewAttachment = attachment
+                    } label: {
+                        AsyncImage(url: url) { phase in
+                            switch phase {
+                            case let .success(img):
+                                img.resizable()
+                                    .scaledToFill()
+                                    .frame(width: 168, height: 168)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            case .empty:
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(Theme.stroke.opacity(0.08))
+                                    ProgressView()
+                                }
+                                .frame(width: 168, height: 168)
+                            case .failure:
+                                imageFallbackChip(attachment.name)
+                            @unknown default:
+                                imageFallbackChip(attachment.name)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("查看图片 \(attachment.name)")
+                } else {
+                    imageFallbackChip(attachment.name)
+                }
             } else {
                 HStack(spacing: 7) {
                     Image(systemName: "doc.fill")
@@ -505,6 +546,16 @@ struct MessageBubble: View {
                         .font(.system(size: 12.5))
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
+                    if let note = attachment.placeholderNote, !note.isEmpty {
+                        Text(note)
+                            .font(.system(size: 10))
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                    } else if attachment.isTruncated == true {
+                        Text("已截断")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Theme.warning)
+                    }
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 9)
@@ -515,6 +566,24 @@ struct MessageBubble: View {
                 )
             }
         }
+    }
+
+    private func imageFallbackChip(_ name: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "photo")
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.textSecondary)
+            Text("[图片] \(name)")
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(Theme.stroke.opacity(0.06))
+        )
     }
 
     static func timeText(_ date: Date) -> String {
@@ -558,5 +627,52 @@ struct TypingBubble: View {
         }
         .onAppear { animating = true }
         .accessibilityLabel("正在回复")
+    }
+}
+
+
+/// Full-screen preview sheet for local or remote image attachments.
+private struct ImageAttachmentPreviewSheet: View {
+    let attachment: ChatAttachment
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            DarkHeader(title: attachment.name.isEmpty ? "图片" : attachment.name,
+                       leadingTitle: "关闭",
+                       onLeading: { dismiss() })
+            ZStack {
+                Theme.bg.ignoresSafeArea()
+                if let data = attachment.data, let uiImage = UIImage(data: data) {
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .scaledToFit()
+                        .padding(12)
+                } else if let rawURL = attachment.remoteURL, let url = URL(string: rawURL) {
+                    AsyncImage(url: url) { phase in
+                        switch phase {
+                        case let .success(img):
+                            img.resizable()
+                                .scaledToFit()
+                                .padding(12)
+                        case .empty:
+                            ProgressView()
+                        case .failure:
+                            Text("图片加载失败")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Theme.textSecondary)
+                        @unknown default:
+                            EmptyView()
+                        }
+                    }
+                } else {
+                    Text("[图片]")
+                        .font(.system(size: 14))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(Theme.bg)
     }
 }

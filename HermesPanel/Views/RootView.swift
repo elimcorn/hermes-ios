@@ -87,6 +87,11 @@ struct RootView: View {
         .onChange(of: showSettings) { _, _ in
             Self.applyWindowAppearance(store.appearance)
         }
+        .onChange(of: store.notificationRouteNonce) { _, _ in
+            drawerOpen = false
+            showSettings = false
+            menu = nil
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 Self.applyWindowAppearance(store.appearance)

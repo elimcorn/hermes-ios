@@ -1,0 +1,4454 @@
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanel/App/HermesPanelApp.swift HermesPanel-1.21/HermesPanel/App/HermesPanelApp.swift
+--- HermesPanel-1.20/HermesPanel/App/HermesPanelApp.swift	2026-12-15 05:07:19.956426243 +0000
++++ HermesPanel-1.21/HermesPanel/App/HermesPanelApp.swift	2026-12-15 06:27:14.605588643 +0000
+@@ -1,12 +1,17 @@
+ import SwiftUI
+ import UIKit
++import UserNotifications
++
++/// Reconnects the background URLSession on relaunch and routes local notification
++/// taps (including cold launches) to `AppStore`.
++final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
++    /// Holds a notification tap payload when the user cold-launches the app from
++    /// a notification before `AppStore` finishes attaching its observer.
++    static var pendingNotificationRoute: [AnyHashable: Any]?
+ 
+-/// Only exists to reconnect the background URLSession: iOS calls
+-/// `handleEventsForBackgroundURLSession` when it relaunches the app to deliver a
+-/// finished background turn.
+-final class AppDelegate: NSObject, UIApplicationDelegate {
+     func application(_ application: UIApplication,
+                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
++        UNUserNotificationCenter.current().delegate = self
+         BackgroundTurnRunner.shared.activate()
+         BackgroundTurnRunner.shared.requestNotificationPermission()
+         return true
+@@ -18,6 +23,26 @@
+         BackgroundTurnRunner.shared.completionHandler = completionHandler
+         BackgroundTurnRunner.shared.activate()
+     }
++
++    // Foreground notifications are suppressed because the in-app UI already shows status.
++    func userNotificationCenter(_ center: UNUserNotificationCenter,
++                                willPresent notification: UNNotification,
++                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
++        completionHandler([])
++    }
++
++    func userNotificationCenter(_ center: UNUserNotificationCenter,
++                                didReceive response: UNNotificationResponse,
++                                withCompletionHandler completionHandler: @escaping () -> Void) {
++        let userInfo = response.notification.request.content.userInfo
++        DispatchQueue.main.async {
++            Self.pendingNotificationRoute = userInfo
++            NotificationCenter.default.post(name: LocalNotifications.routeRequested,
++                                            object: nil,
++                                            userInfo: userInfo)
++        }
++        completionHandler()
++    }
+ }
+ 
+ @main
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanel/Core/AppStore.swift HermesPanel-1.21/HermesPanel/Core/AppStore.swift
+--- HermesPanel-1.20/HermesPanel/Core/AppStore.swift	2026-12-15 05:08:23.914427194 +0000
++++ HermesPanel-1.21/HermesPanel/Core/AppStore.swift	2026-12-15 06:29:19.975590535 +0000
+@@ -55,9 +55,13 @@
+     }
+ 
+     private let client = HermesClient()
+-    /// Gateway resumable-run support, probed once per connection.
++    /// Gateway resumable-run support and feature flags, probed once per connection.
+     private var supportsRuns = false
+     private var runsProbed = false
++    @Published private(set) var gatewayCapabilities = GatewayCapabilities()
++    /// Incremented when a notification tap requests jumping to a specific backend/chat
++    /// so `RootView` closes any open drawer or sheet.
++    @Published private(set) var notificationRouteNonce: Int = 0
+     /// Server-side sessions (`/api/sessions`), shared with Telegram, CLI and desktop.
+     @Published private(set) var serverSessions: [ServerSession] = []
+     @Published private(set) var serverSessionsLoading = false
+@@ -90,6 +94,10 @@
+     }
+ 
+     private var turnObserver: NSObjectProtocol?
++    private var routeObserver: NSObjectProtocol?
++    private var inactivePollerTask: Task<Void, Never>?
++    private var inactiveBackendFailures: [String: Int] = [:]
++    private var inactiveBackendNextPoll: [String: Date] = [:]
+ 
+     init() {
+         turnObserver = NotificationCenter.default.addObserver(
+@@ -102,6 +110,17 @@
+                 self?.applyBackgroundTurn(info)
+             }
+         }
++        routeObserver = NotificationCenter.default.addObserver(
++            forName: LocalNotifications.routeRequested,
++            object: nil,
++            queue: .main
++        ) { [weak self] note in
++            let info = note.userInfo ?? [:]
++            Task { @MainActor [weak self] in
++                AppDelegate.pendingNotificationRoute = nil
++                self?.openFromNotification(userInfo: info)
++            }
++        }
+         if Self.isDemoMode {
+             loadDemo()
+             return
+@@ -116,6 +135,11 @@
+             }
+             Task { await probeRunsIfNeeded() }
+             resumePendingRuns()
++            startInactiveBackendPoller()
++        }
++        if let pendingRoute = AppDelegate.pendingNotificationRoute {
++            AppDelegate.pendingNotificationRoute = nil
++            openFromNotification(userInfo: pendingRoute)
+         }
+     }
+ 
+@@ -193,11 +217,16 @@
+             hasToken = true
+             recordActiveBackend(url: address)
+             supportsRuns = false
++            gatewayCapabilities = GatewayCapabilities()
+             supportsServerSessions = false
+             serverSessions = []
+             serverSessionsError = nil
+             skills = []
+             toolsets = []
++            skillBusy.removeAll()
++            toolsetBusy.removeAll()
++            toolsetsPendingRestart.removeAll()
++            toolsetRestartBannerVisible = false
+             capabilitiesLoaded = false
+             capabilitiesError = nil
+             runsProbed = false
+@@ -439,9 +468,10 @@
+ 
+     // MARK: - Chat
+ 
+-    func send(text: String, attachments: [ChatAttachment] = []) {
++    @discardableResult
++    func send(text: String, attachments: [ChatAttachment] = []) -> Bool {
+         guard let conversationID = selectedID,
+-              let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
++              let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return false }
+ 
+         // A stalled turn must never swallow the next message: cancel it and start over.
+         if streaming.contains(conversationID) {
+@@ -449,13 +479,13 @@
+         }
+ 
+         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+-        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
++        guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
+ 
+-        // `/v1/runs` with a `session_id` only carries text; images and files stay
+-        // a local-conversation feature for now.
+-        if conversations[index].serverSessionID != nil, !attachments.isEmpty {
+-            notice = "服务器会话暂不支持附加图片或文件，请直接发送文字"
+-            return
++        // `/v1/runs` with a `session_id` only carries text unless `runs_multimodal`
++        // is explicitly advertised by `/v1/capabilities`.
++        if conversations[index].serverSessionID != nil, !attachments.isEmpty, !gatewayCapabilities.runsMultimodal {
++            notice = "服务器会话暂不支持图片或文件，只能发送文字"
++            return false
+         }
+ 
+         lastError = nil
+@@ -467,6 +497,7 @@
+         conversations[index].updatedAt = Date()
+ 
+         startStream(conversationID: conversationID)
++        return true
+     }
+ 
+     /// Re-send the last user message after a transport failure. The pending agent
+@@ -775,13 +806,15 @@
+         return (input, rows)
+     }
+ 
+-    private func probeRunsIfNeeded() async {
+-        if runsProbed { return }
++    func probeRunsIfNeeded(force: Bool = false) async {
++        if runsProbed && !force { return }
+         runsProbed = true
+         guard !serverURL.isEmpty,
+               let token = Keychain.value(account: serverTokenAccount) else { return }
+-        supportsRuns = await client.supportsRuns(base: serverURL, token: token)
+-        supportsServerSessions = await client.supportsSessions(base: serverURL, token: token)
++        let result = await client.fetchCapabilities(base: serverURL, token: token)
++        gatewayCapabilities = result.capabilities
++        supportsRuns = result.supportsRuns
++        supportsServerSessions = result.capabilities.sessionResources
+     }
+ 
+     private func runTurn(candidate: (entry: ModelEntry, endpoint: ChatEndpoint),
+@@ -1119,7 +1152,14 @@
+         persist()
+         let command = request.command.trimmingCharacters(in: .whitespacesAndNewlines)
+         let body = command.isEmpty ? "有操作等待你的授权" : "等待授权：\(String(command.prefix(90)))"
+-        LocalNotifications.post(title: "Hermes 需要授权", body: body, identifier: "approval-\(request.id)")
++        postTurnNotification(backendID: activeBackendID,
++                             backendName: activeBackend?.name,
++                             conversationID: conversationID,
++                             messageID: messageID,
++                             runID: conversations[conversationIndex].messages[messageIndex].runID,
++                             body: body,
++                             approval: true,
++                             approvalID: request.id)
+     }
+ 
+     /// Clears the pending approval. With a request id, only that exact request is
+@@ -1374,6 +1414,7 @@
+     func handleScenePhase(_ phase: ScenePhase) {
+         switch phase {
+         case .background:
++            stopInactiveBackendPoller()
+             handOffToBackground()
+             beginBackgroundWork()
+         case .active:
+@@ -1381,31 +1422,104 @@
+             resumePendingRuns()
+             resumeInterruptedTurns()
+             refreshPendingApprovals()
++            startInactiveBackendPoller()
+         default:
+             break
+         }
+     }
+ 
+-    /// iOS suspends the process a few seconds after it leaves the foreground, and a
+-    /// streaming data task dies with it. When a turn has produced nothing yet, retry
+-    /// it as a background upload task: the system keeps that running while suspended
+-    /// and wakes the app with the finished answer, so leaving the app no longer
+-    /// truncates the answer. Partial answers are left alone rather than regenerated.
++    private func backendDisplayName(for backendID: String) -> String {
++        if let name = backends.first(where: { $0.id == backendID })?.name, !name.isEmpty {
++            return name
++        }
++        if backendID == activeBackendID, !serverURL.isEmpty {
++            return BackendStore.defaultName(for: serverURL)
++        }
++        return "Hermes"
++    }
++
++    private func postTurnNotification(backendID: String,
++                                      backendName: String?,
++                                      conversationID: String,
++                                      messageID: String,
++                                      runID: String?,
++                                      body: String,
++                                      approval: Bool = false,
++                                      approvalID: String? = nil) {
++        let key: String
++        if approval {
++            key = "approval:\(backendID):\(approvalID ?? messageID)"
++        } else {
++            key = "done:\(backendID):\(runID ?? messageID)"
++        }
++        guard Persistence.recordNotifiedKey(key) else { return }
++        let resolvedName = (backendName?.isEmpty == false) ? backendName! : backendDisplayName(for: backendID)
++        let title = LocalNotifications.title(serverName: resolvedName, approval: approval)
++        var userInfo: [AnyHashable: Any] = [
++            "backend_id": backendID,
++            "conversation_id": conversationID,
++            "message_id": messageID
++        ]
++        if let runID, !runID.isEmpty { userInfo["run_id"] = runID }
++        LocalNotifications.post(title: title, body: body, identifier: key, userInfo: userInfo)
++    }
++
++    /// Routes a tapped local notification to the matching server and conversation,
++    /// unarchiving the chat if needed and signalling `RootView` to dismiss overlays.
++    func openFromNotification(userInfo: [AnyHashable: Any]) {
++        let backendID = userInfo["backend_id"] as? String
++        let conversationID = userInfo["conversation_id"] as? String
++        let messageID = userInfo["message_id"] as? String
++        openFromNotification(backendID: backendID, conversationID: conversationID, messageID: messageID)
++    }
++
++    func openFromNotification(backendID: String?, conversationID: String?, messageID: String?) {
++        if let backendID, !backendID.isEmpty, backendID != activeBackendID {
++            guard backends.contains(where: { $0.id == backendID }) else {
++                notice = "通知对应的服务器已被移除"
++                return
++            }
++            switchBackend(backendID)
++        }
++        if let conversationID, !conversationID.isEmpty {
++            if let idx = conversations.firstIndex(where: { $0.id == conversationID }) {
++                if conversations[idx].archived {
++                    conversations[idx].archived = false
++                    persist()
++                }
++                selectedID = conversationID
++            } else {
++                notice = "通知对应的对话已不存在"
++            }
++        }
++        _ = messageID
++        notificationRouteNonce &+= 1
++    }
++
++    /// Hands running turns across the active and inactive servers to background
++    /// URLSession tasks (capped at 2 per server, 6 globally).
+     private func handOffToBackground() {
+         guard !Self.isDemoMode else { return }
++        let activeName = backendDisplayName(for: activeBackendID)
++        var globalWatched = 0
++        var activeWatched = 0
++
+         for id in streaming {
+             guard let index = conversations.firstIndex(where: { $0.id == id }) else { continue }
+-            // A gateway run keeps going without the app. Follow it from a background
+-            // download task instead: iOS wakes us with the finished stream.
+             if let pending = conversations[index].messages.last(where: { $0.role == .assistant && $0.runID != nil }),
+                let runID = pending.runID,
++               activeWatched < 2, globalWatched < 6,
+                let token = Keychain.value(account: serverTokenAccount),
+                let request = client.runWatchRequest(base: serverURL, token: token, runID: runID),
+                BackgroundTurnRunner.shared.watch(request: request,
+                                                  conversationID: id,
+                                                  messageID: pending.id,
+                                                  model: model(for: conversations[index])?.model ?? "",
+-                                                 runID: runID) {
++                                                 runID: runID,
++                                                 backendID: activeBackendID,
++                                                 backendName: activeName) {
++                activeWatched += 1
++                globalWatched += 1
+                 notice = "已转到后台继续生成，完成后会通知"
+                 continue
+             }
+@@ -1420,25 +1534,232 @@
+                                                      body: built.body,
+                                                      conversationID: id,
+                                                      messageID: "",
+-                                                     model: entry.model)
++                                                     model: entry.model,
++                                                     backendID: activeBackendID,
++                                                     backendName: activeName)
+             else { continue }
+             cancelStream(id)
+             notice = "已转到后台继续生成，完成后会通知"
+         }
++
++        // Also register background watches for pending runs on inactive servers.
++        for backend in backends where backend.id != activeBackendID {
++            guard globalWatched < 6 else { break }
++            guard !backend.url.isEmpty,
++                  let token = Keychain.value(account: BackendStore.tokenAccount(for: backend.id)),
++                  let state = try? Persistence.load(backendID: backend.id) else { continue }
++            var perServer = 0
++            for conversation in state.conversations {
++                guard perServer < 2, globalWatched < 6 else { break }
++                guard let pending = conversation.messages.last(where: { $0.role == .assistant && $0.runID != nil }),
++                      let runID = pending.runID,
++                      let request = client.runWatchRequest(base: backend.url, token: token, runID: runID) else { continue }
++                if BackgroundTurnRunner.shared.watch(request: request,
++                                                     conversationID: conversation.id,
++                                                     messageID: pending.id,
++                                                     model: pending.servedModel ?? "",
++                                                     runID: runID,
++                                                     backendID: backend.id,
++                                                     backendName: backend.name) {
++                    perServer += 1
++                    globalWatched += 1
++                }
++            }
++        }
++    }
++
++    /// Bounded foreground poller for inactive servers: checks pending runs every 15s
++    /// (backing off to 60s after 3 consecutive failures), max 2 runs per server and
++    /// max 3 concurrent requests globally.
++    private func startInactiveBackendPoller() {
++        guard !Self.isDemoMode, backends.count > 1 else {
++            stopInactiveBackendPoller()
++            return
++        }
++        guard inactivePollerTask == nil else { return }
++        inactivePollerTask = Task { [weak self] in
++            while !Task.isCancelled {
++                try? await Task.sleep(nanoseconds: 15_000_000_000)
++                guard !Task.isCancelled, let self else { break }
++                await self.pollInactiveBackendsOnce()
++            }
++        }
+     }
+ 
+-    /// Called when a background upload finishes, possibly after the app was relaunched.
++    private func stopInactiveBackendPoller() {
++        inactivePollerTask?.cancel()
++        inactivePollerTask = nil
++    }
++
++    private func pollInactiveBackendsOnce() async {
++        let now = Date()
++        let inactive = backends.filter { $0.id != activeBackendID }
++        guard !inactive.isEmpty else { return }
++
++        struct Target {
++            let backend: Backend
++            let token: String
++            let conversationID: String
++            let messageID: String
++            let runID: String
++        }
++
++        var targets: [Target] = []
++        for backend in inactive {
++            if let nextAllowed = inactiveBackendNextPoll[backend.id], now < nextAllowed { continue }
++            guard !backend.url.isEmpty,
++                  let token = Keychain.value(account: BackendStore.tokenAccount(for: backend.id)),
++                  let state = try? Persistence.load(backendID: backend.id) else { continue }
++            var added = 0
++            for conversation in state.conversations {
++                guard added < 2 else { break }
++                guard let pending = conversation.messages.last(where: { $0.role == .assistant && $0.runID != nil }),
++                      let runID = pending.runID else { continue }
++                targets.append(Target(backend: backend,
++                                      token: token,
++                                      conversationID: conversation.id,
++                                      messageID: pending.id,
++                                      runID: runID))
++                added += 1
++            }
++        }
++        guard !targets.isEmpty else { return }
++
++        let client = self.client
++        var index = 0
++        await withTaskGroup(of: (Target, Result<RunStatus, Error>).self) { group in
++            let maxConcurrent = min(3, targets.count)
++            for _ in 0..<maxConcurrent {
++                let target = targets[index]
++                index += 1
++                group.addTask {
++                    do {
++                        let status = try await client.runStatus(base: target.backend.url,
++                                                                token: target.token,
++                                                                runID: target.runID)
++                        return (target, .success(status))
++                    } catch {
++                        return (target, .failure(error))
++                    }
++                }
++            }
++            for await (target, result) in group {
++                switch result {
++                case let .success(status):
++                    inactiveBackendFailures[target.backend.id] = 0
++                    inactiveBackendNextPoll[target.backend.id] = nil
++                    handleInactivePollStatus(target: target.backend,
++                                             conversationID: target.conversationID,
++                                             messageID: target.messageID,
++                                             runID: target.runID,
++                                             status: status)
++                case .failure:
++                    let count = (inactiveBackendFailures[target.backend.id] ?? 0) + 1
++                    inactiveBackendFailures[target.backend.id] = count
++                    if count >= 3 {
++                        inactiveBackendNextPoll[target.backend.id] = Date().addingTimeInterval(60)
++                    }
++                }
++                if index < targets.count {
++                    let next = targets[index]
++                    index += 1
++                    group.addTask {
++                        do {
++                            let status = try await client.runStatus(base: next.backend.url,
++                                                                    token: next.token,
++                                                                    runID: next.runID)
++                            return (next, .success(status))
++                        } catch {
++                            return (next, .failure(error))
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    private func handleInactivePollStatus(target backend: Backend,
++                                          conversationID: String,
++                                          messageID: String,
++                                          runID: String,
++                                          status: RunStatus) {
++        // Race guard: if the user switched to this backend while polling, let active watcher handle it.
++        guard backend.id != activeBackendID else { return }
++        if status.terminal {
++            var info: [AnyHashable: Any] = [
++                "backend_id": backend.id,
++                "backend_name": backend.name,
++                "conversation": conversationID,
++                "message": messageID,
++                "run": runID,
++                "notify": "1"
++            ]
++            if let output = status.output, !output.isEmpty { info["text"] = output }
++            if let model = status.runtime?.model, !model.isEmpty { info["model"] = model }
++            if let usage = status.usage {
++                info["prompt"] = String(usage.prompt)
++                info["completion"] = String(usage.completion)
++            }
++            switch status.status {
++            case "completed": break
++            case "cancelled": info["failure"] = "已停止"
++            case "interrupted": info["failure"] = status.error ?? "网关重启，运行已中断"
++            default: info["failure"] = status.error ?? "运行失败"
++            }
++            applyBackgroundTurnToInactiveBackend(backendID: backend.id, backendName: backend.name, info: info)
++            if UIApplication.shared.applicationState == .active {
++                let shortName = LocalNotifications.truncatedServerName(backend.name)
++                notice = info["failure"] != nil ? "「\(shortName)」有任务失败" : "「\(shortName)」有回复已完成"
++            }
++        } else if let approval = status.approval {
++            if var state = try? Persistence.load(backendID: backend.id),
++               let cIdx = state.conversations.firstIndex(where: { $0.id == conversationID }),
++               let mIdx = state.conversations[cIdx].messages.firstIndex(where: { $0.id == messageID }),
++               state.conversations[cIdx].messages[mIdx].approval != approval {
++                state.conversations[cIdx].messages[mIdx].approval = approval
++                try? Persistence.save(state, backendID: backend.id)
++                let cmd = approval.command.trimmingCharacters(in: .whitespacesAndNewlines)
++                let body = cmd.isEmpty ? "有操作等待你的授权" : "等待授权：\(String(cmd.prefix(90)))"
++                postTurnNotification(backendID: backend.id,
++                                     backendName: backend.name,
++                                     conversationID: conversationID,
++                                     messageID: messageID,
++                                     runID: runID,
++                                     body: body,
++                                     approval: true,
++                                     approvalID: approval.id)
++                if UIApplication.shared.applicationState == .active {
++                    let shortName = LocalNotifications.truncatedServerName(backend.name)
++                    notice = "「\(shortName)」有操作等待授权"
++                }
++            }
++        }
++    }
++
++    /// Called when a background upload or run download finishes, possibly after app
++    /// relaunch or for a non-active server.
+     private func applyBackgroundTurn(_ info: [AnyHashable: Any]) {
+-        guard let conversationID = info["conversation"] as? String,
+-              let index = conversations.firstIndex(where: { $0.id == conversationID })
+-        else { return }
++        guard let conversationID = info["conversation"] as? String else { return }
++        let rawBackendID = (info["backend_id"] as? String) ?? ""
++        let targetBackendID = rawBackendID.isEmpty ? activeBackendID : rawBackendID
++        let rawBackendName = (info["backend_name"] as? String) ?? ""
++        let targetBackendName = rawBackendName.isEmpty ? backendDisplayName(for: targetBackendID) : rawBackendName
++
++        if targetBackendID != activeBackendID {
++            applyBackgroundTurnToInactiveBackend(backendID: targetBackendID,
++                                                 backendName: targetBackendName,
++                                                 info: info)
++            return
++        }
++
++        guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+         let text = (info["text"] as? String) ?? ""
+         let failure = info["failure"] as? String
+         let messageID = (info["message"] as? String) ?? ""
+-        // A followed run carries its run id: the answer belongs to the existing
+-        // message, not to a new bubble. If the message is gone (stopped) or the
+-        // run was already closed locally, drop the late delivery.
+-        if info["run"] != nil {
++        let runID = info["run"] as? String
++        let shouldNotify = (info["notify"] as? String) != "0"
++
++        if runID != nil {
+             commitStreamingText(conversationID: conversationID, messageID: messageID)
+             guard let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == messageID }),
+                   conversations[index].messages[messageIndex].runID != nil else { return }
+@@ -1472,6 +1793,16 @@
+                     tasks[conversationID]?.cancel()
+                     tasks[conversationID] = nil
+                 }
++                if shouldNotify {
++                    let body = failure.map { "回复失败：\($0)" }
++                        ?? Self.notificationPreview(conversations[index].messages[messageIndex].text)
++                    postTurnNotification(backendID: targetBackendID,
++                                         backendName: targetBackendName,
++                                         conversationID: conversationID,
++                                         messageID: messageID,
++                                         runID: runID,
++                                         body: body)
++                }
+             }
+             conversations[index].updatedAt = Date()
+             persist()
+@@ -1488,6 +1819,113 @@
+         conversations[index].messages.append(message)
+         conversations[index].updatedAt = Date()
+         persist()
++        if shouldNotify {
++            let body = failure.map { "回复失败：\($0)" } ?? Self.notificationPreview(text)
++            postTurnNotification(backendID: targetBackendID,
++                                 backendName: targetBackendName,
++                                 conversationID: conversationID,
++                                 messageID: message.id,
++                                 runID: nil,
++                                 body: body)
++        }
++    }
++
++    private func applyBackgroundTurnToInactiveBackend(backendID: String,
++                                                      backendName: String,
++                                                      info: [AnyHashable: Any]) {
++        guard let conversationID = info["conversation"] as? String else { return }
++        let text = (info["text"] as? String) ?? ""
++        let failure = info["failure"] as? String
++        let messageID = (info["message"] as? String) ?? ""
++        let runID = info["run"] as? String
++        let pending = (info["pending"] as? String) == "1"
++        let shouldNotify = (info["notify"] as? String) != "0"
++        let prompt = Int((info["prompt"] as? String) ?? "")
++        let completion = Int((info["completion"] as? String) ?? "")
++        let model = info["model"] as? String
++
++        let item = PendingTurnResult(conversationID: conversationID,
++                                     messageID: messageID,
++                                     text: text.isEmpty ? nil : text,
++                                     failure: failure,
++                                     model: model,
++                                     promptTokens: prompt,
++                                     completionTokens: completion,
++                                     isRun: runID != nil,
++                                     pending: pending)
++
++        var wroteDisk = false
++        if var state = try? Persistence.load(backendID: backendID) {
++            if Self.applyPendingResult(item, to: &state.conversations) {
++                if (try? Persistence.save(state, backendID: backendID)) != nil {
++                    wroteDisk = true
++                }
++            } else {
++                // Conversation or run no longer exists on disk; treat as handled.
++                wroteDisk = true
++            }
++        }
++        if !wroteDisk {
++            Persistence.savePendingResult(item, backendID: backendID)
++        }
++
++        if shouldNotify && !pending {
++            let body = failure.map { "回复失败：\($0)" } ?? Self.notificationPreview(text)
++            postTurnNotification(backendID: backendID,
++                                 backendName: backendName,
++                                 conversationID: conversationID,
++                                 messageID: messageID,
++                                 runID: runID,
++                                 body: body)
++        }
++    }
++
++    private static func notificationPreview(_ text: String) -> String {
++        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
++        return trimmed.isEmpty ? "回复已完成" : String(trimmed.prefix(140))
++    }
++
++    @discardableResult
++    private static func applyPendingResult(_ item: PendingTurnResult,
++                                           to conversations: inout [Conversation]) -> Bool {
++        guard let cIdx = conversations.firstIndex(where: { $0.id == item.conversationID }) else { return false }
++        if item.isRun {
++            guard let mIdx = conversations[cIdx].messages.firstIndex(where: { $0.id == item.messageID }),
++                  conversations[cIdx].messages[mIdx].runID != nil else { return false }
++            if let text = item.text, !text.isEmpty {
++                conversations[cIdx].messages[mIdx].text = text
++            }
++            if let model = item.model, !model.isEmpty {
++                conversations[cIdx].messages[mIdx].servedModel = model
++            }
++            if let p = item.promptTokens, let c = item.completionTokens {
++                conversations[cIdx].promptTokens = p
++                conversations[cIdx].completionTokens = c
++            }
++            if !item.pending {
++                conversations[cIdx].messages[mIdx].runID = nil
++                conversations[cIdx].messages[mIdx].approval = nil
++                if let failure = item.failure {
++                    conversations[cIdx].messages[mIdx].failed = true
++                    conversations[cIdx].messages[mIdx].failureReason = failure
++                } else if conversations[cIdx].messages[mIdx].text.isEmpty {
++                    conversations[cIdx].messages[mIdx].failed = true
++                    conversations[cIdx].messages[mIdx].failureReason = "模型没有返回内容"
++                }
++            }
++            conversations[cIdx].updatedAt = Date()
++            return true
++        }
++        guard (item.text?.isEmpty == false) || item.failure != nil else { return false }
++        var msg = ChatMessage(role: .assistant, text: item.text ?? "")
++        msg.servedModel = item.model
++        if let failure = item.failure {
++            msg.failed = true
++            msg.failureReason = failure
++        }
++        conversations[cIdx].messages.append(msg)
++        conversations[cIdx].updatedAt = Date()
++        return true
+     }
+ 
+     /// iOS suspends sockets in the background; ask for the extra ~30s so short
+@@ -1640,18 +2078,18 @@
+         persist()
+ 
+         // If the user left the app while a turn was running, tell them it ended.
+-        let chatTitle = conversations[conversationIndex].title
++        let body: String
+         if let failure {
+-            LocalNotifications.post(title: "Hermes · \(chatTitle)",
+-                                    body: "生成失败：\(failure)",
+-                                    identifier: "done-\(messageID)")
++            body = "生成失败：\(failure)"
+         } else {
+-            let preview = text.trimmingCharacters(in: .whitespacesAndNewlines)
+-            let body = preview.isEmpty ? "已回复" : String(preview.prefix(140))
+-            LocalNotifications.post(title: "Hermes · \(chatTitle)",
+-                                    body: body,
+-                                    identifier: "done-\(messageID)")
++            body = Self.notificationPreview(text)
+         }
++        postTurnNotification(backendID: activeBackendID,
++                             backendName: activeBackend?.name,
++                             conversationID: conversationID,
++                             messageID: messageID,
++                             runID: nil,
++                             body: body)
+     }
+ 
+     private func endpoint(for entry: ModelEntry, conversation: Conversation) -> ChatEndpoint? {
+@@ -1720,9 +2158,12 @@
+             for attachment in message.attachments where attachment.kind == .file {
+                 if !includeAttachments {
+                     text += "\n\n[文件 \(attachment.name)（续写不重发）]"
++                } else if let note = attachment.placeholderNote, !note.isEmpty {
++                    text += "\n\n[文件 \(attachment.name)（\(note)）]"
+                 } else if let body = attachment.textBody, !body.isEmpty {
+                     if keepFileBody.contains(message.id) {
+-                        text += "\n\n[文件 \(attachment.name)]\n\(body)"
++                        let tag = (attachment.isTruncated == true) ? "（已截断）" : ""
++                        text += "\n\n[文件 \(attachment.name)\(tag)]\n\(body)"
+                     } else {
+                         text += "\n\n[文件 \(attachment.name)]（内容已省略）"
+                     }
+@@ -1764,6 +2205,10 @@
+     @Published private(set) var capabilitiesLoading = false
+     @Published private(set) var capabilitiesLoaded = false
+     @Published var capabilitiesError: String?
++    @Published private(set) var skillBusy: Set<String> = []
++    @Published private(set) var toolsetBusy: Set<String> = []
++    @Published private(set) var toolsetsPendingRestart: Set<String> = []
++    @Published var toolsetRestartBannerVisible = false
+ 
+     /// Loads the server's installed skills and toolsets. Cached after the first
+     /// success; pass `force` to pull again (pull-to-refresh in the browser).
+@@ -1789,6 +2234,67 @@
+         }
+     }
+ 
++    func toggleSkill(_ skill: SkillInfo, enabled: Bool) async {
++        guard !Self.isDemoMode,
++              gatewayCapabilities.skillsWrite,
++              !skill.isEssential,
++              !skillBusy.contains(skill.name),
++              !serverURL.isEmpty,
++              let token = Keychain.value(account: serverTokenAccount),
++              let idx = skills.firstIndex(where: { $0.name == skill.name }) else { return }
++        let previous = skills[idx].enabled
++        skillBusy.insert(skill.name)
++        skills[idx].enabled = enabled
++        defer { skillBusy.remove(skill.name) }
++        do {
++            let res = try await client.setSkillEnabled(base: serverURL, token: token, name: skill.name, enabled: enabled)
++            if let freshIdx = skills.firstIndex(where: { $0.name == skill.name }) {
++                skills[freshIdx].enabled = res.enabled ?? enabled
++            }
++            capabilitiesError = nil
++            notice = (res.enabled ?? enabled) ? "已启用「\(skill.name)」" : "已停用「\(skill.name)」"
++        } catch {
++            if let freshIdx = skills.firstIndex(where: { $0.name == skill.name }) {
++                skills[freshIdx].enabled = previous
++            }
++            capabilitiesError = "切换技能失败：\(Self.friendly(error))"
++            if let hermes = error as? HermesError, case let .server(status, _) = hermes, status == 404 {
++                await refreshCapabilities(force: true)
++            }
++        }
++    }
++
++    func toggleToolset(_ toolset: ToolsetInfo, enabled: Bool) async {
++        guard !Self.isDemoMode,
++              gatewayCapabilities.toolsetsWrite,
++              !toolsetBusy.contains(toolset.name),
++              !serverURL.isEmpty,
++              let token = Keychain.value(account: serverTokenAccount),
++              let idx = toolsets.firstIndex(where: { $0.name == toolset.name }) else { return }
++        let previous = toolsets[idx].enabled
++        toolsetBusy.insert(toolset.name)
++        toolsets[idx].enabled = enabled
++        defer { toolsetBusy.remove(toolset.name) }
++        do {
++            let res = try await client.setToolsetEnabled(base: serverURL, token: token, name: toolset.name, enabled: enabled)
++            if let freshIdx = toolsets.firstIndex(where: { $0.name == toolset.name }) {
++                toolsets[freshIdx].enabled = res.enabled ?? enabled
++            }
++            toolsetsPendingRestart.insert(toolset.name)
++            toolsetRestartBannerVisible = true
++            capabilitiesError = nil
++            notice = "已保存「\(toolset.title)」，需重启网关后完全生效"
++        } catch {
++            if let freshIdx = toolsets.firstIndex(where: { $0.name == toolset.name }) {
++                toolsets[freshIdx].enabled = previous
++            }
++            capabilitiesError = "切换工具集失败：\(Self.friendly(error))"
++            if let hermes = error as? HermesError, case let .server(status, _) = hermes, status == 404 {
++                await refreshCapabilities(force: true)
++            }
++        }
++    }
++
+     // MARK: - Server sessions (`/api/sessions`)
+ 
+     /// Loads the gateway's session list. Safe to call whenever the drawer opens;
+@@ -2083,6 +2589,22 @@
+         }
+     }
+ 
++    func fetchJobRuns(jobID: String, limit: Int = 20, before: String? = nil) async throws -> JobRunsPage {
++        guard !Self.isDemoMode, !serverURL.isEmpty,
++              let token = Keychain.value(account: serverTokenAccount) else {
++            throw HermesError.transport("尚未连接 Hermes 服务器")
++        }
++        return try await client.listJobRuns(base: serverURL, token: token, jobID: jobID, limit: limit, before: before)
++    }
++
++    func fetchJobRunDetail(jobID: String, runID: String) async throws -> CronRun {
++        guard !Self.isDemoMode, !serverURL.isEmpty,
++              let token = Keychain.value(account: serverTokenAccount) else {
++            throw HermesError.transport("尚未连接 Hermes 服务器")
++        }
++        return try await client.getJobRun(base: serverURL, token: token, jobID: jobID, runID: runID)
++    }
++
+     // MARK: - Persistence
+ 
+     private func loadDemo() {
+@@ -2182,6 +2704,17 @@
+             }
+             hasToken = Keychain.value(account: serverTokenAccount) != nil
+             adoptLegacyBackendIfNeeded()
++            let pendingItems = Persistence.loadPendingResults(backendID: activeBackendID)
++            if !pendingItems.isEmpty {
++                var merged = false
++                for item in pendingItems {
++                    if Self.applyPendingResult(item, to: &conversations) {
++                        merged = true
++                    }
++                }
++                Persistence.clearPendingResults(backendID: activeBackendID)
++                if merged { persist() }
++            }
+         } catch {
+             if let backup = Persistence.backupUnreadable(backendID: activeBackendID) {
+                 let message = "本地存档已损坏，原文件已备份为 \(backup.lastPathComponent)，不会覆盖你的旧数据。"
+@@ -2290,12 +2823,17 @@
+         approvalSubmitting.removeAll()
+         supportsRuns = false
+         runsProbed = false
++        gatewayCapabilities = GatewayCapabilities()
+         supportsServerSessions = false
+         serverSessions = []
+         serverSessionsLoading = false
+         serverSessionsError = nil
+         skills = []
+         toolsets = []
++        skillBusy.removeAll()
++        toolsetBusy.removeAll()
++        toolsetsPendingRestart.removeAll()
++        toolsetRestartBannerVisible = false
+         capabilitiesLoading = false
+         capabilitiesLoaded = false
+         capabilitiesError = nil
+@@ -2334,6 +2872,7 @@
+         if !needsSetup {
+             Task { await probeRunsIfNeeded() }
+             resumePendingRuns()
++            startInactiveBackendPoller()
+         }
+     }
+ 
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanel/Core/BackgroundTurn.swift HermesPanel-1.21/HermesPanel/Core/BackgroundTurn.swift
+--- HermesPanel-1.20/HermesPanel/Core/BackgroundTurn.swift	2026-12-15 05:07:19.955426243 +0000
++++ HermesPanel-1.21/HermesPanel/Core/BackgroundTurn.swift	2026-12-15 06:27:50.084589180 +0000
+@@ -2,16 +2,73 @@
+ import UIKit
+ import UserNotifications
+ 
+-/// Runs a single non-streaming turn in a background `URLSession`.
++/// Structured metadata persisted inside `URLSessionTask.taskDescription` so a
++/// background turn survives app suspension/relaunch with full multi-server context.
++struct BackgroundJobMeta: Codable, Equatable {
++    var backendID: String?
++    var backendName: String?
++    var conversationID: String
++    var messageID: String
++    var model: String
++    var runID: String?
++    var kind: String?
++
++    enum CodingKeys: String, CodingKey {
++        case backendID = "backend_id"
++        case backendName = "backend_name"
++        case conversationID = "conversation_id"
++        case messageID = "message_id"
++        case model
++        case runID = "run_id"
++        case kind
++    }
++
++    func encodeTaskDescription() -> String? {
++        guard let data = try? JSONEncoder().encode(self) else { return nil }
++        return String(data: data, encoding: .utf8)
++    }
++
++    /// Decodes JSON metadata written by v1.21+ or falls back to the legacy
++    /// pipe-delimited format (`conversationID|messageID|model[|runID]`).
++    static func decodeTaskDescription(_ raw: String?) -> BackgroundJobMeta? {
++        guard let raw, !raw.isEmpty else { return nil }
++        if raw.first == "{", let data = raw.data(using: .utf8),
++           let decoded = try? JSONDecoder().decode(BackgroundJobMeta.self, from: data) {
++            return decoded
++        }
++        let parts = raw.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
++        guard parts.count >= 3, !parts[0].isEmpty else { return nil }
++        let run = (parts.count >= 4 && !parts[3].isEmpty) ? parts[3] : nil
++        return BackgroundJobMeta(backendID: nil,
++                                 backendName: nil,
++                                 conversationID: parts[0],
++                                 messageID: parts[1],
++                                 model: parts[2],
++                                 runID: run,
++                                 kind: run != nil ? "run" : "upload")
++    }
++
++    func toUserInfo() -> [String: String] {
++        var info: [String: String] = [
++            "conversation": conversationID,
++            "message": messageID,
++            "model": model
++        ]
++        if let backendID, !backendID.isEmpty { info["backend_id"] = backendID }
++        if let backendName, !backendName.isEmpty { info["backend_name"] = backendName }
++        if let runID, !runID.isEmpty { info["run"] = runID }
++        if let kind, !kind.isEmpty { info["kind"] = kind }
++        return info
++    }
++}
++
++/// Runs a single non-streaming turn or watches a gateway run in a background `URLSession`.
+ ///
+ /// iOS suspends an app shortly after it leaves the foreground and a data task
+ /// streaming SSE dies with it. Upload/download tasks in a background session are
+ /// the one exception: the system keeps them running while the app is suspended,
+ /// wakes the app to hand over the response, and even relaunches it after
+-/// termination. That is how the answer is still there when the user comes back.
+-///
+-/// Streaming is not possible here — the turn is re-issued with `stream: false` and
+-/// the finished text is appended to the conversation when the download completes.
++/// termination.
+ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessionDataDelegate {
+     static let shared = BackgroundTurnRunner()
+     static let sessionIdentifier = "com.example.hermespanel.turns"
+@@ -19,14 +76,13 @@
+ 
+     private var session: URLSession?
+     private var jobs: [Int: [String: String]] = [:]
++    /// Active `(backendID, runID)` keys currently watched by a background download task
++    /// so repeated `handOffToBackground` calls never spawn duplicate watchers.
++    private var activeWatchKeys: Set<String> = []
+     /// A background *upload* task delivers its response body through the data
+     /// delegate (spooled to disk, handed over in one chunk), never through
+-    /// `didFinishDownloadingTo`. The bytes are collected here until the task
+-    /// completes. Without this the answer was silently dropped: the task ended
+-    /// with `error == nil` and nothing was ever appended to the conversation.
++    /// `didFinishDownloadingTo`.
+     private var buffers: [Int: Data] = [:]
+-    /// `submit` runs on the main actor while the delegate callbacks arrive on the
+-    /// session's own queue; every job lookup goes through this lock.
+     private let lock = NSLock()
+     /// Set by the app delegate when iOS relaunches the app for background events.
+     var completionHandler: (() -> Void)?
+@@ -44,6 +100,10 @@
+         session = URLSession(configuration: config, delegate: self, delegateQueue: queue)
+     }
+ 
++    private static func watchKey(backendID: String, runID: String) -> String {
++        "\(backendID)::\(runID)"
++    }
++
+     /// Hands one turn to the system. Returns false when the body cannot be staged,
+     /// in which case the caller keeps its normal foreground behaviour.
+     @discardableResult
+@@ -51,7 +111,9 @@
+                 body: Data,
+                 conversationID: String,
+                 messageID: String,
+-                model: String) -> Bool {
++                model: String,
++                backendID: String = BackendStore.legacyID,
++                backendName: String = "") -> Bool {
+         activate()
+         guard let session else { return false }
+         let file = FileManager.default.temporaryDirectory
+@@ -64,35 +126,53 @@
+         var upload = request
+         upload.httpBody = nil   // the file is the body for an upload task
+         let task = session.uploadTask(with: upload, fromFile: file)
+-        task.taskDescription = "\(conversationID)|\(messageID)|\(model)"
++        let meta = BackgroundJobMeta(backendID: backendID,
++                                     backendName: backendName,
++                                     conversationID: conversationID,
++                                     messageID: messageID,
++                                     model: model,
++                                     runID: nil,
++                                     kind: "upload")
++        task.taskDescription = meta.encodeTaskDescription() ?? "\(conversationID)|\(messageID)|\(model)"
+         lock.lock()
+-        jobs[task.taskIdentifier] = ["conversation": conversationID,
+-                                     "message": messageID,
+-                                     "model": model]
++        jobs[task.taskIdentifier] = meta.toUserInfo()
+         lock.unlock()
+         task.resume()
+         return true
+     }
+ 
+     /// Follows a gateway run through its event stream from a background download
+-    /// task. The stream closes once the run reaches a terminal state; iOS keeps
+-    /// the download alive while the app is suspended and hands the whole body
+-    /// over when it finishes.
++    /// task. Deduplicates by `(backendID, runID)` so the same run isn't watched twice.
+     @discardableResult
+     func watch(request: URLRequest,
+                conversationID: String,
+                messageID: String,
+                model: String,
+-               runID: String) -> Bool {
++               runID: String,
++               backendID: String = BackendStore.legacyID,
++               backendName: String = "") -> Bool {
+         activate()
+         guard let session else { return false }
++        let key = Self.watchKey(backendID: backendID, runID: runID)
++        lock.lock()
++        if activeWatchKeys.contains(key) {
++            lock.unlock()
++            return false
++        }
++        activeWatchKeys.insert(key)
++        lock.unlock()
++
+         let task = session.downloadTask(with: request)
+-        task.taskDescription = "\(conversationID)|\(messageID)|\(model)|\(runID)"
++        let meta = BackgroundJobMeta(backendID: backendID,
++                                     backendName: backendName,
++                                     conversationID: conversationID,
++                                     messageID: messageID,
++                                     model: model,
++                                     runID: runID,
++                                     kind: "run")
++        task.taskDescription = meta.encodeTaskDescription() ?? "\(conversationID)|\(messageID)|\(model)|\(runID)"
+         lock.lock()
+-        jobs[task.taskIdentifier] = ["conversation": conversationID,
+-                                     "message": messageID,
+-                                     "model": model,
+-                                     "run": runID]
++        jobs[task.taskIdentifier] = meta.toUserInfo()
+         lock.unlock()
+         task.resume()
+         return true
+@@ -110,8 +190,6 @@
+ 
+     // MARK: - URLSessionDataDelegate
+ 
+-    /// Response body of the background upload task. iOS hands it over in one
+-    /// chunk when the request is done; it is applied in `didCompleteWithError`.
+     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+         lock.lock()
+         buffers[dataTask.taskIdentifier, default: Data()].append(data)
+@@ -120,15 +198,14 @@
+ 
+     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+         if let error {
+-            if (error as? URLError)?.code == .cancelled { return }
++            if (error as? URLError)?.code == .cancelled {
++                _ = takeJob(task)
++                return
++            }
+             deliver(text: nil, failure: error.localizedDescription, info: takeJob(task))
+             return
+         }
+-        // Download tasks deliver their body in `didFinishDownloadingTo`; this
+-        // callback fires again afterwards with an empty buffer. Without the
+-        // guard a finished run was reported a second time as "still running".
+         if task is URLSessionDownloadTask { return }
+-        // Upload tasks report success only here; the body sits in `buffers`.
+         let data = takeBuffer(task)
+         let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+         finish(data: data, status: status, info: takeJob(task))
+@@ -148,17 +225,22 @@
+         var payload = info
+         if let text { payload["text"] = text }
+         if let failure { payload["failure"] = failure }
++        payload["notify"] = notify ? "1" : "0"
+         DispatchQueue.main.async {
+             NotificationCenter.default.post(name: Self.finished, object: nil, userInfo: payload)
+-            if notify { Self.notifyUser(text: text, failure: failure) }
+         }
+     }
+ 
+     private func takeJob(_ task: URLSessionTask) -> [String: String] {
+         lock.lock()
+         let stored = jobs.removeValue(forKey: task.taskIdentifier)
++        let resolved = stored ?? Self.describe(task)
++        if let runID = resolved["run"], !runID.isEmpty {
++            let backendID = resolved["backend_id"] ?? BackendStore.legacyID
++            activeWatchKeys.remove(Self.watchKey(backendID: backendID, runID: runID))
++        }
+         lock.unlock()
+-        return stored ?? Self.describe(task)
++        return resolved
+     }
+ 
+     private func takeBuffer(_ task: URLSessionTask) -> Data {
+@@ -182,11 +264,6 @@
+         }
+     }
+ 
+-    /// Turns a downloaded run event stream into the payload the app applies. The
+-    /// terminal event is authoritative; deltas only fill in when its output is
+-    /// missing. A body without a terminal event means the run was still going
+-    /// when the stream closed: the run id stays on the message so the foreground
+-    /// watcher reattaches, and no "completed" notification is posted.
+     private func finishRun(data: Data, status: Int, info: [String: String]) {
+         var info = info
+         if status >= 400 {
+@@ -238,11 +315,10 @@
+     }
+ 
+     private static func describe(_ task: URLSessionTask) -> [String: String] {
+-        let parts = (task.taskDescription ?? "").split(separator: "|").map(String.init)
+-        guard parts.count >= 3 else { return [:] }
+-        var info = ["conversation": parts[0], "message": parts[1], "model": parts[2]]
+-        if parts.count >= 4, !parts[3].isEmpty { info["run"] = parts[3] }
+-        return info
++        guard let meta = BackgroundJobMeta.decodeTaskDescription(task.taskDescription) else {
++            return [:]
++        }
++        return meta.toUserInfo()
+     }
+ 
+     private static func answer(from data: Data) -> String? {
+@@ -269,19 +345,4 @@
+     func requestNotificationPermission() {
+         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+     }
+-
+-    private static func notifyUser(text: String?, failure: String?) {
+-        let center = UNUserNotificationCenter.current()
+-        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+-            guard granted else { return }
+-            let content = UNMutableNotificationContent()
+-            content.title = "Hermes"
+-            content.body = failure.map { "回复失败：\($0)" } ?? "回复已完成"
+-            content.sound = .default
+-            let request = UNNotificationRequest(identifier: UUID().uuidString,
+-                                                content: content,
+-                                                trigger: nil)
+-            center.add(request)
+-        }
+-    }
+ }
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanel/Core/Capabilities.swift HermesPanel-1.21/HermesPanel/Core/Capabilities.swift
+--- HermesPanel-1.20/HermesPanel/Core/Capabilities.swift	2026-12-15 05:07:19.955426243 +0000
++++ HermesPanel-1.21/HermesPanel/Core/Capabilities.swift	2026-12-15 06:25:20.411586905 +0000
+@@ -1,17 +1,86 @@
+ import Foundation
+ 
+-/// A skill exposed by the gateway's `/v1/skills` endpoint. Read-only here: the
+-/// phone can browse what the server knows, not edit the server's skill library.
++/// Feature flags advertised by `GET /v1/capabilities`. Any missing or malformed
++/// flag degrades safely to `false`.
++struct GatewayCapabilities: Equatable {
++    var sessionResources: Bool = false
++    var jobsRuns: Bool = false
++    var skillsWrite: Bool = false
++    var toolsetsWrite: Bool = false
++    var runsMultimodal: Bool = false
++}
++
++/// Response from `PATCH /v1/skills/{name}` or `PUT /v1/toolsets/{name}`.
++struct CapabilityMutationResponse: Decodable {
++    var ok: Bool?
++    var name: String?
++    var enabled: Bool?
++    var platform: String?
++    var restartRequired: Bool?
++
++    enum CodingKeys: String, CodingKey {
++        case ok, name, enabled, platform
++        case restartRequired = "restart_required"
++    }
++}
++
++/// A skill exposed by the gateway's `/v1/skills` endpoint.
+ struct SkillInfo: Decodable, Identifiable, Hashable {
+     var name: String
+     var description: String
+     var category: String?
++    var enabled: Bool? = nil
++    var essential: Bool? = nil
++    var source: String? = nil
++    var enabledSource: String? = nil
++
++    enum CodingKeys: String, CodingKey {
++        case name, description, category, enabled, essential, source
++        case enabledSource = "enabled_source"
++    }
++
++    init(name: String,
++         description: String,
++         category: String? = nil,
++         enabled: Bool? = nil,
++         essential: Bool? = nil,
++         source: String? = nil,
++         enabledSource: String? = nil) {
++        self.name = name
++        self.description = description
++        self.category = category
++        self.enabled = enabled
++        self.essential = essential
++        self.source = source
++        self.enabledSource = enabledSource
++    }
+ 
+     var id: String { name }
+ 
+-    /// The gateway description carries an English trigger sentence and Chinese
+-    /// prose mixed together; keep the raw text for the detail view and build a
+-    /// compact one-line summary for the list row.
++    /// Older gateways omit `enabled`; treat missing as installed/enabled.
++    var isEnabled: Bool { enabled ?? true }
++    var isEssential: Bool { essential ?? false }
++
++    var sourceTitle: String {
++        switch (source ?? "").lowercased() {
++        case "project": return "项目"
++        case "user": return "用户"
++        case "create_dir": return "自建目录"
++        case "external": return "外部"
++        default: return "未知"
++        }
++    }
++
++    var enabledSourceTitle: String {
++        switch (enabledSource ?? "").lowercased() {
++        case "essential": return "必需技能"
++        case "platform": return "平台配置"
++        case "global": return "全局配置"
++        case "default": return "默认启用"
++        default: return "未知"
++        }
++    }
++
+     var summary: String {
+         let flat = description
+             .replacingOccurrences(of: "\n", with: " ")
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanel/Core/CronJobs.swift HermesPanel-1.21/HermesPanel/Core/CronJobs.swift
+--- HermesPanel-1.20/HermesPanel/Core/CronJobs.swift	2026-12-15 05:07:19.990426243 +0000
++++ HermesPanel-1.21/HermesPanel/Core/CronJobs.swift	2026-12-15 06:25:20.406586905 +0000
+@@ -111,6 +111,10 @@
+     }
+ 
+     var title: String { name.isEmpty ? "未命名任务" : name }
++    /// Gateway `/api/jobs/{job_id}/runs` strictly validates 12-char lowercase hex IDs.
++    var isValidRunHistoryID: Bool {
++        id.count == 12 && id.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
++    }
+     var isPaused: Bool { !enabled || state == "paused" }
+     var isRunning: Bool { state == "running" }
+ 
+@@ -263,3 +267,190 @@
+     static func short(_ date: Date) -> String { shortFormatter.string(from: date) }
+     static func full(_ date: Date) -> String { fullFormatter.string(from: date) }
+ }
++
++
++/// One historical execution of a scheduled job (`GET /api/jobs/{job_id}/runs`).
++struct CronRun: Decodable, Identifiable, Hashable {
++    var id: String
++    var jobID: String?
++    var status: String?
++    var claimedAt: String?
++    var startedAt: String?
++    var finishedAt: String?
++    var durationMS: Int?
++    var error: String?
++    var deliveryOutcome: String?
++    var outputPreview: String?
++    var hasOutput: Bool?
++    var output: String?
++    var outputTruncated: Bool?
++
++    enum CodingKeys: String, CodingKey {
++        case id, status, error, output
++        case jobID = "job_id"
++        case claimedAt = "claimed_at"
++        case startedAt = "started_at"
++        case finishedAt = "finished_at"
++        case durationMS = "duration_ms"
++        case deliveryOutcome = "delivery_outcome"
++        case outputPreview = "output_preview"
++        case hasOutput = "has_output"
++        case outputTruncated = "output_truncated"
++    }
++
++    init(from decoder: Decoder) throws {
++        let c = try decoder.container(keyedBy: CodingKeys.self)
++        id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
++        jobID = try? c.decodeIfPresent(String.self, forKey: .jobID)
++        status = try? c.decodeIfPresent(String.self, forKey: .status)
++        claimedAt = try? c.decodeIfPresent(String.self, forKey: .claimedAt)
++        startedAt = try? c.decodeIfPresent(String.self, forKey: .startedAt)
++        finishedAt = try? c.decodeIfPresent(String.self, forKey: .finishedAt)
++        if let ms = try? c.decode(Int.self, forKey: .durationMS) {
++            durationMS = ms
++        } else if let dbl = try? c.decode(Double.self, forKey: .durationMS) {
++            durationMS = Int(dbl.rounded())
++        } else if let str = try? c.decode(String.self, forKey: .durationMS),
++                  let dbl = Double(str.trimmingCharacters(in: .whitespaces)) {
++            durationMS = Int(dbl.rounded())
++        } else {
++            durationMS = nil
++        }
++        error = try? c.decodeIfPresent(String.self, forKey: .error)
++        deliveryOutcome = try? c.decodeIfPresent(String.self, forKey: .deliveryOutcome)
++        outputPreview = try? c.decodeIfPresent(String.self, forKey: .outputPreview)
++        hasOutput = try? c.decodeIfPresent(Bool.self, forKey: .hasOutput)
++        output = try? c.decodeIfPresent(String.self, forKey: .output)
++        outputTruncated = try? c.decodeIfPresent(Bool.self, forKey: .outputTruncated)
++    }
++
++    init(id: String, jobID: String? = nil, status: String? = nil,
++         claimedAt: String? = nil, startedAt: String? = nil, finishedAt: String? = nil,
++         durationMS: Int? = nil, error: String? = nil, deliveryOutcome: String? = nil,
++         outputPreview: String? = nil, hasOutput: Bool? = nil,
++         output: String? = nil, outputTruncated: Bool? = nil) {
++        self.id = id
++        self.jobID = jobID
++        self.status = status
++        self.claimedAt = claimedAt
++        self.startedAt = startedAt
++        self.finishedAt = finishedAt
++        self.durationMS = durationMS
++        self.error = error
++        self.deliveryOutcome = deliveryOutcome
++        self.outputPreview = outputPreview
++        self.hasOutput = hasOutput
++        self.output = output
++        self.outputTruncated = outputTruncated
++    }
++
++    var normalizedStatus: String {
++        (status ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
++    }
++
++    var isRunning: Bool {
++        normalizedStatus == "claimed" || normalizedStatus == "running"
++    }
++
++    var isFailure: Bool {
++        switch normalizedStatus {
++        case "failed", "cancelled", "missed", "unknown": return true
++        default: return false
++        }
++    }
++
++    var statusTitle: String {
++        switch normalizedStatus {
++        case "completed": return "成功"
++        case "failed": return "失败"
++        case "running": return "运行中"
++        case "claimed": return "排队中"
++        case "cancelled": return "已取消"
++        case "missed": return "已错过"
++        default: return "未知"
++        }
++    }
++
++    var statusIcon: String {
++        switch normalizedStatus {
++        case "completed": return "checkmark.circle.fill"
++        case "failed": return "xmark.octagon.fill"
++        case "running": return "arrow.triangle.2.circlepath"
++        case "claimed": return "clock"
++        case "cancelled": return "minus.circle"
++        case "missed": return "exclamationmark.triangle"
++        default: return "questionmark.circle"
++        }
++    }
++
++    var primaryTimestampRaw: String? {
++        if let claimedAt, !claimedAt.isEmpty { return claimedAt }
++        if let startedAt, !startedAt.isEmpty { return startedAt }
++        return nil
++    }
++
++    var primaryTimeText: String {
++        Self.formatTimestamp(primaryTimestampRaw, full: false)
++    }
++
++    static func formatTimestamp(_ raw: String?, full: Bool) -> String {
++        guard let raw, !raw.isEmpty else { return "—" }
++        if let date = CronJobDate.parse(raw) {
++            return full ? BeijingTime.full(date) : BeijingTime.short(date)
++        }
++        return raw
++    }
++
++    /// Formats duration according to the R-05 spec.
++    static func formatDuration(ms: Int?) -> String {
++        guard let ms, ms >= 0 else { return "—" }
++        if ms < 1000 { return "不到 1 秒" }
++        let seconds = Double(ms) / 1000.0
++        if seconds < 60 {
++            return String(format: "%.1f 秒", seconds)
++        }
++        let totalSeconds = Int(seconds.rounded(.down))
++        if totalSeconds < 3600 {
++            let m = totalSeconds / 60
++            let s = totalSeconds % 60
++            return String(format: "%d 分 %02d 秒", m, s)
++        }
++        let h = totalSeconds / 3600
++        let m = (totalSeconds % 3600) / 60
++        return String(format: "%d 小时 %02d 分", h, m)
++    }
++
++    var durationText: String {
++        if isRunning, durationMS == nil { return "运行中" }
++        return Self.formatDuration(ms: durationMS)
++    }
++
++    func mergingDetail(_ detail: CronRun) -> CronRun {
++        var copy = self
++        copy.jobID = detail.jobID ?? copy.jobID
++        copy.status = detail.status ?? copy.status
++        copy.claimedAt = detail.claimedAt ?? copy.claimedAt
++        copy.startedAt = detail.startedAt ?? copy.startedAt
++        copy.finishedAt = detail.finishedAt ?? copy.finishedAt
++        copy.durationMS = detail.durationMS ?? copy.durationMS
++        copy.error = detail.error ?? copy.error
++        copy.deliveryOutcome = detail.deliveryOutcome ?? copy.deliveryOutcome
++        copy.outputPreview = detail.outputPreview ?? copy.outputPreview
++        copy.hasOutput = detail.hasOutput ?? copy.hasOutput
++        copy.output = detail.output ?? copy.output
++        copy.outputTruncated = detail.outputTruncated ?? copy.outputTruncated
++        return copy
++    }
++}
++
++struct JobRunsPage: Decodable {
++    var runs: [CronRun]
++    var hasMore: Bool?
++    var nextBefore: String?
++
++    enum CodingKeys: String, CodingKey {
++        case runs
++        case hasMore = "has_more"
++        case nextBefore = "next_before"
++    }
++}
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanel/Core/HermesClient.swift HermesPanel-1.21/HermesPanel/Core/HermesClient.swift
+--- HermesPanel-1.20/HermesPanel/Core/HermesClient.swift	2026-12-15 05:07:19.992426243 +0000
++++ HermesPanel-1.21/HermesPanel/Core/HermesClient.swift	2026-12-15 06:27:49.720589173 +0000
+@@ -352,6 +352,33 @@
+ 
+     /// Whether the gateway offers resumable runs. Anything unexpected (older gateway,
+     /// proxy without `/v1/capabilities`) is a plain "no" so callers keep streaming.
++    /// Fetches `/v1/capabilities` once and returns all known feature flags plus
++    /// whether the gateway supports resumable runs. Missing fields default to false.
++    func fetchCapabilities(base: String, token: String) async -> (capabilities: GatewayCapabilities, supportsRuns: Bool) {
++        guard let url = Self.endpointURL(base: base, path: "/v1/capabilities") else {
++            return (GatewayCapabilities(), false)
++        }
++        do {
++            let (data, response) = try await session.data(for: request(url: url, token: token))
++            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
++                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
++                  let features = object["features"] as? [String: Any]
++            else { return (GatewayCapabilities(), false) }
++            let caps = GatewayCapabilities(
++                sessionResources: (features["session_resources"] as? Bool) == true,
++                jobsRuns: (features["jobs_runs"] as? Bool) == true,
++                skillsWrite: (features["skills_write"] as? Bool) == true,
++                toolsetsWrite: (features["toolsets_write"] as? Bool) == true,
++                runsMultimodal: (features["runs_multimodal"] as? Bool) == true
++            )
++            let runs = (features["run_submission"] as? Bool) == true
++                && (features["run_events_sse"] as? Bool) == true
++            return (caps, runs)
++        } catch {
++            return (GatewayCapabilities(), false)
++        }
++    }
++
+     func supportsRuns(base: String, token: String) async -> Bool {
+         guard let url = Self.endpointURL(base: base, path: "/v1/capabilities") else { return false }
+         do {
+@@ -647,6 +674,22 @@
+         return try decode(Page.self, from: data).data
+     }
+ 
++    func setSkillEnabled(base: String, token: String, name: String, enabled: Bool) async throws -> CapabilityMutationResponse {
++        let escaped = Self.pathSegmentEscape(name)
++        guard let url = Self.endpointURL(base: base, path: "/v1/skills/\(escaped)") else { throw HermesError.badURL }
++        let body = try JSONSerialization.data(withJSONObject: ["enabled": enabled])
++        let data = try await sessionSend(request(url: url, token: token, method: "PATCH", body: body))
++        return try decode(CapabilityMutationResponse.self, from: data)
++    }
++
++    func setToolsetEnabled(base: String, token: String, name: String, enabled: Bool) async throws -> CapabilityMutationResponse {
++        let escaped = Self.pathSegmentEscape(name)
++        guard let url = Self.endpointURL(base: base, path: "/v1/toolsets/\(escaped)") else { throw HermesError.badURL }
++        let body = try JSONSerialization.data(withJSONObject: ["enabled": enabled])
++        let data = try await sessionSend(request(url: url, token: token, method: "PUT", body: body))
++        return try decode(CapabilityMutationResponse.self, from: data)
++    }
++
+     // MARK: - Routines (`/api/jobs`)
+ 
+     private struct JobsPage: Decodable { var jobs: [CronJob] }
+@@ -712,8 +755,43 @@
+         return try decode(JobEnvelope.self, from: data).job
+     }
+ 
++    private struct JobRunEnvelope: Decodable { var run: CronRun }
++
++    func listJobRuns(base: String, token: String, jobID: String, limit: Int = 20, before: String? = nil) async throws -> JobRunsPage {
++        var path = "/api/jobs/\(Self.pathSegmentEscape(jobID))/runs?limit=\(limit)"
++        if let before, !before.isEmpty {
++            let escapedBefore = Self.queryValueEscape(before)
++            path += "&before=\(escapedBefore)"
++        }
++        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
++        let data = try await sessionSend(request(url: url, token: token))
++        return try decode(JobRunsPage.self, from: data)
++    }
++
++    func getJobRun(base: String, token: String, jobID: String, runID: String) async throws -> CronRun {
++        let path = "/api/jobs/\(Self.pathSegmentEscape(jobID))/runs/\(Self.pathSegmentEscape(runID))"
++        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
++        let data = try await sessionSend(request(url: url, token: token))
++        return try decode(JobRunEnvelope.self, from: data).run
++    }
++
++    /// Strict single path-segment percent encoding: escapes `/`, `:`, `?`, `#`,
++    /// `%`, spaces and non-ASCII characters so skill/toolset names like
++    /// `owner:name/sub` never break URL routing.
++    static func pathSegmentEscape(_ value: String) -> String {
++        var allowed = CharacterSet.urlPathAllowed
++        allowed.remove(charactersIn: "/:?#%")
++        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
++    }
++
++    private static func queryValueEscape(_ value: String) -> String {
++        var allowed = CharacterSet.urlQueryAllowed
++        allowed.remove(charactersIn: "&=+?#")
++        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
++    }
++
+     private static func pathEscape(_ value: String) -> String {
+-        value.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? value
++        pathSegmentEscape(value)
+     }
+ 
+     static func errorMessage(_ data: Data) -> String {
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanel/Core/LocalNotifications.swift HermesPanel-1.21/HermesPanel/Core/LocalNotifications.swift
+--- HermesPanel-1.20/HermesPanel/Core/LocalNotifications.swift	2026-12-15 05:07:19.955426243 +0000
++++ HermesPanel-1.21/HermesPanel/Core/LocalNotifications.swift	2026-12-15 06:25:20.406586905 +0000
+@@ -6,7 +6,27 @@
+ /// Only fires when the app is backgrounded/inactive so an in-app card is never
+ /// duplicated by a banner while the user is already looking at it.
+ enum LocalNotifications {
+-    static func post(title: String, body: String, identifier: String = UUID().uuidString) {
++    static let routeRequested = Notification.Name("HermesPanel.openFromNotification")
++
++    static func truncatedServerName(_ raw: String?) -> String {
++        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !trimmed.isEmpty else { return "Hermes" }
++        return trimmed.count > 16 ? String(trimmed.prefix(16)) : trimmed
++    }
++
++    static func title(serverName: String?, approval: Bool = false) -> String {
++        let trimmed = (serverName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
++        if trimmed.isEmpty {
++            return approval ? "Hermes 需要授权" : "Hermes"
++        }
++        let short = truncatedServerName(trimmed)
++        return approval ? "Hermes · \(short) · 需要授权" : "Hermes · \(short)"
++    }
++
++    static func post(title: String,
++                     body: String,
++                     identifier: String = UUID().uuidString,
++                     userInfo: [AnyHashable: Any] = [:]) {
+         guard UIApplication.shared.applicationState != .active else { return }
+         let center = UNUserNotificationCenter.current()
+         center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+@@ -15,6 +35,7 @@
+             content.title = title
+             content.body = body
+             content.sound = .default
++            content.userInfo = userInfo
+             center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+         }
+     }
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanel/Core/Models.swift HermesPanel-1.21/HermesPanel/Core/Models.swift
+--- HermesPanel-1.20/HermesPanel/Core/Models.swift	2026-12-15 05:07:19.955426243 +0000
++++ HermesPanel-1.21/HermesPanel/Core/Models.swift	2026-12-15 06:25:20.411586905 +0000
+@@ -123,6 +123,52 @@
+     var kind: Kind
+     var data: Data?
+     var textBody: String?
++    /// Explicit placeholder explanation for unsupported binary or empty files.
++    var placeholderNote: String? = nil
++    /// True when a large text file was truncated to `AttachmentPrep.maxTextChars`.
++    var isTruncated: Bool? = nil
++    /// Optional image URL from server session history (`http`/`https` or `data:`).
++    var remoteURL: String? = nil
++}
++
++/// Classifies non-image files into UTF-8 text attachments (capped at 20,000 chars)
++/// or explicit placeholder attachments (empty, oversized >5MB, or binary).
++enum AttachmentPrep {
++    static let maxTextChars = 20_000
++    static let maxBinaryReadBytes = 5 * 1024 * 1024
++
++    static func classifyFile(name: String, data: Data, totalSize: Int? = nil) -> (attachment: ChatAttachment, warning: String?) {
++        let size = totalSize ?? data.count
++        if size == 0 || data.isEmpty {
++            return (
++                ChatAttachment(name: name, kind: .file, data: nil, textBody: nil, placeholderNote: "空文件"),
++                "「\(name)」是空文件，将以占位说明发送"
++            )
++        }
++        if size > maxBinaryReadBytes {
++            return (
++                ChatAttachment(name: name, kind: .file, data: nil, textBody: nil, placeholderNote: "不支持预览，仅保留文件名"),
++                "「\(name)」超过 5MB，不支持预览，仅保留文件名"
++            )
++        }
++        if !data.contains(0), let decoded = String(data: data, encoding: .utf8) {
++            if decoded.count > maxTextChars {
++                let prefixText = String(decoded.prefix(maxTextChars))
++                return (
++                    ChatAttachment(name: name, kind: .file, data: nil, textBody: prefixText, isTruncated: true),
++                    "「\(name)」内容较长，仅发送前 20,000 字符"
++                )
++            }
++            return (
++                ChatAttachment(name: name, kind: .file, data: nil, textBody: decoded),
++                nil
++            )
++        }
++        return (
++            ChatAttachment(name: name, kind: .file, data: nil, textBody: nil, placeholderNote: "不支持预览，仅保留文件名"),
++            "「\(name)」不支持预览，将仅保留文件名发送"
++        )
++    }
+ }
+ 
+ struct ChatMessage: Identifiable, Codable, Hashable {
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanel/Core/Persistence.swift HermesPanel-1.21/HermesPanel/Core/Persistence.swift
+--- HermesPanel-1.20/HermesPanel/Core/Persistence.swift	2026-12-15 05:07:19.979426243 +0000
++++ HermesPanel-1.21/HermesPanel/Core/Persistence.swift	2026-12-15 06:25:20.418586905 +0000
+@@ -149,3 +149,75 @@
+         }
+     }
+ }
++
++
++/// Fallback inbox record written when a background turn finishes for a non-active
++/// backend whose state file is corrupt/unreadable, so the result is never lost.
++struct PendingTurnResult: Codable, Equatable {
++    var conversationID: String
++    var messageID: String
++    var text: String?
++    var failure: String?
++    var model: String?
++    var promptTokens: Int?
++    var completionTokens: Int?
++    var isRun: Bool
++    var pending: Bool
++    var savedAt: Date = Date()
++}
++
++extension Persistence {
++    static func pendingResultsFile(for backendID: String) -> URL {
++        directory.appendingPathComponent("pending-results-\(backendID).json")
++    }
++
++    static func savePendingResult(_ item: PendingTurnResult, backendID: String) {
++        let url = pendingResultsFile(for: backendID)
++        var existing = loadPendingResults(backendID: backendID)
++        existing.removeAll { $0.conversationID == item.conversationID && $0.messageID == item.messageID }
++        existing.append(item)
++        do {
++            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++            let encoder = JSONEncoder()
++            encoder.dateEncodingStrategy = .iso8601
++            let data = try encoder.encode(existing)
++            try data.write(to: url, options: .atomic)
++        } catch {}
++    }
++
++    static func loadPendingResults(backendID: String) -> [PendingTurnResult] {
++        let url = pendingResultsFile(for: backendID)
++        guard let data = try? Data(contentsOf: url) else { return [] }
++        let decoder = JSONDecoder()
++        decoder.dateDecodingStrategy = .iso8601
++        return (try? decoder.decode([PendingTurnResult].self, from: data)) ?? []
++    }
++
++    static func clearPendingResults(backendID: String) {
++        try? FileManager.default.removeItem(at: pendingResultsFile(for: backendID))
++    }
++
++    private static var notifiedKeysFile: URL {
++        directory.appendingPathComponent("notified-runs.json")
++    }
++
++    static func loadNotifiedKeys() -> [String] {
++        guard let data = try? Data(contentsOf: notifiedKeysFile) else { return [] }
++        return (try? JSONDecoder().decode([String].self, from: data)) ?? []
++    }
++
++    static func recordNotifiedKey(_ key: String) -> Bool {
++        var keys = loadNotifiedKeys()
++        if keys.contains(key) { return false }
++        keys.append(key)
++        if keys.count > 50 {
++            keys = Array(keys.suffix(50))
++        }
++        do {
++            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++            let data = try JSONEncoder().encode(keys)
++            try data.write(to: notifiedKeysFile, options: .atomic)
++        } catch {}
++        return true
++    }
++}
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanel/Core/ServerSessions.swift HermesPanel-1.21/HermesPanel/Core/ServerSessions.swift
+--- HermesPanel-1.20/HermesPanel/Core/ServerSessions.swift	2026-12-15 05:07:19.955426243 +0000
++++ HermesPanel-1.21/HermesPanel/Core/ServerSessions.swift	2026-12-15 06:25:20.416586905 +0000
+@@ -106,12 +106,37 @@
+     var id: String?
+     var role: String
+     var content: String?
++    var imageURLs: [String] = []
+     var timestamp: Double?
+     var displayKind: String?
+     var finishReason: String?
+ 
++    private struct ImageURLObject: Decodable {
++        var url: String?
++    }
++
+     private struct Part: Decodable {
++        var type: String?
+         var text: String?
++        var imageURL: ImageURLObject?
++
++        enum CodingKeys: String, CodingKey {
++            case type, text
++            case imageURL = "image_url"
++        }
++
++        init(from decoder: Decoder) throws {
++            let c = try decoder.container(keyedBy: CodingKeys.self)
++            type = try? c.decodeIfPresent(String.self, forKey: .type)
++            text = try? c.decodeIfPresent(String.self, forKey: .text)
++            if let obj = try? c.decodeIfPresent(ImageURLObject.self, forKey: .imageURL) {
++                imageURL = obj
++            } else if let raw = try? c.decodeIfPresent(String.self, forKey: .imageURL) {
++                imageURL = ImageURLObject(url: raw)
++            } else {
++                imageURL = nil
++            }
++        }
+     }
+ 
+     enum CodingKeys: String, CodingKey {
+@@ -127,6 +152,8 @@
+             content = text
+         } else if let parts = try? c.decode([Part].self, forKey: .content) {
+             content = parts.compactMap { $0.text }.joined(separator: "\n")
++            imageURLs = parts.compactMap { $0.imageURL?.url?.trimmingCharacters(in: .whitespacesAndNewlines) }
++                .filter { !$0.isEmpty }
+         } else {
+             content = nil
+         }
+@@ -163,10 +190,23 @@
+             default: continue
+             }
+             let text = (row.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+-            guard !text.isEmpty else { continue }
++            let attachments: [ChatAttachment] = row.imageURLs.enumerated().map { idx, urlString in
++                var inlineData: Data?
++                if urlString.hasPrefix("data:image/"),
++                   let comma = urlString.firstIndex(of: ",") {
++                    let b64 = String(urlString[urlString.index(after: comma)...])
++                    inlineData = Data(base64Encoded: b64)
++                }
++                return ChatAttachment(name: "图片 \(idx + 1)",
++                                      kind: .image,
++                                      data: inlineData,
++                                      textBody: nil,
++                                      remoteURL: inlineData == nil ? urlString : nil)
++            }
++            guard !text.isEmpty || !attachments.isEmpty else { continue }
+             let date = row.timestamp.map { Date(timeIntervalSince1970: $0) } ?? Date()
+             let id = row.id.map { "m-\($0)" } ?? UUID().uuidString
+-            result.append(ChatMessage(id: id, role: role, text: text, date: date))
++            result.append(ChatMessage(id: id, role: role, text: text, date: date, attachments: attachments))
+         }
+         return result
+     }
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanel/Core/Theme.swift HermesPanel-1.21/HermesPanel/Core/Theme.swift
+--- HermesPanel-1.20/HermesPanel/Core/Theme.swift	2026-12-15 05:07:19.979426243 +0000
++++ HermesPanel-1.21/HermesPanel/Core/Theme.swift	2026-12-15 06:25:20.406586905 +0000
+@@ -45,6 +45,7 @@
+     static let accent = Color.adaptive(light: 0x2C8BE8, dark: 0x3FA5F5)
+     static let danger = Color.adaptive(light: 0xE0484D, dark: 0xFF5A5A)
+     static let online = Color.adaptive(light: 0x22A06B, dark: 0x3BD18A)
++    static let warning = Color.adaptive(light: 0xD97706, dark: 0xF59E0B)
+     static let bubbleOut = Color.adaptive(light: 0xD8E9FB, dark: 0x2B5278)
+     static let bubbleIn = Color.adaptive(light: 0xF2F5F9, dark: 0x182533)
+     static let textPrimary = Color.adaptive(light: 0x16202B, dark: 0xE9EEF3)
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanel/Core/VoiceInput.swift HermesPanel-1.21/HermesPanel/Core/VoiceInput.swift
+--- HermesPanel-1.20/HermesPanel/Core/VoiceInput.swift	1970-01-01 00:00:00.000000000 +0000
++++ HermesPanel-1.21/HermesPanel/Core/VoiceInput.swift	2026-12-15 06:27:14.596588643 +0000
+@@ -0,0 +1,322 @@
++import AVFoundation
++import Foundation
++import Speech
++import UIKit
++
++/// Native iOS Speech + AVFoundation voice-to-text controller for the chat composer.
++/// Writes live partial transcripts directly into the composer draft and never auto-sends.
++@MainActor
++final class VoiceInputController: ObservableObject {
++    @Published private(set) var isListening = false
++    @Published private(set) var isFinalizing = false
++    @Published var errorMessage: String?
++    @Published var showPermissionAlert = false
++    @Published var permissionAlertMessage = ""
++
++    private var recognizer: SFSpeechRecognizer?
++    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
++    private var recognitionTask: SFSpeechRecognitionTask?
++    private let audioEngine = AVAudioEngine()
++
++    private var initialDraft: String = ""
++    private var latestTranscript: String = ""
++    private var onDraftUpdate: ((String) -> Void)?
++    private var maxDurationTask: Task<Void, Never>?
++    private var finalizeContinuation: CheckedContinuation<Void, Never>?
++    private var interruptionObserver: NSObjectProtocol?
++    private var routeChangeObserver: NSObjectProtocol?
++
++    private static let maxDurationSeconds: UInt64 = 60
++
++    deinit {
++        if let interruptionObserver {
++            NotificationCenter.default.removeObserver(interruptionObserver)
++        }
++        if let routeChangeObserver {
++            NotificationCenter.default.removeObserver(routeChangeObserver)
++        }
++    }
++
++    func start(initialDraft: String, onDraftUpdate: @escaping (String) -> Void) {
++        guard !isListening, !isFinalizing else { return }
++        self.errorMessage = nil
++        self.initialDraft = initialDraft
++        self.latestTranscript = ""
++        self.onDraftUpdate = onDraftUpdate
++
++        Task { [weak self] in
++            guard let self else { return }
++            let speechGranted = await self.requestSpeechPermission()
++            guard speechGranted else {
++                self.permissionAlertMessage = "请在系统设置中允许「语音识别」权限，才能使用语音输入。"
++                self.showPermissionAlert = true
++                return
++            }
++            let micGranted = await self.requestMicrophonePermission()
++            guard micGranted else {
++                self.permissionAlertMessage = "请在系统设置中允许「麦克风」权限，才能使用语音输入。"
++                self.showPermissionAlert = true
++                return
++            }
++            self.beginSession()
++        }
++    }
++
++    /// Stops recording, waits briefly (up to 1.5s) for the final recognition result,
++    /// and keeps the recognized text in the draft.
++    func stopAndFinalize() async {
++        guard isListening else { return }
++        isFinalizing = true
++        isListening = false
++        maxDurationTask?.cancel()
++        maxDurationTask = nil
++
++        stopAudioCapture()
++        recognitionRequest?.endAudio()
++
++        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
++            self.finalizeContinuation = continuation
++            Task { @MainActor [weak self] in
++                try? await Task.sleep(nanoseconds: 1_500_000_000)
++                self?.resumeFinalizeIfNeeded()
++            }
++        }
++
++        cleanupRecognition()
++        isFinalizing = false
++    }
++
++    /// Cancels recognition immediately and restores the pre-recording draft.
++    func cancel() {
++        guard isListening || isFinalizing else { return }
++        let restore = initialDraft
++        let callback = onDraftUpdate
++        stopEverything()
++        callback?(restore)
++    }
++
++    /// Stops recording cleanly (e.g. when app backgrounds or conversation switches)
++    /// while keeping whatever text has already been recognized.
++    func stopPreservingDraft() {
++        guard isListening || isFinalizing else { return }
++        stopEverything()
++    }
++
++    // MARK: - Session setup
++
++    private func selectRecognizer() -> (SFSpeechRecognizer?, Bool) {
++        // Prefer zh-CN when system is Chinese or available, then system locale, then en-US.
++        let zh = Locale(identifier: "zh-CN")
++        if let rec = SFSpeechRecognizer(locale: zh), rec.isAvailable {
++            return (rec, false)
++        }
++        if let rec = SFSpeechRecognizer(locale: Locale.current), rec.isAvailable {
++            return (rec, false)
++        }
++        if let rec = SFSpeechRecognizer(locale: Locale(identifier: "en-US")), rec.isAvailable {
++            return (rec, true)
++        }
++        return (nil, false)
++    }
++
++    private func beginSession() {
++        let (selected, fellBackToEnglish) = selectRecognizer()
++        guard let selected else {
++            errorMessage = "当前设备暂不支持语音识别"
++            return
++        }
++        if fellBackToEnglish {
++            errorMessage = "中文语音识别暂不可用，已回退为英文识别"
++        }
++        recognizer = selected
++
++        let audioSession = AVAudioSession.sharedInstance()
++        do {
++            try audioSession.setCategory(.record, mode: .measurement, options: .duckOthers)
++            try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
++        } catch {
++            errorMessage = "无法启动麦克风，请稍后重试"
++            return
++        }
++
++        let request = SFSpeechAudioBufferRecognitionRequest()
++        request.shouldReportPartialResults = true
++        if #available(iOS 16.0, *) {
++            request.addsPunctuation = true
++        }
++        recognitionRequest = request
++
++        let inputNode = audioEngine.inputNode
++        let format = inputNode.outputFormat(forBus: 0)
++        inputNode.removeTap(onBus: 0)
++        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak request] buffer, _ in
++            request?.append(buffer)
++        }
++
++        audioEngine.prepare()
++        do {
++            try audioEngine.start()
++        } catch {
++            stopAudioCapture()
++            errorMessage = "录音启动失败，请重试"
++            return
++        }
++
++        isListening = true
++        installAudioObservers()
++
++        recognitionTask = selected.recognitionTask(with: request) { [weak self] result, error in
++            Task { @MainActor [weak self] in
++                guard let self else { return }
++                if let result {
++                    let transcript = result.bestTranscription.formattedString
++                    if !transcript.isEmpty {
++                        self.latestTranscript = transcript
++                        self.pushDraft(transcript)
++                    }
++                    if result.isFinal {
++                        self.resumeFinalizeIfNeeded()
++                        if self.isListening {
++                            self.stopEverything()
++                        }
++                    }
++                }
++                if let error {
++                    // Ignore expected cancellation errors when the user stops manually.
++                    let nsError = error as NSError
++                    let isCancelled = nsError.code == 216 || nsError.code == 301
++                    if !isCancelled && self.isListening {
++                        self.errorMessage = "语音识别已结束，已保留当前文字"
++                    }
++                    self.resumeFinalizeIfNeeded()
++                    if self.isListening {
++                        self.stopEverything()
++                    }
++                }
++            }
++        }
++
++        maxDurationTask?.cancel()
++        maxDurationTask = Task { [weak self] in
++            try? await Task.sleep(nanoseconds: Self.maxDurationSeconds * 1_000_000_000)
++            guard !Task.isCancelled, let self, self.isListening else { return }
++            self.errorMessage = "单次语音输入已达 60 秒上限"
++            await self.stopAndFinalize()
++        }
++    }
++
++    private func pushDraft(_ transcript: String) {
++        let base = initialDraft.trimmingCharacters(in: .whitespacesAndNewlines)
++        let combined: String
++        if base.isEmpty {
++            combined = transcript
++        } else {
++            let sep = (initialDraft.hasSuffix(" ") || initialDraft.hasSuffix("\n")) ? "" : " "
++            combined = initialDraft + sep + transcript
++        }
++        onDraftUpdate?(combined)
++    }
++
++    private func stopAudioCapture() {
++        if audioEngine.isRunning {
++            audioEngine.stop()
++        }
++        audioEngine.inputNode.removeTap(onBus: 0)
++        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
++    }
++
++    private func cleanupRecognition() {
++        recognitionTask?.cancel()
++        recognitionTask = nil
++        recognitionRequest = nil
++        removeAudioObservers()
++        onDraftUpdate = nil
++    }
++
++    private func stopEverything() {
++        isListening = false
++        isFinalizing = false
++        maxDurationTask?.cancel()
++        maxDurationTask = nil
++        stopAudioCapture()
++        recognitionRequest?.endAudio()
++        resumeFinalizeIfNeeded()
++        cleanupRecognition()
++    }
++
++    private func resumeFinalizeIfNeeded() {
++        if let cont = finalizeContinuation {
++            finalizeContinuation = nil
++            cont.resume()
++        }
++    }
++
++    // MARK: - Observers & Permissions
++
++    private func installAudioObservers() {
++        removeAudioObservers()
++        interruptionObserver = NotificationCenter.default.addObserver(
++            forName: AVAudioSession.interruptionNotification,
++            object: nil,
++            queue: .main
++        ) { [weak self] note in
++            guard let info = note.userInfo,
++                  let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
++                  let type = AVAudioSession.InterruptionType(rawValue: raw),
++                  type == .began else { return }
++            Task { @MainActor [weak self] in
++                self?.stopPreservingDraft()
++            }
++        }
++        routeChangeObserver = NotificationCenter.default.addObserver(
++            forName: AVAudioSession.routeChangeNotification,
++            object: nil,
++            queue: .main
++        ) { [weak self] note in
++            guard let info = note.userInfo,
++                  let raw = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
++                  let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
++                  reason == .oldDeviceUnavailable else { return }
++            Task { @MainActor [weak self] in
++                self?.stopPreservingDraft()
++            }
++        }
++    }
++
++    private func removeAudioObservers() {
++        if let interruptionObserver {
++            NotificationCenter.default.removeObserver(interruptionObserver)
++            self.interruptionObserver = nil
++        }
++        if let routeChangeObserver {
++            NotificationCenter.default.removeObserver(routeChangeObserver)
++            self.routeChangeObserver = nil
++        }
++    }
++
++    private func requestSpeechPermission() async -> Bool {
++        let status = SFSpeechRecognizer.authorizationStatus()
++        if status == .authorized { return true }
++        if status == .denied || status == .restricted { return false }
++        return await withCheckedContinuation { continuation in
++            SFSpeechRecognizer.requestAuthorization { result in
++                continuation.resume(returning: result == .authorized)
++            }
++        }
++    }
++
++    private func requestMicrophonePermission() async -> Bool {
++        switch AVAudioApplication.shared.recordPermission {
++        case .granted: return true
++        case .denied: return false
++        case .undetermined:
++            return await withCheckedContinuation { continuation in
++                AVAudioApplication.requestRecordPermission { granted in
++                    continuation.resume(returning: granted)
++                }
++            }
++        @unknown default:
++            return false
++        }
++    }
++}
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanel/Info.plist HermesPanel-1.21/HermesPanel/Info.plist
+--- HermesPanel-1.20/HermesPanel/Info.plist	2026-12-15 05:07:19.954426243 +0000
++++ HermesPanel-1.21/HermesPanel/Info.plist	2026-12-15 06:25:20.405586905 +0000
+@@ -35,6 +35,10 @@
+ 	</array>
+ 	<key>NSPhotoLibraryUsageDescription</key>
+ 	<string>选择图片发送给 Hermes。</string>
++	<key>NSSpeechRecognitionUsageDescription</key>
++	<string>将语音转成文字填入输入框。</string>
++	<key>NSMicrophoneUsageDescription</key>
++	<string>语音输入时需要使用麦克风。</string>
+ 	<key>NSLocalNetworkUsageDescription</key>
+ 	<string>连接同一局域网内的 Hermes 网关时需要使用本地网络。</string>
+ 	<key>ITSAppUsesNonExemptEncryption</key>
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanel/Views/CapabilitiesView.swift HermesPanel-1.21/HermesPanel/Views/CapabilitiesView.swift
+--- HermesPanel-1.20/HermesPanel/Views/CapabilitiesView.swift	2026-12-15 05:07:19.956426243 +0000
++++ HermesPanel-1.21/HermesPanel/Views/CapabilitiesView.swift	2026-12-15 06:30:57.016592000 +0000
+@@ -1,6 +1,6 @@
+ import SwiftUI
+ 
+-/// 设置 → 技能与工具：只读浏览网关已安装的技能与工具集。
++/// 设置 → 技能与工具：浏览并按网关能力开关已安装的技能与工具集（R-07）。
+ struct CapabilitiesView: View {
+     @EnvironmentObject private var store: AppStore
+     let onBack: () -> Void
+@@ -16,6 +16,14 @@
+         var id: String { rawValue }
+     }
+ 
++    private var canWriteSkills: Bool {
++        store.gatewayCapabilities.skillsWrite
++    }
++
++    private var canWriteToolsets: Bool {
++        store.gatewayCapabilities.toolsetsWrite
++    }
++
+     var body: some View {
+         VStack(spacing: 0) {
+             DarkHeader(title: "技能与工具", leadingTitle: "返回", onLeading: onBack)
+@@ -35,6 +43,12 @@
+                     } else if store.capabilitiesLoading && !store.capabilitiesLoaded {
+                         loadingCard
+                     } else {
++                        if let error = store.capabilitiesError {
++                            Text(error)
++                                .font(.system(size: 12))
++                                .foregroundStyle(Theme.danger)
++                                .padding(.horizontal, 4)
++                        }
+                         content
+                     }
+                 }
+@@ -43,11 +57,13 @@
+                 .padding(.bottom, 24)
+             }
+             .refreshable {
++                await store.probeRunsIfNeeded(force: true)
+                 await store.refreshCapabilities(force: true)
+             }
+         }
+         .background(Theme.bg)
+         .task {
++            await store.probeRunsIfNeeded()
+             await store.refreshCapabilities()
+         }
+         .sheet(item: $selectedSkill) { skill in
+@@ -76,7 +92,7 @@
+                         .contentShape(Rectangle())
+                 }
+                 .buttonStyle(.plain)
+-                .accessibilityIdentifier("capabilities.\\(option.rawValue)")
++                .accessibilityIdentifier("capability.tab.\(option.rawValue)")
+             }
+         }
+         .padding(4)
+@@ -163,12 +179,17 @@
+                     }
+                 }
+                 .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
+-                Text("点开查看完整说明。技能由服务器管理，手机上只读。")
++                Text(canWriteSkills
++                     ? "点开查看完整说明；切换开关会立即同步到服务器（必需技能不可关闭）。"
++                     : "点开查看完整说明。当前网关版本暂不支持手机端切换技能，呈只读展示。")
+                     .font(.system(size: 11))
+                     .foregroundStyle(Theme.textSecondary)
+                     .padding(.leading, 4)
+             }
+         case .toolsets:
++            if store.toolsetRestartBannerVisible {
++                restartBanner
++            }
+             let rows = filteredToolsets
+             if rows.isEmpty {
+                 emptyCard(needle.isEmpty ? "服务器没有返回工具集" : "没有匹配「\(query)」的工具集")
+@@ -186,7 +207,9 @@
+                     }
+                 }
+                 .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
+-                Text("工具在服务器上执行；启停与配置请在服务器上修改。")
++                Text(canWriteToolsets
++                     ? "工具集开关修改后保存在网关配置中，需重启网关后完全生效。"
++                     : "工具在服务器上执行；当前网关版本暂不支持手机端切换工具集。")
+                     .font(.system(size: 11))
+                     .foregroundStyle(Theme.textSecondary)
+                     .padding(.leading, 4)
+@@ -194,114 +217,209 @@
+         }
+     }
+ 
++    private var restartBanner: some View {
++        HStack(spacing: 8) {
++            Image(systemName: "exclamationmark.triangle.fill")
++                .font(.system(size: 13))
++                .foregroundStyle(Theme.warning)
++            Text("已保存，需重启网关后完全生效")
++                .font(.system(size: 12.5, weight: .medium))
++                .foregroundStyle(Theme.textPrimary)
++                .fixedSize(horizontal: false, vertical: true)
++            Spacer(minLength: 4)
++            Button {
++                store.toolsetRestartBannerVisible = false
++            } label: {
++                Image(systemName: "xmark")
++                    .font(.system(size: 11, weight: .semibold))
++                    .foregroundStyle(Theme.textSecondary)
++                    .frame(width: 24, height: 24)
++            }
++            .buttonStyle(.plain)
++            .accessibilityLabel("关闭提示")
++            .accessibilityIdentifier("capability.restartBanner.dismiss")
++        }
++        .padding(.horizontal, 12)
++        .padding(.vertical, 10)
++        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.warning.opacity(0.14)))
++        .overlay(
++            RoundedRectangle(cornerRadius: 12, style: .continuous)
++                .stroke(Theme.warning.opacity(0.35), lineWidth: 1)
++        )
++    }
++
+     private func skillRow(_ skill: SkillInfo) -> some View {
+-        Button {
+-            selectedSkill = skill
+-        } label: {
+-            VStack(alignment: .leading, spacing: 4) {
+-                HStack(spacing: 8) {
+-                    Text(skill.name)
+-                        .font(.system(size: 14, weight: .medium))
+-                        .foregroundStyle(Theme.textPrimary)
+-                        .lineLimit(1)
+-                    if let category = skill.category, !category.isEmpty {
+-                        Text(category)
+-                            .font(.system(size: 10, weight: .medium))
+-                            .foregroundStyle(Theme.accent)
+-                            .padding(.horizontal, 6)
+-                            .padding(.vertical, 2)
+-                            .background(Capsule().fill(Theme.accent.opacity(0.14)))
++        let busy = store.skillBusy.contains(skill.name)
++        return HStack(alignment: .center, spacing: 10) {
++            Button {
++                selectedSkill = skill
++            } label: {
++                VStack(alignment: .leading, spacing: 4) {
++                    HStack(spacing: 6) {
++                        Text(skill.name)
++                            .font(.system(size: 14, weight: .medium))
++                            .foregroundStyle(Theme.textPrimary)
++                            .lineLimit(1)
++                        if let category = skill.category, !category.isEmpty {
++                            statusPill(category, color: Theme.accent)
++                        }
++                        if skill.isEssential {
++                            statusPill("必需", color: Theme.warning)
++                        } else if skill.source != nil {
++                            statusPill(skill.sourceTitle, color: Theme.textSecondary)
++                        }
+                     }
+-                    Spacer(minLength: 6)
+-                    Image(systemName: "chevron.right")
+-                        .font(.system(size: 11, weight: .semibold))
++                    Text(skill.summary)
++                        .font(.system(size: 12))
+                         .foregroundStyle(Theme.textSecondary)
++                        .lineLimit(2)
++                        .multilineTextAlignment(.leading)
++                        .fixedSize(horizontal: false, vertical: true)
+                 }
+-                Text(skill.summary)
+-                    .font(.system(size: 12))
++                .frame(maxWidth: .infinity, alignment: .leading)
++                .contentShape(Rectangle())
++            }
++            .buttonStyle(.plain)
++
++            if canWriteSkills {
++                if busy {
++                    ProgressView().controlSize(.small)
++                        .frame(width: 51)
++                } else {
++                    Toggle("", isOn: Binding(
++                        get: { skill.isEnabled },
++                        set: { newValue in
++                            Task { await store.toggleSkill(skill, enabled: newValue) }
++                        }
++                    ))
++                    .labelsHidden()
++                    .tint(Theme.accent)
++                    .disabled(skill.isEssential || AppStore.isDemoMode)
++                    .accessibilityLabel(skill.isEssential ? "\(skill.name)（必需技能，不可关闭）" : "切换技能 \(skill.name)")
++                    .accessibilityIdentifier("capability.skill.toggle.\(skill.name)")
++                }
++            } else {
++                if skill.enabled != nil {
++                    statusPill(skill.isEnabled ? "已启用" : "已停用",
++                               color: skill.isEnabled ? .green : Theme.textSecondary)
++                }
++                Image(systemName: "chevron.right")
++                    .font(.system(size: 11, weight: .semibold))
+                     .foregroundStyle(Theme.textSecondary)
+-                    .lineLimit(2)
+-                    .multilineTextAlignment(.leading)
+-                    .fixedSize(horizontal: false, vertical: true)
+             }
+-            .padding(.horizontal, 14)
+-            .padding(.vertical, 11)
+-            .frame(maxWidth: .infinity, alignment: .leading)
+-            .contentShape(Rectangle())
+         }
+-        .buttonStyle(.plain)
+-        .accessibilityIdentifier("skill.\\(skill.name)")
++        .padding(.horizontal, 14)
++        .padding(.vertical, 11)
++        .accessibilityIdentifier("capability.skill.\(skill.name)")
+     }
+ 
+     private func toolsetRow(_ toolset: ToolsetInfo) -> some View {
+         let expanded = expandedToolset == toolset.id
+-        return Button {
+-            withAnimation(.easeInOut(duration: 0.16)) {
+-                expandedToolset = expanded ? nil : toolset.id
+-            }
+-        } label: {
+-            VStack(alignment: .leading, spacing: 6) {
+-                HStack(spacing: 8) {
+-                    Text(toolset.title)
+-                        .font(.system(size: 14, weight: .medium))
+-                        .foregroundStyle(Theme.textPrimary)
+-                        .lineLimit(1)
+-                    Spacer(minLength: 6)
+-                    statusPill(toolset.isEnabled ? "已启用" : "未启用",
+-                               color: toolset.isEnabled ? .green : Theme.textSecondary)
+-                    if toolset.isEnabled && !toolset.isConfigured {
+-                        statusPill("未配置", color: Theme.danger)
++        let busy = store.toolsetBusy.contains(toolset.name)
++        let pendingRestart = store.toolsetsPendingRestart.contains(toolset.name)
++        return VStack(alignment: .leading, spacing: 6) {
++            HStack(alignment: .center, spacing: 8) {
++                Button {
++                    withAnimation(.easeInOut(duration: 0.16)) {
++                        expandedToolset = expanded ? nil : toolset.id
+                     }
+-                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+-                        .font(.system(size: 11, weight: .semibold))
+-                        .foregroundStyle(Theme.textSecondary)
++                } label: {
++                    VStack(alignment: .leading, spacing: 4) {
++                        HStack(spacing: 6) {
++                            Text(toolset.title)
++                                .font(.system(size: 14, weight: .medium))
++                                .foregroundStyle(Theme.textPrimary)
++                                .lineLimit(1)
++                            if !canWriteToolsets {
++                                statusPill(toolset.isEnabled ? "已启用" : "未启用",
++                                           color: toolset.isEnabled ? .green : Theme.textSecondary)
++                            }
++                            if !toolset.isConfigured {
++                                statusPill("未配置", color: Theme.warning)
++                            }
++                            if pendingRestart {
++                                statusPill("待重启生效", color: Theme.warning)
++                            }
++                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
++                                .font(.system(size: 10.5, weight: .semibold))
++                                .foregroundStyle(Theme.textSecondary)
++                        }
++                        if toolset.name != toolset.title {
++                            Text(toolset.name)
++                                .font(.system(size: 11, design: .monospaced))
++                                .foregroundStyle(Theme.textSecondary)
++                        }
++                    }
++                    .frame(maxWidth: .infinity, alignment: .leading)
++                    .contentShape(Rectangle())
+                 }
+-                if toolset.name != toolset.title {
+-                    Text(toolset.name)
+-                        .font(.system(size: 11, design: .monospaced))
+-                        .foregroundStyle(Theme.textSecondary)
++                .buttonStyle(.plain)
++
++                if canWriteToolsets {
++                    if busy {
++                        ProgressView().controlSize(.small)
++                            .frame(width: 51)
++                    } else {
++                        Toggle("", isOn: Binding(
++                            get: { toolset.isEnabled },
++                            set: { newValue in
++                                Task { await store.toggleToolset(toolset, enabled: newValue) }
++                            }
++                        ))
++                        .labelsHidden()
++                        .tint(Theme.accent)
++                        .disabled(AppStore.isDemoMode)
++                        .accessibilityLabel("切换工具集 \(toolset.title)")
++                        .accessibilityIdentifier("capability.toolset.toggle.\(toolset.name)")
++                    }
+                 }
+-                if let description = toolset.description, !description.isEmpty {
+-                    Text(description)
++            }
++
++            if let description = toolset.description, !description.isEmpty {
++                Text(description)
++                    .font(.system(size: 12))
++                    .foregroundStyle(Theme.textSecondary)
++                    .multilineTextAlignment(.leading)
++                    .fixedSize(horizontal: false, vertical: true)
++            }
++
++            if !toolset.isConfigured && toolset.isEnabled {
++                Text("该工具集尚未完成服务器配置，启用后部分工具可能不可用。")
++                    .font(.system(size: 11))
++                    .foregroundStyle(Theme.warning)
++            }
++
++            if expanded {
++                let tools = toolset.toolList
++                if tools.isEmpty {
++                    Text("没有登记工具名")
+                         .font(.system(size: 12))
+                         .foregroundStyle(Theme.textSecondary)
+-                        .multilineTextAlignment(.leading)
+-                        .fixedSize(horizontal: false, vertical: true)
+-                }
+-                if expanded {
+-                    let tools = toolset.toolList
+-                    if tools.isEmpty {
+-                        Text("没有登记工具名")
+-                            .font(.system(size: 12))
+-                            .foregroundStyle(Theme.textSecondary)
+-                    } else {
+-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 108), spacing: 6, alignment: .leading)],
+-                                  alignment: .leading, spacing: 6) {
+-                            ForEach(tools, id: \.self) { tool in
+-                                Text(tool)
+-                                    .font(.system(size: 11.5, design: .monospaced))
+-                                    .foregroundStyle(Theme.textPrimary)
+-                                    .lineLimit(1)
+-                                    .padding(.horizontal, 8)
+-                                    .padding(.vertical, 4)
+-                                    .frame(maxWidth: .infinity, alignment: .leading)
+-                                    .background(
+-                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+-                                            .fill(Theme.inputBG)
+-                                    )
+-                            }
++                } else {
++                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 108), spacing: 6, alignment: .leading)],
++                              alignment: .leading, spacing: 6) {
++                        ForEach(tools, id: \.self) { tool in
++                            Text(tool)
++                                .font(.system(size: 11.5, design: .monospaced))
++                                .foregroundStyle(Theme.textPrimary)
++                                .lineLimit(1)
++                                .padding(.horizontal, 8)
++                                .padding(.vertical, 4)
++                                .frame(maxWidth: .infinity, alignment: .leading)
++                                .background(
++                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
++                                        .fill(Theme.inputBG)
++                                )
+                         }
+-                        .padding(.top, 2)
+                     }
++                    .padding(.top, 2)
+                 }
+             }
+-            .padding(.horizontal, 14)
+-            .padding(.vertical, 11)
+-            .frame(maxWidth: .infinity, alignment: .leading)
+-            .contentShape(Rectangle())
+         }
+-        .buttonStyle(.plain)
+-        .accessibilityIdentifier("toolset.\\(toolset.name)")
++        .padding(.horizontal, 14)
++        .padding(.vertical, 11)
++        .frame(maxWidth: .infinity, alignment: .leading)
++        .accessibilityIdentifier("capability.toolset.\(toolset.name)")
+     }
+ 
+     private func statusPill(_ text: String, color: Color) -> some View {
+@@ -366,13 +484,19 @@
+ 
+             ScrollView {
+                 VStack(alignment: .leading, spacing: 12) {
+-                    if let category = skill.category, !category.isEmpty {
+-                        Text(category)
+-                            .font(.system(size: 11, weight: .medium))
+-                            .foregroundStyle(Theme.accent)
+-                            .padding(.horizontal, 8)
+-                            .padding(.vertical, 3)
+-                            .background(Capsule().fill(Theme.accent.opacity(0.14)))
++                    HStack(spacing: 6) {
++                        if let category = skill.category, !category.isEmpty {
++                            pill(category, color: Theme.accent)
++                        }
++                        if skill.source != nil {
++                            pill("来源：\(skill.sourceTitle)", color: Theme.textSecondary)
++                        }
++                        if skill.enabledSource != nil {
++                            pill("状态来源：\(skill.enabledSourceTitle)", color: Theme.textSecondary)
++                        }
++                        if skill.isEssential {
++                            pill("必需技能", color: Theme.warning)
++                        }
+                     }
+                     Text(skill.description.isEmpty ? "（无说明）" : skill.description)
+                         .font(.system(size: 14))
+@@ -390,4 +514,13 @@
+         }
+         .background(Theme.bg)
+     }
++
++    private func pill(_ text: String, color: Color) -> some View {
++        Text(text)
++            .font(.system(size: 11, weight: .medium))
++            .foregroundStyle(color)
++            .padding(.horizontal, 8)
++            .padding(.vertical, 3)
++            .background(Capsule().fill(color.opacity(0.14)))
++    }
+ }
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanel/Views/ChatView.swift HermesPanel-1.21/HermesPanel/Views/ChatView.swift
+--- HermesPanel-1.20/HermesPanel/Views/ChatView.swift	2026-12-15 05:07:19.956426243 +0000
++++ HermesPanel-1.21/HermesPanel/Views/ChatView.swift	2026-12-15 06:31:36.811592588 +0000
+@@ -21,6 +21,7 @@
+ 
+ struct ChatView: View {
+     @EnvironmentObject private var store: AppStore
++    @Environment(\.scenePhase) private var scenePhase
+     @Binding var drawerOpen: Bool
+     @Binding var showSettings: Bool
+     /// Height of the whole screen's safe area, used to size the model picker
+@@ -46,6 +47,7 @@
+     @State private var editingMessage: ChatMessage?
+     @State private var editDraft = ""
+     @State private var sharePayload: SharePayload?
++    @StateObject private var voice = VoiceInputController()
+     /// True while the list should follow new content. Only the user changes it:
+     /// a growing message must not be mistaken for "scrolled up".
+     @State private var isNearBottom = true
+@@ -71,6 +73,10 @@
+         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pending.isEmpty
+     }
+ 
++    private var attachmentsAllowed: Bool {
++        conversation?.serverSessionID == nil || store.gatewayCapabilities.runsMultimodal
++    }
++
+     /// Picker rows keep the user's order so the "顺延" priority stays visible.
+     private var filteredModels: [ModelEntry] {
+         let query = modelQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+@@ -137,7 +143,32 @@
+         .safeAreaInset(edge: .bottom, spacing: 0) { inputBar }
+         .photosPicker(isPresented: $showPhotoPicker, selection: $photoItem, matching: .images)
+         .onChange(of: photoItem) { _, item in loadPhoto(item) }
+-        .onChange(of: conversation?.id) { _, _ in closeModelPicker() }
++        .onChange(of: conversation?.id) { _, _ in
++            closeModelPicker()
++            pending = []
++            voice.stopPreservingDraft()
++        }
++        .onChange(of: scenePhase) { _, phase in
++            if phase != .active {
++                voice.stopPreservingDraft()
++            }
++        }
++        .onChange(of: voice.errorMessage) { _, message in
++            if let message, !message.isEmpty {
++                store.notice = message
++                voice.errorMessage = nil
++            }
++        }
++        .alert("需要语音与麦克风权限", isPresented: $voice.showPermissionAlert) {
++            Button("去设置") {
++                if let url = URL(string: UIApplication.openSettingsURLString) {
++                    UIApplication.shared.open(url)
++                }
++            }
++            Button("取消", role: .cancel) {}
++        } message: {
++            Text(voice.permissionAlertMessage)
++        }
+         .fileImporter(isPresented: $showFilePicker,
+                       allowedContentTypes: [.data, .text, .image],
+                       allowsMultipleSelection: true) { result in
+@@ -562,6 +593,10 @@
+         VStack(spacing: 8) {
+             if !pending.isEmpty { pendingStrip }
+ 
++            if voice.isListening || voice.isFinalizing {
++                voiceStatusStrip
++            }
++
+             if let conversation, isStreaming, store.hasActiveRun(conversation.id) {
+                 HStack(spacing: 0) {
+                     Button {
+@@ -581,25 +616,39 @@
+             }
+ 
+             HStack(alignment: .bottom, spacing: 8) {
+-                Menu {
+-                    Button {
+-                        showPhotoPicker = true
++                if attachmentsAllowed {
++                    Menu {
++                        Button {
++                            showPhotoPicker = true
++                        } label: {
++                            Label("照片", systemImage: "photo")
++                        }
++                        Button {
++                            showFilePicker = true
++                        } label: {
++                            Label("文件", systemImage: "folder")
++                        }
+                     } label: {
+-                        Label("照片", systemImage: "photo")
++                        Image(systemName: "plus")
++                            .font(.system(size: 18, weight: .semibold))
++                            .foregroundStyle(.white)
++                            .frame(width: 40, height: 40)
++                            .background(Circle().fill(Theme.accent))
+                     }
++                    .accessibilityLabel("添加图片或文件")
++                } else {
+                     Button {
+-                        showFilePicker = true
++                        store.notice = "服务器会话暂不支持图片或文件，只能发送文字"
+                     } label: {
+-                        Label("文件", systemImage: "folder")
++                        Image(systemName: "plus")
++                            .font(.system(size: 18, weight: .semibold))
++                            .foregroundStyle(.white)
++                            .frame(width: 40, height: 40)
++                            .background(Circle().fill(Theme.accent.opacity(0.35)))
+                     }
+-                } label: {
+-                    Image(systemName: "plus")
+-                        .font(.system(size: 18, weight: .semibold))
+-                        .foregroundStyle(.white)
+-                        .frame(width: 40, height: 40)
+-                        .background(Circle().fill(Theme.accent))
++                    .buttonStyle(.plain)
++                    .accessibilityLabel("当前服务器会话暂不支持附件")
+                 }
+-                .accessibilityLabel("添加图片或文件")
+ 
+                 TextField("消息", text: $draft, axis: .vertical)
+                     .font(.system(size: 15))
+@@ -650,6 +699,23 @@
+                 .accessibilityIdentifier("model.pill")
+                 .accessibilityLabel("当前模型 \(activeModel?.label ?? "未选择")")
+ 
++                Button {
++                    toggleVoiceInput()
++                } label: {
++                    Image(systemName: voice.isListening ? "stop.circle.fill" : "mic.fill")
++                        .font(.system(size: 16, weight: .semibold))
++                        .foregroundStyle(voice.isListening ? .white : Theme.textPrimary)
++                        .frame(width: 36, height: 36)
++                        .background(
++                            Circle().fill(voice.isListening ? Theme.danger : Theme.inputBG)
++                        )
++                }
++                .buttonStyle(.plain)
++                .disabled(isStreaming || voice.isFinalizing)
++                .opacity(isStreaming || voice.isFinalizing ? 0.45 : 1)
++                .accessibilityLabel(voice.isListening ? "停止语音输入" : "语音输入")
++                .accessibilityIdentifier("voice.mic")
++
+                 Button(action: sendOrStop) {
+                     Image(systemName: isStreaming ? "stop.fill" : "arrow.up")
+                         .font(.system(size: 16, weight: .bold))
+@@ -659,7 +725,7 @@
+                             Circle().fill(canSend || isStreaming ? Theme.accent : Theme.accent.opacity(0.35))
+                         )
+                 }
+-                .disabled(!canSend && !isStreaming)
++                .disabled((!canSend && !isStreaming) || voice.isFinalizing)
+                 .accessibilityLabel(isStreaming ? "停止" : "发送")
+             }
+         }
+@@ -679,6 +745,28 @@
+         }
+     }
+ 
++    private var voiceStatusStrip: some View {
++        HStack(spacing: 8) {
++            Circle()
++                .fill(Theme.danger)
++                .frame(width: 8, height: 8)
++            Text(voice.isFinalizing ? "正在整理语音识别结果…" : "正在聆听…（最长 60 秒）")
++                .font(.system(size: 12, weight: .medium))
++                .foregroundStyle(Theme.textPrimary)
++            Spacer(minLength: 4)
++            Button("取消") {
++                voice.cancel()
++            }
++            .font(.system(size: 12, weight: .medium))
++            .foregroundStyle(Theme.danger)
++            .buttonStyle(.plain)
++            .accessibilityIdentifier("voice.cancel")
++        }
++        .padding(.horizontal, 12)
++        .padding(.vertical, 6)
++        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.inputBG))
++    }
++
+     private var pendingStrip: some View {
+         ScrollView(.horizontal, showsIndicators: false) {
+             HStack(spacing: 8) {
+@@ -691,6 +779,15 @@
+                             .font(.system(size: 11))
+                             .foregroundStyle(Theme.textPrimary)
+                             .lineLimit(1)
++                        if attachment.isTruncated == true {
++                            Text("已截断")
++                                .font(.system(size: 9.5, weight: .medium))
++                                .foregroundStyle(Theme.warning)
++                        } else if let note = attachment.placeholderNote, !note.isEmpty {
++                            Text(note == "空文件" ? "空文件" : "仅文件名")
++                                .font(.system(size: 9.5, weight: .medium))
++                                .foregroundStyle(Theme.textSecondary)
++                        }
+                         Button {
+                             pending.removeAll { $0.id == attachment.id }
+                         } label: {
+@@ -864,14 +961,38 @@
+         modelQuery = ""
+     }
+ 
++    private func toggleVoiceInput() {
++        UIImpactFeedbackGenerator(style: .light).impactOccurred()
++        if voice.isListening {
++            Task { await voice.stopAndFinalize() }
++            return
++        }
++        closeModelPicker()
++        voice.start(initialDraft: draft) { updated in
++            draft = updated
++        }
++    }
++
+     private func sendOrStop() {
+         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+         if isStreaming {
+             if let conversation { store.stopStreaming(conversation.id) }
+             return
+         }
++        if voice.isListening {
++            Task {
++                await voice.stopAndFinalize()
++                performSend()
++            }
++            return
++        }
++        performSend()
++    }
++
++    private func performSend() {
+         isNearBottom = true
+-        store.send(text: draft, attachments: pending)
++        let sent = store.send(text: draft, attachments: pending)
++        guard sent else { return }
+         draft = ""
+         pending = []
+         closeModelPicker()
+@@ -894,22 +1015,37 @@
+ 
+     private func loadFiles(_ result: Result<[URL], Error>) {
+         guard case let .success(urls) = result else { return }
++        var truncatedCount = 0
++        var placeholderCount = 0
++        var failedCount = 0
+         for url in urls {
+             let scoped = url.startAccessingSecurityScopedResource()
+             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+ 
+             let name = url.lastPathComponent
+-            guard let data = try? Data(contentsOf: url) else { continue }
++            guard let data = try? Data(contentsOf: url) else {
++                failedCount += 1
++                continue
++            }
+             let isImage = (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType?.conforms(to: .image) ?? false
+ 
+             if isImage, let prepared = ImagePrep.prepare(data) {
+                 pending.append(ChatAttachment(name: name, kind: .image, data: prepared))
+                 warnIfOversized(prepared)
+             } else {
+-                let snippet = String(data: data.prefix(20_000), encoding: .utf8)
+-                pending.append(ChatAttachment(name: name, kind: .file, data: nil, textBody: snippet))
++                let attachment = AttachmentPrep.classifyFile(name: name, data: data)
++                if attachment.isTruncated == true { truncatedCount += 1 }
++                if attachment.placeholderNote != nil { placeholderCount += 1 }
++                pending.append(attachment)
+             }
+         }
++        var notes: [String] = []
++        if truncatedCount > 0 { notes.append("\(truncatedCount) 个文本文件超过 20,000 字已截断") }
++        if placeholderCount > 0 { notes.append("\(placeholderCount) 个文件不支持预览或为空，仅保留文件名") }
++        if failedCount > 0 { notes.append("\(failedCount) 个文件读取失败") }
++        if !notes.isEmpty {
++            store.notice = notes.joined(separator: "；")
++        }
+     }
+ 
+     /// ImagePrep can give up after six passes; say so instead of failing silently.
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanel/Views/JobRunsView.swift HermesPanel-1.21/HermesPanel/Views/JobRunsView.swift
+--- HermesPanel-1.20/HermesPanel/Views/JobRunsView.swift	1970-01-01 00:00:00.000000000 +0000
++++ HermesPanel-1.21/HermesPanel/Views/JobRunsView.swift	2026-12-15 06:30:57.058592002 +0000
+@@ -0,0 +1,528 @@
++import SwiftUI
++import UIKit
++
++/// R-05: Scheduled job run history sheet (paginated list + push detail view).
++struct JobRunsView: View {
++    @EnvironmentObject private var store: AppStore
++    @Environment(\.dismiss) private var dismiss
++
++    let job: CronJob
++
++    @State private var runs: [CronRun] = []
++    @State private var hasMore = false
++    @State private var nextBefore: String?
++    @State private var loading = false
++    @State private var loadingMore = false
++    @State private var errorMessage: String?
++    @State private var loadedOnce = false
++
++    private var hasRunningItem: Bool {
++        runs.contains { $0.isRunning }
++    }
++
++    var body: some View {
++        NavigationStack {
++            Group {
++                if let error = errorMessage, runs.isEmpty {
++                    errorState(error)
++                } else if loading && !loadedOnce {
++                    loadingState
++                } else if runs.isEmpty {
++                    emptyState
++                } else {
++                    listContent
++                }
++            }
++            .frame(maxWidth: .infinity, maxHeight: .infinity)
++            .background(Theme.bg)
++            .navigationTitle("\(job.title) · 运行记录")
++            .navigationBarTitleDisplayMode(.inline)
++            .toolbar {
++                ToolbarItem(placement: .topBarLeading) {
++                    Button("关闭") { dismiss() }
++                        .foregroundStyle(Theme.accent)
++                        .accessibilityIdentifier("jobruns.close")
++                }
++                ToolbarItem(placement: .topBarTrailing) {
++                    Button {
++                        Task { await loadInitial() }
++                    } label: {
++                        Image(systemName: "arrow.clockwise")
++                            .foregroundStyle(Theme.accent)
++                    }
++                    .disabled(loading)
++                    .accessibilityLabel("刷新运行记录")
++                    .accessibilityIdentifier("jobruns.refresh")
++                }
++            }
++        }
++        .task {
++            await loadInitial()
++        }
++        .task(id: hasRunningItem) {
++            guard hasRunningItem else { return }
++            while !Task.isCancelled {
++                try? await Task.sleep(nanoseconds: 5_000_000_000)
++                if Task.isCancelled { break }
++                await refreshHeadSilently()
++            }
++        }
++    }
++
++    // MARK: - States
++
++    private var loadingState: some View {
++        HStack(spacing: 10) {
++            ProgressView()
++            Text("正在读取运行记录…")
++                .font(.system(size: 13))
++                .foregroundStyle(Theme.textSecondary)
++        }
++        .padding(.vertical, 40)
++    }
++
++    private var emptyState: some View {
++        VStack(spacing: 8) {
++            Image(systemName: "clock.badge.questionmark")
++                .font(.system(size: 28))
++                .foregroundStyle(Theme.textSecondary)
++            Text("暂无运行记录")
++                .font(.system(size: 14, weight: .medium))
++                .foregroundStyle(Theme.textPrimary)
++            Text("该任务执行后，每次运行的耗时与输出会记录在这里。")
++                .font(.system(size: 12))
++                .foregroundStyle(Theme.textSecondary)
++                .multilineTextAlignment(.center)
++        }
++        .padding(.horizontal, 28)
++        .padding(.vertical, 40)
++    }
++
++    private func errorState(_ message: String) -> some View {
++        VStack(spacing: 12) {
++            Text(message)
++                .font(.system(size: 13))
++                .foregroundStyle(Theme.danger)
++                .multilineTextAlignment(.center)
++            Button("重试") {
++                Task { await loadInitial() }
++            }
++            .font(.system(size: 13, weight: .semibold))
++            .foregroundStyle(Theme.accent)
++            .buttonStyle(.plain)
++        }
++        .padding(24)
++    }
++
++    private var listContent: some View {
++        ScrollView {
++            LazyVStack(spacing: 10) {
++                if let error = errorMessage {
++                    Text(error)
++                        .font(.system(size: 12))
++                        .foregroundStyle(Theme.danger)
++                        .frame(maxWidth: .infinity, alignment: .leading)
++                        .padding(.horizontal, 4)
++                }
++
++                ForEach(runs) { run in
++                    NavigationLink {
++                        JobRunDetailView(job: job, initialRun: run) {
++                            Task { await loadInitial() }
++                        }
++                        .environmentObject(store)
++                    } label: {
++                        runRow(run)
++                    }
++                    .buttonStyle(.plain)
++                    .accessibilityIdentifier("jobruns.row.\(run.id)")
++                }
++
++                if hasMore {
++                    Button {
++                        Task { await loadMore() }
++                    } label: {
++                        HStack(spacing: 6) {
++                            if loadingMore {
++                                ProgressView().controlSize(.small)
++                            }
++                            Text(loadingMore ? "加载中…" : "加载更多")
++                                .font(.system(size: 13, weight: .medium))
++                                .foregroundStyle(Theme.accent)
++                        }
++                        .frame(maxWidth: .infinity)
++                        .frame(height: 40)
++                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
++                    }
++                    .buttonStyle(.plain)
++                    .disabled(loadingMore)
++                    .accessibilityIdentifier("jobruns.loadMore")
++                }
++            }
++            .padding(.horizontal, 14)
++            .padding(.top, 12)
++            .padding(.bottom, 24)
++        }
++        .refreshable {
++            await loadInitial()
++        }
++        .accessibilityIdentifier("jobruns.list")
++    }
++
++    private func runRow(_ run: CronRun) -> some View {
++        let tint = Self.statusColor(for: run)
++        return VStack(alignment: .leading, spacing: 6) {
++            HStack(spacing: 8) {
++                HStack(spacing: 4) {
++                    Image(systemName: run.statusIcon)
++                        .font(.system(size: 11, weight: .semibold))
++                    Text(run.statusTitle)
++                        .font(.system(size: 11.5, weight: .semibold))
++                }
++                .foregroundStyle(tint)
++                .padding(.horizontal, 8)
++                .padding(.vertical, 3)
++                .background(Capsule().fill(tint.opacity(0.14)))
++
++                Text(run.primaryTimeText)
++                    .font(.system(size: 12, design: .monospaced))
++                    .foregroundStyle(Theme.textPrimary)
++
++                Spacer(minLength: 4)
++
++                Text(run.durationText)
++                    .font(.system(size: 11.5))
++                    .foregroundStyle(Theme.textSecondary)
++
++                Image(systemName: "chevron.right")
++                    .font(.system(size: 10.5, weight: .semibold))
++                    .foregroundStyle(Theme.textSecondary)
++            }
++
++            if let error = run.error, !error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
++                Text(error.trimmingCharacters(in: .whitespacesAndNewlines))
++                    .font(.system(size: 12))
++                    .foregroundStyle(Theme.danger)
++                    .lineLimit(2)
++                    .multilineTextAlignment(.leading)
++            } else if let preview = run.outputPreview, !preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
++                Text(preview.trimmingCharacters(in: .whitespacesAndNewlines))
++                    .font(.system(size: 12))
++                    .foregroundStyle(Theme.textSecondary)
++                    .lineLimit(2)
++                    .multilineTextAlignment(.leading)
++            }
++        }
++        .padding(12)
++        .frame(maxWidth: .infinity, alignment: .leading)
++        .background(
++            RoundedRectangle(cornerRadius: 13, style: .continuous)
++                .fill(run.isFailure ? Theme.danger.opacity(0.08) : Theme.card)
++        )
++        .overlay(
++            RoundedRectangle(cornerRadius: 13, style: .continuous)
++                .stroke(run.isFailure ? Theme.danger.opacity(0.32) : Theme.hairline, lineWidth: 1)
++        )
++    }
++
++    // MARK: - Networking
++
++    private func loadInitial() async {
++        guard !loading else { return }
++        loading = true
++        defer { loading = false }
++        do {
++            let page = try await store.fetchJobRuns(jobID: job.id, limit: 20, before: nil)
++            runs = page.runs
++            hasMore = page.hasMore
++            nextBefore = page.nextBefore
++            errorMessage = nil
++            loadedOnce = true
++        } catch is CancellationError {
++        } catch {
++            errorMessage = AppStore.friendly(error)
++        }
++    }
++
++    private func refreshHeadSilently() async {
++        guard !loading else { return }
++        do {
++            let page = try await store.fetchJobRuns(jobID: job.id, limit: 20, before: nil)
++            let incomingIDs = Set(page.runs.map(\.id))
++            let tail = runs.filter { !incomingIDs.contains($0.id) }
++            runs = page.runs + tail
++            if tail.isEmpty {
++                hasMore = page.hasMore
++                nextBefore = page.nextBefore
++            }
++        } catch {}
++    }
++
++    private func loadMore() async {
++        guard !loadingMore, hasMore, let cursor = nextBefore, !cursor.isEmpty else { return }
++        loadingMore = true
++        defer { loadingMore = false }
++        do {
++            let page = try await store.fetchJobRuns(jobID: job.id, limit: 20, before: cursor)
++            var existing = Set(runs.map(\.id))
++            for item in page.runs where existing.insert(item.id).inserted {
++                runs.append(item)
++            }
++            hasMore = page.hasMore
++            nextBefore = page.nextBefore
++            errorMessage = nil
++        } catch is CancellationError {
++        } catch {
++            errorMessage = AppStore.friendly(error)
++        }
++    }
++
++    static func statusColor(for run: CronRun) -> Color {
++        switch run.normalizedStatus {
++        case "completed": return .green
++        case "failed", "cancelled", "missed": return Theme.danger
++        case "running": return Theme.accent
++        case "claimed": return Theme.warning
++        default: return Theme.textSecondary
++        }
++    }
++}
++
++/// Detail page for one historical cron run.
++private struct JobRunDetailView: View {
++    @EnvironmentObject private var store: AppStore
++
++    let job: CronJob
++    let initialRun: CronRun
++    let onRerunTriggered: () -> Void
++
++    @State private var run: CronRun
++    @State private var loadingDetail = false
++    @State private var detailError: String?
++    @State private var rerunning = false
++
++    init(job: CronJob, initialRun: CronRun, onRerunTriggered: @escaping () -> Void) {
++        self.job = job
++        self.initialRun = initialRun
++        self.onRerunTriggered = onRerunTriggered
++        _run = State(initialValue: initialRun)
++    }
++
++    var body: some View {
++        ScrollView {
++            VStack(alignment: .leading, spacing: 12) {
++                headerCard
++                timestampsCard
++
++                if let error = run.error, !error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
++                    errorCard(error)
++                }
++
++                outputCard
++
++                if let detailError {
++                    Text("读取完整输出失败：\(detailError)")
++                        .font(.system(size: 12))
++                        .foregroundStyle(Theme.danger)
++                        .padding(.horizontal, 4)
++                }
++
++                if run.isFailure {
++                    rerunButton
++                }
++            }
++            .padding(.horizontal, 14)
++            .padding(.top, 12)
++            .padding(.bottom, 28)
++        }
++        .background(Theme.bg)
++        .navigationTitle("运行详情")
++        .navigationBarTitleDisplayMode(.inline)
++        .task {
++            await loadDetail()
++        }
++    }
++
++    private var headerCard: some View {
++        let tint = JobRunsView.statusColor(for: run)
++        return HStack(spacing: 10) {
++            HStack(spacing: 5) {
++                Image(systemName: run.statusIcon)
++                    .font(.system(size: 13, weight: .semibold))
++                Text(run.statusTitle)
++                    .font(.system(size: 13, weight: .semibold))
++            }
++            .foregroundStyle(tint)
++            .padding(.horizontal, 10)
++            .padding(.vertical, 5)
++            .background(Capsule().fill(tint.opacity(0.14)))
++
++            Spacer(minLength: 4)
++
++            if let delivery = run.deliveryOutcome, !delivery.isEmpty {
++                Text("投递：\(delivery)")
++                    .font(.system(size: 12))
++                    .foregroundStyle(Theme.textSecondary)
++            }
++        }
++        .padding(14)
++        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
++    }
++
++    private var timestampsCard: some View {
++        VStack(spacing: 8) {
++            timeRow("排队时间", CronRun.formatTimestamp(run.claimedAt, full: true))
++            Divider().overlay(Theme.hairline)
++            timeRow("开始时间", CronRun.formatTimestamp(run.startedAt, full: true))
++            Divider().overlay(Theme.hairline)
++            timeRow("结束时间", CronRun.formatTimestamp(run.finishedAt, full: true))
++            Divider().overlay(Theme.hairline)
++            timeRow("耗时", run.durationText)
++        }
++        .padding(14)
++        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
++    }
++
++    private func timeRow(_ label: String, _ value: String) -> some View {
++        HStack {
++            Text(label)
++                .font(.system(size: 12.5))
++                .foregroundStyle(Theme.textSecondary)
++            Spacer(minLength: 8)
++            Text(value)
++                .font(.system(size: 12.5, design: .monospaced))
++                .foregroundStyle(Theme.textPrimary)
++        }
++    }
++
++    private func errorCard(_ text: String) -> some View {
++        VStack(alignment: .leading, spacing: 8) {
++            HStack {
++                Label("错误信息", systemImage: "exclamationmark.octagon.fill")
++                    .font(.system(size: 12.5, weight: .semibold))
++                    .foregroundStyle(Theme.danger)
++                Spacer()
++                Button("复制") {
++                    UIPasteboard.general.string = text
++                    store.notice = "已复制错误信息"
++                }
++                .font(.system(size: 12, weight: .medium))
++                .foregroundStyle(Theme.accent)
++                .buttonStyle(.plain)
++            }
++            Text(text)
++                .font(.system(size: 12.5, design: .monospaced))
++                .foregroundStyle(Theme.textPrimary)
++                .textSelection(.enabled)
++                .fixedSize(horizontal: false, vertical: true)
++        }
++        .padding(14)
++        .frame(maxWidth: .infinity, alignment: .leading)
++        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.danger.opacity(0.08)))
++        .overlay(
++            RoundedRectangle(cornerRadius: 14, style: .continuous)
++                .stroke(Theme.danger.opacity(0.32), lineWidth: 1)
++        )
++    }
++
++    private var outputCard: some View {
++        let bodyText = (run.output ?? run.outputPreview ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
++        return VStack(alignment: .leading, spacing: 8) {
++            HStack {
++                Text("运行输出")
++                    .font(.system(size: 12.5, weight: .semibold))
++                    .foregroundStyle(Theme.textPrimary)
++                if loadingDetail {
++                    ProgressView().controlSize(.mini)
++                }
++                Spacer()
++                if !bodyText.isEmpty {
++                    Button("复制") {
++                        UIPasteboard.general.string = bodyText
++                        store.notice = "已复制运行输出"
++                    }
++                    .font(.system(size: 12, weight: .medium))
++                    .foregroundStyle(Theme.accent)
++                    .buttonStyle(.plain)
++                    .accessibilityIdentifier("jobruns.copyOutput")
++                }
++            }
++
++            if run.outputTruncated == true {
++                HStack(spacing: 6) {
++                    Image(systemName: "exclamationmark.triangle.fill")
++                        .font(.system(size: 11))
++                        .foregroundStyle(Theme.warning)
++                    Text("输出超过 200,000 字符，已由服务器截断")
++                        .font(.system(size: 11.5))
++                        .foregroundStyle(Theme.warning)
++                }
++                .padding(.horizontal, 10)
++                .padding(.vertical, 6)
++                .frame(maxWidth: .infinity, alignment: .leading)
++                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Theme.warning.opacity(0.12)))
++            }
++
++            if bodyText.isEmpty {
++                Text("本次运行无文本输出")
++                    .font(.system(size: 12.5))
++                    .foregroundStyle(Theme.textSecondary)
++                    .padding(.vertical, 8)
++            } else {
++                Text(bodyText)
++                    .font(.system(size: 13))
++                    .foregroundStyle(Theme.textPrimary)
++                    .textSelection(.enabled)
++                    .fixedSize(horizontal: false, vertical: true)
++            }
++        }
++        .padding(14)
++        .frame(maxWidth: .infinity, alignment: .leading)
++        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
++    }
++
++    private var rerunButton: some View {
++        Button {
++            guard !rerunning else { return }
++            rerunning = true
++            Task {
++                await store.runJobNow(job)
++                rerunning = false
++                onRerunTriggered()
++            }
++        } label: {
++            HStack(spacing: 6) {
++                if rerunning {
++                    ProgressView().controlSize(.small).tint(.white)
++                } else {
++                    Image(systemName: "arrow.clockwise")
++                        .font(.system(size: 13, weight: .semibold))
++                }
++                Text(rerunning ? "正在触发…" : "重新运行")
++                    .font(.system(size: 14, weight: .semibold))
++            }
++            .foregroundStyle(.white)
++            .frame(maxWidth: .infinity)
++            .frame(height: 44)
++            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.accent))
++        }
++        .buttonStyle(.plain)
++        .disabled(rerunning || store.jobBusy.contains(job.id))
++        .accessibilityLabel("重新运行该定时任务")
++        .accessibilityIdentifier("jobruns.rerun")
++    }
++
++    private func loadDetail() async {
++        guard !loadingDetail else { return }
++        loadingDetail = true
++        defer { loadingDetail = false }
++        do {
++            let detail = try await store.fetchJobRunDetail(jobID: job.id, runID: run.id)
++            run = run.mergingDetail(detail)
++            detailError = nil
++        } catch is CancellationError {
++        } catch {
++            detailError = AppStore.friendly(error)
++        }
++    }
++}
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanel/Views/MessageBubble.swift HermesPanel-1.21/HermesPanel/Views/MessageBubble.swift
+--- HermesPanel-1.20/HermesPanel/Views/MessageBubble.swift	2026-12-15 05:07:19.956426243 +0000
++++ HermesPanel-1.21/HermesPanel/Views/MessageBubble.swift	2026-12-15 06:31:36.807592588 +0000
+@@ -31,6 +31,7 @@
+     /// nil = follow the default (open while running, collapsed once finished).
+     @State private var expanded: Bool?
+     @State private var confirmChoice: String?
++    @State private var previewAttachment: ChatAttachment?
+     /// Measured height of the expanded step list, clamped so it scrolls inside a
+     /// bounded window instead of stretching the bubble without limit.
+     @State private var stepsHeight: CGFloat = 0
+@@ -127,6 +128,9 @@
+         } message: {
+             Text(confirmMessage)
+         }
++        .sheet(item: $previewAttachment) { item in
++            ImageAttachmentPreviewSheet(attachment: item)
++        }
+     }
+ 
+     // MARK: - Activity steps
+@@ -490,12 +494,49 @@
+     @ViewBuilder
+     private var attachments: some View {
+         ForEach(message.attachments) { attachment in
+-            if attachment.kind == .image, let data = attachment.data, let image = UIImage(data: data) {
+-                Image(uiImage: image)
+-                    .resizable()
+-                    .scaledToFill()
+-                    .frame(width: 168, height: 168)
+-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
++            if attachment.kind == .image {
++                if let data = attachment.data, let image = UIImage(data: data) {
++                    Button {
++                        previewAttachment = attachment
++                    } label: {
++                        Image(uiImage: image)
++                            .resizable()
++                            .scaledToFill()
++                            .frame(width: 168, height: 168)
++                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
++                    }
++                    .buttonStyle(.plain)
++                    .accessibilityLabel("查看图片 \(attachment.name)")
++                } else if let rawURL = attachment.remoteURL, let url = URL(string: rawURL) {
++                    Button {
++                        previewAttachment = attachment
++                    } label: {
++                        AsyncImage(url: url) { phase in
++                            switch phase {
++                            case let .success(img):
++                                img.resizable()
++                                    .scaledToFill()
++                                    .frame(width: 168, height: 168)
++                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
++                            case .empty:
++                                ZStack {
++                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
++                                        .fill(Theme.stroke.opacity(0.08))
++                                    ProgressView()
++                                }
++                                .frame(width: 168, height: 168)
++                            case .failure:
++                                imageFallbackChip(attachment.name)
++                            @unknown default:
++                                imageFallbackChip(attachment.name)
++                            }
++                        }
++                    }
++                    .buttonStyle(.plain)
++                    .accessibilityLabel("查看图片 \(attachment.name)")
++                } else {
++                    imageFallbackChip(attachment.name)
++                }
+             } else {
+                 HStack(spacing: 7) {
+                     Image(systemName: "doc.fill")
+@@ -505,6 +546,16 @@
+                         .font(.system(size: 12.5))
+                         .foregroundStyle(Theme.textPrimary)
+                         .lineLimit(1)
++                    if let note = attachment.placeholderNote, !note.isEmpty {
++                        Text(note)
++                            .font(.system(size: 10))
++                            .foregroundStyle(Theme.textSecondary)
++                            .lineLimit(1)
++                    } else if attachment.isTruncated == true {
++                        Text("已截断")
++                            .font(.system(size: 10, weight: .medium))
++                            .foregroundStyle(Theme.warning)
++                    }
+                     Spacer(minLength: 0)
+                 }
+                 .padding(.horizontal, 9)
+@@ -517,6 +568,24 @@
+         }
+     }
+ 
++    private func imageFallbackChip(_ name: String) -> some View {
++        HStack(spacing: 6) {
++            Image(systemName: "photo")
++                .font(.system(size: 12))
++                .foregroundStyle(Theme.textSecondary)
++            Text("[图片] \(name)")
++                .font(.system(size: 12))
++                .foregroundStyle(Theme.textSecondary)
++                .lineLimit(1)
++        }
++        .padding(.horizontal, 9)
++        .padding(.vertical, 7)
++        .background(
++            RoundedRectangle(cornerRadius: 9, style: .continuous)
++                .fill(Theme.stroke.opacity(0.06))
++        )
++    }
++
+     static func timeText(_ date: Date) -> String {
+         let formatter = DateFormatter()
+         formatter.dateFormat = "HH:mm"
+@@ -560,3 +629,50 @@
+         .accessibilityLabel("正在回复")
+     }
+ }
++
++
++/// Full-screen preview sheet for local or remote image attachments.
++private struct ImageAttachmentPreviewSheet: View {
++    let attachment: ChatAttachment
++    @Environment(\.dismiss) private var dismiss
++
++    var body: some View {
++        VStack(spacing: 0) {
++            DarkHeader(title: attachment.name.isEmpty ? "图片" : attachment.name,
++                       leadingTitle: "关闭",
++                       onLeading: { dismiss() })
++            ZStack {
++                Theme.bg.ignoresSafeArea()
++                if let data = attachment.data, let uiImage = UIImage(data: data) {
++                    Image(uiImage: uiImage)
++                        .resizable()
++                        .scaledToFit()
++                        .padding(12)
++                } else if let rawURL = attachment.remoteURL, let url = URL(string: rawURL) {
++                    AsyncImage(url: url) { phase in
++                        switch phase {
++                        case let .success(img):
++                            img.resizable()
++                                .scaledToFit()
++                                .padding(12)
++                        case .empty:
++                            ProgressView()
++                        case .failure:
++                            Text("图片加载失败")
++                                .font(.system(size: 13))
++                                .foregroundStyle(Theme.textSecondary)
++                        @unknown default:
++                            EmptyView()
++                        }
++                    }
++                } else {
++                    Text("[图片]")
++                        .font(.system(size: 14))
++                        .foregroundStyle(Theme.textSecondary)
++                }
++            }
++            .frame(maxWidth: .infinity, maxHeight: .infinity)
++        }
++        .background(Theme.bg)
++    }
++}
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanel/Views/RootView.swift HermesPanel-1.21/HermesPanel/Views/RootView.swift
+--- HermesPanel-1.20/HermesPanel/Views/RootView.swift	2026-12-15 05:08:54.313427659 +0000
++++ HermesPanel-1.21/HermesPanel/Views/RootView.swift	2026-12-15 06:31:36.807592588 +0000
+@@ -87,6 +87,11 @@
+         .onChange(of: showSettings) { _, _ in
+             Self.applyWindowAppearance(store.appearance)
+         }
++        .onChange(of: store.notificationRouteNonce) { _, _ in
++            drawerOpen = false
++            showSettings = false
++            menu = nil
++        }
+         .onChange(of: scenePhase) { _, phase in
+             if phase == .active {
+                 Self.applyWindowAppearance(store.appearance)
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanel/Views/RoutinesView.swift HermesPanel-1.21/HermesPanel/Views/RoutinesView.swift
+--- HermesPanel-1.20/HermesPanel/Views/RoutinesView.swift	2026-12-15 05:08:54.323427659 +0000
++++ HermesPanel-1.21/HermesPanel/Views/RoutinesView.swift	2026-12-15 06:31:36.806592588 +0000
+@@ -56,6 +56,7 @@
+     let onBack: () -> Void
+ 
+     @State private var editor: JobDraft?
++    @State private var runsJob: CronJob?
+     @State private var pendingDelete: CronJob?
+     @State private var filter: JobFilter = .all
+ 
+@@ -117,12 +118,17 @@
+         }
+         .background(Theme.bg)
+         .task {
++            await store.probeRunsIfNeeded()
+             await store.refreshJobs()
+         }
+         .sheet(item: $editor) { draft in
+             JobEditorView(draft: draft)
+                 .environmentObject(store)
+         }
++        .sheet(item: $runsJob) { job in
++            JobRunsView(job: job)
++                .environmentObject(store)
++        }
+         .confirmationDialog("删除这个定时任务？",
+                             isPresented: Binding(get: { pendingDelete != nil },
+                                                  set: { if !$0 { pendingDelete = nil } }),
+@@ -331,6 +337,15 @@
+                 }
+                 .disabled(busy)
+ 
++                if store.gatewayCapabilities.jobsRuns && job.isValidRunHistoryID {
++                    actionButton("记录") {
++                        runsJob = job
++                    }
++                    .disabled(busy)
++                    .accessibilityLabel("查看运行记录")
++                    .accessibilityIdentifier("jobruns.open.\(job.id)")
++                }
++
+                 actionButton("编辑") {
+                     editor = JobDraft(job: job)
+                 }
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/HermesPanelTests/PanelTests.swift HermesPanel-1.21/HermesPanelTests/PanelTests.swift
+--- HermesPanel-1.20/HermesPanelTests/PanelTests.swift	2026-12-15 05:09:32.988428224 +0000
++++ HermesPanel-1.21/HermesPanelTests/PanelTests.swift	2026-12-15 06:32:10.349593096 +0000
+@@ -633,3 +633,140 @@
+         XCTAssertEqual(BackendHealth(state: .offline).statusText, "离线")
+     }
+ }
++
++final class JobRunsAndCapabilitiesTests: XCTestCase {
++    func testCronJobValidRunHistoryID() {
++        let valid = CronJob(id: "a1b2c3d4e5f6", name: "ok", prompt: "hi", schedule: "0 9 * * *")
++        let upper = CronJob(id: "A1B2C3D4E5F6", name: "upper", prompt: "hi", schedule: "0 9 * * *")
++        let short = CronJob(id: "abc123", name: "short", prompt: "hi", schedule: "0 9 * * *")
++        XCTAssertTrue(valid.isValidRunHistoryID)
++        XCTAssertFalse(upper.isValidRunHistoryID)
++        XCTAssertFalse(short.isValidRunHistoryID)
++    }
++
++    func testCronRunDecodingAndDurationFormatting() throws {
++        let json = """
++        {
++          "runs": [
++            {"id": "r1", "status": "completed", "duration_ms": 450, "claimed_at": "2026-04-20T01:00:00Z"},
++            {"id": "r2", "status": "failed", "duration_ms": 2350, "error": "timeout"},
++            {"id": "r3", "status": "running", "duration_ms": 125000},
++            {"id": "r4", "status": "claimed", "duration_ms": 3720000},
++            {"id": "r5", "status": "cancelled"},
++            {"id": "r6", "status": "missed"},
++            {"id": "r7", "status": "weird"}
++          ],
++          "has_more": true,
++          "next_before": "2026-04-19T00:00:00Z"
++        }
++        """
++        let page = try JSONDecoder().decode(JobRunsPage.self, from: Data(json.utf8))
++        XCTAssertEqual(page.runs.count, 7)
++        XCTAssertTrue(page.hasMore)
++        XCTAssertEqual(page.nextBefore, "2026-04-19T00:00:00Z")
++
++        XCTAssertEqual(page.runs[0].statusTitle, "成功")
++        XCTAssertEqual(page.runs[0].durationText, "<1 秒")
++        XCTAssertEqual(page.runs[1].statusTitle, "失败")
++        XCTAssertEqual(page.runs[1].durationText, "2.4 秒")
++        XCTAssertTrue(page.runs[1].isFailure)
++        XCTAssertEqual(page.runs[2].statusTitle, "运行中")
++        XCTAssertTrue(page.runs[2].isRunning)
++        XCTAssertEqual(page.runs[2].durationText, "2 分 05 秒")
++        XCTAssertEqual(page.runs[3].statusTitle, "排队中")
++        XCTAssertEqual(page.runs[3].durationText, "1 小时 02 分")
++        XCTAssertEqual(page.runs[4].statusTitle, "已取消")
++        XCTAssertEqual(page.runs[5].statusTitle, "已错过")
++        XCTAssertEqual(page.runs[6].statusTitle, "未知")
++    }
++
++    func testSkillSourceAndPathSegmentEscape() {
++        let skill = SkillInfo(name: "owner:my/skill 中文", description: "desc",
++                              enabled: true, essential: false,
++                              source: "create_dir", enabledSource: "platform")
++        XCTAssertEqual(skill.sourceTitle, "自建目录")
++        XCTAssertEqual(skill.enabledSourceTitle, "平台配置")
++
++        let escaped = HermesClient.pathSegmentEscape(skill.name)
++        XCTAssertFalse(escaped.contains(":"))
++        XCTAssertFalse(escaped.contains("/"))
++        XCTAssertFalse(escaped.contains(" "))
++    }
++}
++
++final class MultiServerNotificationAndAttachmentTests: XCTestCase {
++    func testBackgroundJobMetaRoundTripAndLegacyFallback() {
++        let meta = BackgroundJobMeta(backendID: "office",
++                                     backendName: "公司服务器",
++                                     conversationID: "c1",
++                                     messageID: "m1",
++                                     model: "deepseek",
++                                     runID: "run-99",
++                                     kind: "run")
++        let encoded = meta.encodeTaskDescription()
++        XCTAssertNotNil(encoded)
++        let decoded = BackgroundJobMeta.decodeTaskDescription(encoded)
++        XCTAssertEqual(decoded, meta)
++
++        let legacyRun = BackgroundJobMeta.decodeTaskDescription("c2|m2|gpt-4|run-77")
++        XCTAssertEqual(legacyRun?.conversationID, "c2")
++        XCTAssertEqual(legacyRun?.messageID, "m2")
++        XCTAssertEqual(legacyRun?.model, "gpt-4")
++        XCTAssertEqual(legacyRun?.runID, "run-77")
++        XCTAssertNil(legacyRun?.backendID)
++
++        let legacyUpload = BackgroundJobMeta.decodeTaskDescription("c3|m3|claude")
++        XCTAssertEqual(legacyUpload?.conversationID, "c3")
++        XCTAssertNil(legacyUpload?.runID)
++    }
++
++    func testNotificationTitleFormatting() {
++        XCTAssertEqual(LocalNotifications.title(serverName: "家里的 VPS", approval: false), "Hermes · 家里的 VPS")
++        XCTAssertEqual(LocalNotifications.title(serverName: "家里的 VPS", approval: true), "Hermes · 家里的 VPS · 需要授权")
++        let longName = String(repeating: "测", count: 24)
++        XCTAssertEqual(LocalNotifications.truncatedServerName(longName).count, 16)
++    }
++
++    func testAttachmentClassificationAndPayloadPlaceholders() {
++        let empty = AttachmentPrep.classifyFile(name: "empty.txt", data: Data())
++        XCTAssertEqual(empty.placeholderNote, "空文件")
++        XCTAssertNil(empty.textBody)
++
++        let binary = AttachmentPrep.classifyFile(name: "app.bin", data: Data([0xFF, 0xFE, 0x00, 0x01]))
++        XCTAssertEqual(binary.placeholderNote, "不支持预览，仅保留文件名")
++        XCTAssertNil(binary.textBody)
++
++        let longText = String(repeating: "a", count: 25_000)
++        let truncated = AttachmentPrep.classifyFile(name: "big.log", data: Data(longText.utf8))
++        XCTAssertEqual(truncated.isTruncated, true)
++        XCTAssertEqual(truncated.textBody?.count, 20_000)
++
++        let msg = ChatMessage(role: .user, text: "看附件", attachments: [empty, binary, truncated])
++        let built = AppStore.buildPayloadMessages([msg])
++        let content = built.payload.first?["content"] as? String ?? ""
++        XCTAssertTrue(content.contains("[文件 empty.txt（空文件）]"))
++        XCTAssertTrue(content.contains("[文件 app.bin（不支持预览，仅保留文件名）]"))
++        XCTAssertTrue(content.contains("[文件 big.log（已截断）]"))
++    }
++
++    func testServerMessageImageURLDecoding() throws {
++        let json = """
++        {
++          "role": "user",
++          "content": [
++            {"type": "text", "text": "看看这张图"},
++            {"type": "image_url", "image_url": {"url": "https://example.com/pic.png"}}
++          ]
++        }
++        """
++        let serverMsg = try JSONDecoder().decode(ServerMessage.self, from: Data(json.utf8))
++        XCTAssertEqual(serverMsg.text, "看看这张图")
++        XCTAssertEqual(serverMsg.imageURLs, ["https://example.com/pic.png"])
++
++        let chatMsgs = ServerTranscript.messages(from: [serverMsg])
++        XCTAssertEqual(chatMsgs.count, 1)
++        XCTAssertEqual(chatMsgs[0].attachments.count, 1)
++        XCTAssertEqual(chatMsgs[0].attachments[0].kind, .image)
++        XCTAssertEqual(chatMsgs[0].attachments[0].remoteURL, "https://example.com/pic.png")
++    }
++}
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/hermes-panel-ios-R05-R07-R08-R10.md HermesPanel-1.21/hermes-panel-ios-R05-R07-R08-R10.md
+--- HermesPanel-1.20/hermes-panel-ios-R05-R07-R08-R10.md	1970-01-01 00:00:00.000000000 +0000
++++ HermesPanel-1.21/hermes-panel-ios-R05-R07-R08-R10.md	2026-12-15 06:23:53.899567785 +0000
+@@ -0,0 +1,612 @@
++# Hermes Panel iOS 需求文档 — R-05 / R-07 / R-08 / R-10
++
++- 适用基线：1.20（Build 35），含当前工作区未提交的 R-05/R-07 客户端改动
++- 文档日期：2026-12-15
++- 范围：iOS 客户端（`/opt/data/cache/scratch/hermes-ios`）；网关侧只列接口契约
++- 网关状态：R-05 / R-07 服务端代码已完成并通过 `tests/gateway/test_api_server_controls.py`（4 passed），**需重启网关后生效**；R-08 为纯客户端需求；R-10 本轮不需要改网关
++
++> 当前进度：R-05 / R-07 的客户端实现已在工作区（未提交），但 `RoutinesView.swift` 已引用 `JobRunsView`，该视图文件尚未创建，当前工程不能编译。R-08、R-10 尚未开始。本文档是这四项的完整目标规格，按此核对、补齐即可。
++
++---
++
++## 1. 总览
++
++| 编号 | 名称 | 优先级 | 网关依赖 | 主要改动面 | 状态 |
++|---|---|---|---|---|---|
++| R-05 | 定时任务运行历史 | P0 | 需要（重启后生效） | `CronJobs.swift`、`AppStore.swift`、`HermesClient.swift`、`RoutinesView.swift`（新增 `JobRunsView`） | 部分完成（缺 `JobRunsView`） |
++| R-07 | 技能与工具集开关 | P0 | 需要（重启后生效） | `Capabilities.swift`、`AppStore.swift`、`HermesClient.swift`、`CapabilitiesView.swift` | 工作区已实现，待核对 |
++| R-08 | 多服务器后台任务通知 | P0 | 不需要 | `BackgroundTurnRunner`、`AppStore.swift`、`LocalNotifications.swift`、`Backends.swift`、`HermesPanelApp.swift` | 未开始 |
++| R-10 | 附件与输入增强（服务器会话图片、非图片文件占位、语音输入） | P1 | 不需要（服务器会话图片受网关能力限制） | `ChatView.swift`、`AppStore.swift`、`Models.swift`、`ServerSessions.swift`、`Info.plist` | 未开始 |
++
++---
++
++## 2. 通用约定
++
++### 2.1 能力位与降级
++
++- 所有来自 `GET /v1/capabilities` 的新特性开关按**可选布尔**解码，缺失、类型不符或请求失败一律视为 `false`。
++- 开关为 `false` 时，客户端不显示写操作入口（或显示为只读），绝不能发送对应写请求。
++- 旧网关、代理裁剪、离线场景都按"不支持"降级，不报错弹窗、不阻塞主流程。
++- 服务器地址与令牌：始终使用**当前激活服务器**的 `serverURL` 与 `Keychain` 中该服务器的令牌；跨服务器请求（R-08）必须用目标服务器自己的地址和令牌。
++
++### 2.2 时间与格式
++
++- 界面所有时间按**北京时间（UTC+8）**显示，与现有客户端一致。
++- 接口时间字段为 ISO 8601 字符串，可能带时区偏移和/或小数秒。解析时同时尝试带小数秒和不带小数秒两种格式；解析失败时原样显示字符串，不显示为 1970 年。
++- 耗时格式：
++  - `< 1000 ms` → `不到 1 秒`
++  - `< 60 秒` → `12.3 秒`（保留一位小数）
++  - `< 1 小时` → `1 分 05 秒`
++  - `≥ 1 小时` → `1 小时 02 分`
++  - 缺失或未结束 → `—`
++
++### 2.3 错误与提示
++
++- 错误文案用简体中文、短句；优先使用网关返回的 `error.message`，已知错误翻译成中文，未知错误显示"操作失败（HTTP xxx）"。
++- 每个失败操作都要有可见反馈（横幅 / 行内错误 / 弹窗），不能静默失败。
++- 网络类错误提供重试入口；4xx 业务错误不自动重试。
++- 所有提示沿用现有 `store.notice` / 页面内错误条风格，不新增全局 Toast 体系。
++
++### 2.4 可访问性与界面
++
++- iOS 17+，SwiftUI，iPhone 竖屏，无第三方依赖，不用 WKWebView。
++- 深浅色都要可读，颜色使用 `Theme` 现有语义色。
++- 所有新按钮/开关提供 `accessibilityLabel`；可交互控件加 `accessibilityIdentifier`（`jobruns.*`、`capability.*`、`voice.*`）。
++- 动态字体下不截断关键状态文字（至少 2 行）。
++
++### 2.5 持久化与并发
++
++- 状态变更一律走 `AppStore`（`@MainActor`），视图不直接发写请求。
++- 同一资源的写操作要串行/去重（如正在切换的技能不能再点；正在加载的分页不重复发）。
++- 新增持久化文件沿用 `Persistence` 的目录、原子写、排除 iCloud 备份策略。
++
++---
++
++## 3. R-05 定时任务运行历史
++
++### 3.1 背景与目标
++
++定时任务现在只能看到"上次运行/下次运行"，失败原因和输出无法回看。目标：
++
++1. 在定时任务上提供「记录」入口，查看每次执行的状态、时间、耗时、错误与输出预览。
++2. 支持分页加载更早的记录。
++3. 点开单条记录查看完整输出与错误，失败记录可一键重新运行。
++
++### 3.2 入口与页面结构
++
++- 位置：`RoutinesView` 每个任务卡片的操作区，在「编辑」前新增「记录」按钮（图标可用 `clock.arrow.circlepath`，文字「记录」）。仅当 `capabilities.features.jobs_runs == true` 时显示；否则不显示。
++- 任务 ID 不满足 `^[a-f0-9]{12}$` 时也隐藏入口（网关会返回 400）。
++- 点击后弹出 Sheet（`.presentationDetents([.large])` 或中等+大两档），标题「运行记录」，副标题显示任务标题。
++- Sheet 内使用 `NavigationStack`：
++  - 第一级：运行记录列表。
++  - 第二级：单次运行详情（push 进入，返回按钮回列表）。
++- 关闭 Sheet 不丢失任务列表页状态；再次打开默认重新加载第一页。
++
++### 3.3 数据模型
++
++```swift
++struct CronRun: Decodable, Identifiable, Hashable {
++    var id: String
++    var jobID: String?
++    var status: String?              // claimed / running / completed / failed / unknown / cancelled / missed
++    var claimedAt: String?
++    var startedAt: String?
++    var finishedAt: String?
++    var durationMS: Int?
++    var error: String?
++    var deliveryOutcome: String?
++    var outputPreview: String?
++    var hasOutput: Bool?
++    var output: String?              // 仅详情接口返回
++    var outputTruncated: Bool?       // 仅详情接口返回
++}
++
++struct JobRunsPage: Decodable {
++    var runs: [CronRun]
++    var hasMore: Bool?
++    var nextBefore: String?
++}
++```
++
++- 所有字段除 `id` 外都可缺失/为 `null`；`durationMS` 兼容整数或数字字符串。
++- 列表与详情复用同一个 `CronRun`；详情响应外层是 `{"run": {...}}`，客户端解码 `run` 字段后合并到同一对象。
++- 状态派生：`isFailure`（failed / cancelled / missed / unknown）、`isRunning`（claimed / running）、`statusTitle`、`statusColor`。
++
++### 3.4 接口契约
++
++认证：`Authorization: Bearer <token>`，响应均为 JSON。
++
++#### GET `/api/jobs/{job_id}/runs?limit=20&before=<claimed_at>`
++
++- `limit`：默认 20，最大 100；超过按 100 处理，非法/负数按 20 处理。
++- `before`：上一页的 `next_before`，只返回 `claimed_at` 早于该时间的记录；非法时间返回 400。
++- 200 响应：
++
++```json
++{
++  "runs": [
++    {
++      "id": "run1",
++      "job_id": "aabbccddeeff",
++      "status": "completed",
++      "claimed_at": "2026-12-15T10:00:00+08:00",
++      "started_at": "2026-12-15T10:00:00+08:00",
++      "finished_at": "2026-12-15T10:00:10+08:00",
++      "duration_ms": 10000,
++      "error": null,
++      "delivery_outcome": null,
++      "output_preview": "输出前 200 字符（空白已压平）",
++      "has_output": true
++    }
++  ],
++  "has_more": false,
++  "next_before": null
++}
++```
++
++- 列表按 `claimed_at` 倒序（最新在前）。
++- `duration_ms`：`started_at`（缺失用 `claimed_at`）到 `finished_at` 的毫秒数；未结束为 `null`。
++- `output_preview`：输出文件（Markdown）压平空白后的前 200 字符；无输出时为 `""`。
++- `has_output`：是否存在输出文件。
++- 错误：`400` job_id 非法 / before 无法解析；`404` 任务不存在；`501` cron 模块不可用。
++
++#### GET `/api/jobs/{job_id}/runs/{run_id}`
++
++- 200 响应：`{"run": { ...列表字段..., "output": "完整输出", "output_truncated": false }}`。
++- `output`：单次最多 200,000 字符；超过上限时截断并置 `output_truncated: true`。
++- 失败时 `error` 为错误详情，`output` 可能为空字符串。
++- 错误：`400` run_id 为空或超过 128 字符、job_id 非法；`404` 任务或记录不存在（或不属于该任务）。
++
++#### 能力位
++
++- `GET /v1/capabilities` 的 `features.jobs_runs == true`；`endpoints` 中有 `job_runs`、`job_run`。
++
++### 3.5 列表行为
++
++- 打开 Sheet 时加载第一页：`limit=20`，不带 `before`。
++- 状态机：`loading`（首次加载）→ 显示居中 `ProgressView`；失败 → 整页错误视图（图标 + 中文原因 + 「重试」按钮）。
++- 下拉刷新：重新请求第一页并替换列表，保留滚动位置尽量回到顶部。
++- 加载更多：当最后一行出现且 `hasMore == true`、`loadingMore == false` 时，自动用 `before=nextBefore` 请求下一页并追加；同时提供行尾「加载更多」按钮作为兜底。
++- 分页去重：追加时按 `id` 跳过已存在的记录；`next_before` 为空或 `has_more == false` 时停止请求。
++- 列表尾部：`has_more == false` 且列表非空时显示「没有更多了」。
++- 刷新失败时保留已有列表，顶部显示错误条与「重试」，不要清空。
++- 自动刷新（P1）：列表中存在 `claimed`/`running` 记录且 Sheet 可见时，每 5 秒静默刷新第一页；无进行中记录、Sheet 关闭或退到后台时停止；同一时间只允许一个刷新请求。
++
++### 3.6 行展示规则
++
++每行（卡片或列表行）从上到下：
++
++1. 第一行：状态图标 + 状态文字（左侧），右侧显示开始时间（`claimed_at`，缺失时用 `started_at`）。
++2. 第二行：耗时（`duration_ms`，未结束显示 `—` 或 `运行中`），以及可选 `delivery_outcome`（有值时小字显示，如 `delivery: failed`）。
++3. 第三行：输出预览（`output_preview`，最多 2 行，次要文字色）；为空时显示「无输出」（`has_output == false`）或「暂无输出预览」。
++4. 失败记录额外显示错误摘要（`error` 前 2 行，`Theme.danger` 色）。
++
++状态映射：
++
++| status | 文字 | 图标 | 颜色 |
++|---|---|---|---|
++| completed | 成功 | checkmark.circle.fill | 绿色（成功色） |
++| failed | 失败 | xmark.octagon.fill | 红色（danger） |
++| running | 运行中 | arrow.triangle.2.circlepath | 强调色 |
++| claimed | 排队中 | clock | 次要文字色 |
++| cancelled | 已取消 | minus.circle | 次要文字色 |
++| missed | 已错过 | exclamationmark.triangle | 橙色/警告色 |
++| unknown / 其它 | 未知 | questionmark.circle | 次要文字色 |
++
++- 失败记录整行背景或左侧边条使用淡红色高亮，使其在列表中一眼可辨。
++- 行尾显示 `chevron.right` 表示可进入详情。
++
++### 3.7 详情行为
++
++- 点击行 → push 详情页，标题「运行详情」。
++- 进入时调用 `GET /api/jobs/{job_id}/runs/{run_id}` 获取完整数据；加载中显示骨架或 `ProgressView`；失败显示错误与「重试」（404 时显示「记录不存在」并提供返回）。
++- 详情内容顺序：
++  1. 状态区：状态图标 + 文字（大号）、耗时；失败时整块淡红底。
++  2. 时间区：领取时间、开始时间、结束时间、耗时（四行，北京时间，等宽数字）。
++  3. 错误区（`error` 非空）：标题「错误」，完整错误文本，可选中复制，默认展开（超过 6 行可折叠）。
++  4. 输出区：标题「输出」；`output` 非空时用等宽或正文文本完整显示（可选择文本；可选 Markdown 渲染），`output_truncated == true` 时在输出上方显示「输出过长，已截断，仅显示前 200,000 字符」。
++  5. 无输出时显示「本次运行没有输出」。
++  6. 操作区：失败状态（failed / cancelled / missed / unknown 且任务仍存在）显示「重新运行」按钮（主按钮样式）；成功记录不显示。
++- 「重新运行」行为：调用现有 `runJobNow(job)`（`POST /api/jobs/{job_id}/run`），期间按钮禁用并显示 `ProgressView`；成功后关闭详情并回到列表刷新（新记录应出现在顶部），提示「已重新触发运行」；失败在详情页内显示错误。
++  - 注意：重新运行执行的是任务**当前定义**，不是历史快照；按钮旁用小字说明「按当前任务配置重新运行」。
++
++### 3.8 空态与错误态
++
++- 空列表：居中图标 + 「暂无运行记录」+ 小字「任务运行后，记录会出现在这里」。
++- 首次加载失败：整页错误 + 「重试」。
++- 404：`任务不存在或已删除`，提供「关闭」。
++- 501：`服务器不支持运行记录`（不显示重试）。
++- 网络错误：`网络错误，请检查连接后重试`。
++- Sheet 内错误不弹出全局 alert，使用页内错误条。
++
++### 3.9 验收标准（R-05）
++
++- [ ] `jobs_runs == false` 时任务卡片不出现「记录」入口；为 `true` 时出现。
++- [ ] 打开 Sheet 请求 `limit=20` 且不带 `before`；滚动到底按 `next_before` 分页，不重复、不漏条，`has_more == false` 停止。
++- [ ] 每行正确显示状态（7 种映射）、北京时间、耗时、输出预览；失败行高亮并显示错误摘要。
++- [ ] 点击行能加载详情并显示完整 `output` / `error`；`output_truncated == true` 有截断提示。
++- [ ] 失败记录详情提供「重新运行」，触发 `POST /api/jobs/{job_id}/run`，成功后列表刷新可见新记录。
++- [ ] 空态、首次加载失败、刷新失败、404、501 均有明确中文提示和可操作按钮。
++- [ ] 深浅色正常，VoiceOver 能读出状态、时间、耗时。
++
++---
++
++## 4. R-07 技能与工具集开关
++
++### 4.1 背景与目标
++
++网关已支持查询技能/工具集的启用状态并写入开关。客户端目标：
++
++1. 在能力页展示技能与工具集的当前状态、来源、是否核心、是否已配置。
++2. 能力允许时提供开关，写操作有进行中状态、失败回滚与明确反馈。
++3. 工具集改动后明确告知需要重启网关才完全生效。
++
++### 4.2 能力位
++
++- `features.skills_write == true` → 技能开关可操作；`features.toolsets_write == true` → 工具集开关可操作。
++- 任一为 `false`：对应列表只读展示（显示「已启用 / 已停用」文字而不是可点开关），不发送写请求。
++- 读取仍按原有 `GET /v1/skills`、`GET /v1/toolsets`；列表加载失败时整页错误 + 重试。
++
++### 4.3 接口契约
++
++#### GET `/v1/skills`
++
++```json
++{
++  "object": "list",
++  "data": [
++    {
++      "name": "demo-skill",
++      "description": "Demo",
++      "category": "general",
++      "enabled": true,
++      "essential": false,
++      "source": "user",
++      "enabled_source": "default"
++    }
++  ]
++}
++```
++
++- `enabled`：该技能在 `api_server` 平台上当前是否生效（旧网关缺失时按 `true` 显示为"已安装"）。
++- `essential`：核心技能，不可关闭；缺失按 `false`。
++- `source`：`project` / `user` / `create_dir` / `external` / `unknown` → 显示 项目 / 用户 / 自建目录 / 外部 / 未知。
++- `enabled_source`：`essential` / `platform` / `global` / `default` → 显示 必需技能 / 平台配置 / 全局配置 / 默认启用 / 未知。
++
++#### PATCH `/v1/skills/{skill_name}`
++
++- 路径参数需做 URL 路径段转义（技能名可能含 `:`、`/`、空格、中文）。
++- 请求：`{"enabled": false}`；响应 200：`{"ok": true, "name": "demo-skill", "enabled": false, "restart_required": false}`。
++- 语义：关闭写入全局禁用列表（对所有平台生效）；开启同时从全局和 `api_server` 平台禁用列表移除；立即生效，无需重启。
++- 响应中的 `enabled` 是 `api_server` 上的最终状态，客户端以此为准刷新该行。
++- 错误：`400` 请求体非法或尝试关闭核心技能（`Essential skills cannot be disabled`）；`404` 技能不存在；`500` 写入失败。
++
++#### GET `/v1/toolsets`
++
++```json
++{
++  "object": "list",
++  "platform": "api_server",
++  "data": [
++    {
++      "name": "web",
++      "label": "Web",
++      "description": "...",
++      "enabled": true,
++      "configured": true,
++      "tools": ["web_search", "web_extract"]
++    }
++  ]
++}
++```
++
++- `enabled`：当前是否对 `api_server` 启用；`configured`：密钥/依赖是否已配置；`tools`：展开后的工具名。
++
++#### PUT `/v1/toolsets/{toolset_name}`
++
++- 请求：`{"enabled": true}`；响应 200：`{"ok": true, "name": "web", "enabled": true, "platform": "api_server", "restart_required": true}`。
++- 语义：修改 `api_server` 平台配置；下次会话/回合生效；`restart_required` 固定为 `true`。
++- 错误：`400` 请求体非法或该工具集不允许在 `api_server` 使用（如 `discord`）；`404` 工具集不存在；`500` 保存失败。
++
++### 4.4 技能列表交互
++
++- 行内容：名称（主文字）、描述（次要，最多 2 行）、标签行（分类、来源、状态来源）、右侧开关。
++- `essential == true`：开关固定为开且禁用，行内标注「核心技能，不可停用」；不发送 `PATCH`。
++- `skills_write == false`：右侧改为只读状态文字「已启用 / 已停用」。
++- 切换流程：
++  1. 点击开关 → 该行进入 busy（开关禁用，行尾小 `ProgressView`），同一技能重复点击忽略。
++  2. 调用 `PATCH`，请求体用目标状态。
++  3. 成功：用响应 `enabled` 回写本地行（同时更新 `enabled_source` 的显示为最新状态，必要时可静默刷新列表）；若响应 `restart_required == true` 也按提示展示。
++  4. 失败：开关回到原状态，页面顶部显示错误条；404 时自动重新拉取技能列表并提示「技能不存在，列表已刷新」；400 核心技能显示「核心技能不可停用」。
++- 页内说明（列表底部小字）：「关闭技能会对所有平台生效；核心技能不可关闭。」（P1）
++- 支持下拉刷新；刷新失败保留旧列表。
++
++### 4.5 工具集列表交互
++
++- 行内容：显示名（`label`，缺失用 `name`）、描述、工具名摘要（前 3 个 + `+N`，可展开查看全部）、状态标签、右侧开关。
++- `configured == false`：显示「未配置」警告标签；开关仍允许切换，但切换前/后提示「未配置所需密钥，启用后相关工具可能不可用」。
++- `toolsets_write == false`：只读状态文字。
++- 切换流程同技能：busy → `PUT` → 用响应 `enabled` 回写。
++- 成功后若 `restart_required == true`：在工具集区域顶部显示可关闭的提示条「已保存，需重启网关后完全生效」，并在被修改的行加「待重启生效」标签（直到列表刷新或离开页面）。不要用阻塞式弹窗。
++- 失败回滚开关并显示错误；400 且为"不允许在该平台使用"时显示「该工具集不可在 API 通道使用」；404 显示「工具集不存在」并刷新列表。
++- 区域标题旁常驻小字说明：「工具集改动需重启网关后生效」。
++
++### 4.6 验收标准（R-07）
++
++- [ ] 旧网关（无新字段）下技能列表正常显示，开关不出现或只读；`enabled` 缺失按启用显示。
++- [ ] `skills_write == true` 时可切换技能；成功后开关与响应一致；失败回滚并提示。
++- [ ] 核心技能开关禁用并有说明，点击不会发请求。
++- [ ] 技能来源、状态来源标签正确映射 5 种取值。
++- [ ] `toolsets_write == true` 时可切换工具集；成功后出现「需重启网关后生效」提示与行内标签。
++- [ ] `configured == false` 有「未配置」标识与提示。
++- [ ] 技能/工具集名称含 `:`、`/`、空格、中文时请求 URL 正确编码，不出现 404。
++- [ ] 演示模式（`-uiDemo`）下开关不可操作。
++
++---
++
++## 5. R-08 多服务器后台任务通知
++
++### 5.1 背景与现状问题
++
++客户端已支持保存多台网关并切换，但后台任务与通知仍是单服务器模型：
++
++1. `BackgroundTurnRunner` 的 `taskDescription` 只编码 `conversationID|messageID|model[|runID]`，没有服务器标识；App 被系统重新拉起后无法知道结果属于哪台服务器。
++2. `AppStore` 只把**当前激活服务器**的状态加载进内存（`conversations` 等）；`switchBackend` 会取消所有前台任务并整体替换状态。切到 B 服务器后，A 服务器的后台任务完成后结果无处可落，也不会通知。
++3. 本地通知标题只有 `Hermes` / `Hermes · <会话标题>` / `Hermes 需要授权`，没有服务器名；也没有注册 `UNUserNotificationCenterDelegate`，点击通知不会跳到对应服务器和对话。
++4. 非当前服务器的待完成运行（`runID != nil` 的助手消息）在前台没有任何跟踪；进入后台时只接管当前服务器正在流式输出的会话。
++
++目标：任何服务器上的后台回合/运行完成或失败时都能收到本地通知，通知注明服务器名；点击通知切到对应服务器并打开对应对话；切服务器、退后台、被系统杀进程后都不丢结果、不重复通知。
++
++### 5.2 任务元数据
++
++- `BackgroundTurnRunner` 内部 job 信息与 `taskDescription` 统一改为 **JSON 字符串**（避免服务器名/会话名包含 `|` 导致解析错位）：
++
++```json
++{
++  "backend_id": "default",
++  "backend_name": "家里的 VPS",
++  "conversation_id": "...",
++  "message_id": "...",
++  "model": "...",
++  "run_id": "...",
++  "kind": "turn"
++}
++```
++
++- 字段：`backend_id` 必填；`backend_name` 为提交时的快照（展示时优先用 `backends.json` 里的当前名称，查不到再用快照）；`kind` 为 `turn`（非流式整轮）或 `run`（跟随网关 run）；`run_id` 仅 `kind == run` 时有。
++- 兼容旧格式：解析 `taskDescription` 失败（旧版本创建的管道分隔格式）时，`backend_id` 按当前激活服务器处理，保证升级时在途任务不丢。
++- 所有 `submit` / `watch` 调用点（`AppStore.handOffToBackground` 等）必须传入当前服务器 ID 与名称。
++
++### 5.3 后台结果落盘（核心）
++
++后台任务完成时（可能 App 已被系统重新拉起，当前激活服务器可能是另一台）：
++
++1. 解析任务元数据，得到 `backend_id`。
++2. 若 `backend_id == activeBackendID`：沿用现有逻辑，在主线程更新内存中的会话并 `persist()`。
++3. 若 `backend_id != activeBackendID`：
++   - 在后台队列读取该服务器的持久化状态（`Persistence.load(backendID:)`），找到 `conversation_id` 对应的会话与 `message_id` 对应的消息，写入结果文本/失败原因/用量/`runID` 清理，更新 `updatedAt`，原子写回（`Persistence.save(state, backendID:)`）。
++   - 不修改当前内存中的 `conversations`，不切换当前服务器。
++   - 会话或消息已不存在：丢弃结果，不崩溃、不创建新会话。
++   - 状态文件损坏/读取失败：**不要覆盖**；把结果写入该服务器的待处理收件箱（如 `pending-results-<backendID>.json`，按 `conversation_id + message_id` 去重），下次成功加载该服务器或切到该服务器时合并后删除。
++4. 竞态：落盘期间用户切到了该服务器 → 检测到 `backend_id == activeBackendID` 后改为应用到内存状态，避免旧文件覆盖新内存。
++5. 所有落盘在主线程外完成，完成后回主线程只做必要的 UI 更新。
++
++### 5.4 通知内容
++
++- 触发条件：App 不处于 `.active` 时，任务到达终态（成功/失败/取消/中断）；App 在前台时沿用现有应用内状态，不弹横幅。
++- 标题/正文：
++  - 成功：标题 `Hermes · <服务器名>`；正文 `<会话标题>：<输出前 120 字>`；输出为空时正文 `回复已完成`。
++  - 失败：标题同上；正文 `<会话标题>：生成失败 — <原因前 80 字>`。
++  - 取消/中断：按失败格式，原因分别为「已停止」「网关重启，运行已中断」。
++  - 授权：标题 `Hermes · <服务器名> · 需要授权`；正文 `等待授权：<命令前 90 字>` 或 `有操作等待你的授权`。
++- `userInfo` 必须包含：`backend_id`、`conversation_id`、`message_id`（授权通知可为空）、`kind`（`turn` / `run` / `approval`）、`run_id`（如有）。
++- `identifier`：回合完成用 `done-<messageID>`，授权用 `approval-<requestID>`，避免同一事件重复弹窗。
++- 服务器名缺失时回退为「Hermes」；名称过长截断到 16 个字符。
++
++### 5.5 通知点击路由
++
++- 在 `AppDelegate` 启动时设置 `UNUserNotificationCenter.current().delegate`，并实现：
++  - `willPresent`：App 前台时不弹横幅（返回 `[]`），保持现状；授权通知可按现有方式仅在非前台弹出。
++  - `didReceive`（用户点击通知）：读取 `userInfo`，调用 `AppStore.openFromNotification(backendID:conversationID:messageID:)`。
++- `openFromNotification` 行为：
++  1. App 尚未完成初始加载（冷启动）时，先把路由请求暂存，初始化完成后再执行。
++  2. `backendID` 不存在于 `backends`：提示「服务器已不存在」，不做其他跳转。
++  3. 与当前服务器不同：调用 `switchBackend(backendID)`；切换完成后再选中会话。
++  4. 找到 `conversationID`：若会话已归档则先取消归档；设置 `selectedID`；关闭抽屉/搜索/弹层（通过现有通知或状态让 `RootView` 回到对话页）；若消息存在可滚动到该消息（P1）。
++  5. 会话不存在：仍切到对应服务器，提示「对话已不存在」。
++- 授权通知点击后：切到对应服务器与对话，授权卡片由现有 `refreshPendingApprovals()` 在回到前台时恢复。
++
++### 5.6 非当前服务器的任务跟踪
++
++**前台（App 处于 `.active`）**
++
++- 对每台非当前且已配置（有 URL 和令牌）的服务器，从其状态文件读取「待完成」会话：最后一条助手消息带 `runID` 且未终态。
++- 有候选时启动轻量轮询：`GET /v1/runs/{run_id}`（使用该服务器自己的 base URL 与令牌）。
++- 频率与并发：
++  - 同一服务器串行，不同服务器可并行；全局同时最多 3 个状态请求。
++  - 每次轮询每台服务器最多查 2 个 run（优先最新的）；其余排队，下一轮再查。
++  - 间隔 15 秒；连续 3 次网络失败对该服务器退避到 60 秒，网络恢复或回到前台时重置。
++  - 没有待完成 run 时不保留定时器；退到后台停止轮询。
++- 收到终态（`completed` / `failed` / `cancelled` / `interrupted` 等）：按 5.3 写入该服务器状态；若 App 此时非前台，按 5.4 发通知；成功后不再轮询该 run。
++- 不修改非当前服务器的内存状态；仅写文件。
++
++**后台（`.background`）**
++
++- `handOffToBackground` 除当前服务器的流式回合外，还要扫描所有服务器的待完成 run，为尚未有后台任务的 run 注册 `BackgroundTurnRunner.watch`（后台下载任务），元数据带 `backend_id`。
++- 数量上限：每台服务器最多 2 个、全局最多 6 个后台 watch 任务，优先最新；超出部分不注册，等下次前台轮询或再次退后台时补上。
++- 这些任务不因切换服务器而取消（系统后台任务由 `BackgroundTurnRunner` 统一持有）；切换服务器只取消当前服务器前台的 SSE 任务。
++- 后台任务完成 → 按 5.3 落盘 → 按 5.4 发通知（即使当前激活的是另一台服务器）。
++
++**去重**
++
++- 同一 `(backend_id, message_id, run_id)` 的成功/失败只通知一次、只落盘一次；已终态的消息不再被轮询或后台任务重复处理。
++- 前台轮询与后台 watch 可能同时观察到同一 run：写入前检查消息是否已终态，通知前检查去重集合（持久化最近 50 条即可）。
++
++### 5.7 验收标准（R-08）
++
++- [ ] 在 A 服务器发起长回答，切到 B 服务器，再退到后台：A 完成时收到标题含 A 服务器名的通知；结果写入 A 的状态文件；切回 A 能看到完整回答。
++- [ ] 切到 B 后 A 的待完成 run 在前台仍会被跟踪（有界轮询），完成后通知一次；无待完成 run 时没有轮询请求。
++- [ ] 同时存在多台服务器待完成 run 时，全局并发不超过 3 个状态请求、6 个后台 watch。
++- [ ] App 被系统杀掉后由后台任务拉起：结果落到正确服务器，不丢、不串服务器。
++- [ ] 点击通知：切到对应服务器并打开对应会话；会话已归档时自动取消归档；服务器/会话不存在时有提示。
++- [ ] 授权通知标题含服务器名，点击后切到对应服务器和对话。
++- [ ] 同一 run 完成只弹一次通知，不重复。
++- [ ] 旧格式（管道分隔）`taskDescription` 的在途任务完成时仍能落到当前服务器，不崩溃。
++
++---
++
++## 6. R-10 附件与输入增强
++
++### 6.1 服务器会话图片
++
++**现状**
++
++- `AppStore.send` 在 `serverSessionID != nil` 且带任何附件时直接提示「服务器会话暂不支持附加图片或文件，请直接发送文字」并返回；附件菜单仍可选。
++- 网关 `POST /v1/runs` 目前只接收文本：`input` 中的多段内容会被压平成文本，图片会被丢弃，因此服务端**当前不支持**服务器会话带图片。
++- `ServerMessage` 解码只保留文本，服务器会话历史里的图片会被丢弃。
++
++**需求**
++
++1. 能力判定：客户端检查 `GET /v1/capabilities` 的 `features.runs_multimodal == true` 才允许服务器会话携带图片/附件；当前网关不返回该字段 → 视为 `false`（本轮不要求网关实现该开关）。
++2. 不允许时的明确提示：
++   - 在服务器会话中打开「+」菜单时，照片/文件选项置灰并标注「服务器会话不支持」，或点击后立即提示且不加入 `pending`。
++   - 用户选择照片/文件后提示一次「服务器会话暂不支持图片或文件，只能发送文字」；不清空已输入的文字草稿。
++   - 发送时若仍有附件（如切换对话带过来的），再次拦截并提示，不发送请求。
++   - 现有提示文案改为上述更明确的版本。
++3. 允许时（未来网关支持）：按本地会话同样规则处理图片（`ImagePrep` 压缩到 ≤1.2MB JPEG、data URL、图片轮数预算、早期图片占位），文件按文本内嵌；仍使用 `/v1/runs` 且保持 `session_id`；发送失败按现有错误处理。
++4. 历史图片展示（P1）：`GET /api/sessions/{id}/messages` 的 `content` 为数组时，除 `text` 外保留 `image_url` 的 URL（http/https 或 data:）。消息气泡显示缩略图（最大宽度约 240pt，圆角 12），点按可全屏查看；加载失败显示 `[图片]` 占位；图片解析失败不能导致整条消息丢失。
++5. 切换对话时清空 `pending` 并取消进行中的图片压缩/文件读取任务，避免把本地会话的附件带进服务器会话。
++
++### 6.2 非图片文件占位
++
++**现状**
++
++- 文件选择后：图片走 `ImagePrep`；其他文件读取整个文件、取前 20,000 字节尝试 UTF-8 解码存入 `textBody`。二进制文件解码失败得到 `nil`，最终请求只追加 `[文件 <name>]`，用户看不出内容没被发送；大于 20,000 字符的文本没有任何截断提示。
++
++**需求**
++
++1. 类型判定（按顺序）：
++   - `UTType.image` 且 `UIImage(data:)` 成功 → 图片附件（压缩规则不变；超过 1.2MB 仍提示）。
++   - UTF-8 可解码且不含 NUL 控制字符 → 文本附件。
++   - 其他（PDF、DOCX、XLSX、PPTX、ZIP、音视频等二进制）→ 占位附件。
++2. 文本附件：
++   - 只读取前 20,000 个字符（不是字节），不要为取预览把大文件整体读入内存；超过时附件条标注「已截断」，并提示一次「仅发送前 20,000 字符」。
++   - 发送时按现有格式内嵌 `[文件 <name>]\n<内容>`；沿用 60,000 字符总预算，超出时按现有规则显示「内容已省略」。
++   - 非 UTF-8 编码（如 GBK）不猜测编码，按占位附件处理。
++3. 占位附件：
++   - 不发送文件内容；附件条显示「文件 <name> · 仅文件名」。
++   - 发送文本追加 `[文件 <name>（不支持预览，仅保留文件名）]`；消息气泡附件行同样显示该说明。
++   - 空文件：`[文件 <name>（空文件）]`。
++   - 单个非文本文件大于 5MB：直接占位，不整体读取。
++4. 读取失败（无权限、安全作用域失败、文件已删除）：提示「无法读取 <name>」，不加入 `pending`；多选时逐个处理，失败的跳过并汇总提示一次。
++5. 发送前用户可在附件条上移除任意附件；占位附件也允许移除。
++6. 续写不重发、早期文件省略等现有规则（R-03）保持不变。
++
++### 6.3 语音输入
++
++**目标**：输入栏提供麦克风按钮，用系统 Speech 框架（`SFSpeechRecognizer` + `AVAudioEngine`）把语音转成文字填入输入框，**绝不自动发送**。不引入第三方依赖，不上传音频到自建服务器。
++
++**入口与状态**
++
++- 位置：输入栏「+」与文本框之间，或文本框内右侧；图标 `mic.fill`。服务器会话与本地会话都可用（只填文字）。
++- 状态机：`idle` → `requestingPermission` → `listening`（显示实时部分结果）→ `finalizing` → `idle`；另有 `cancel` 路径。
++- 按钮表现：
++  - idle：`mic.fill`，次要样式。
++  - listening：按钮变强调/红色，显示停止图标或波形动画，输入框内实时显示 `开始前文本 + 部分识别结果`。
++  - requestingPermission / finalizing：按钮禁用并显示小 `ProgressView`。
++- 辅助功能：`accessibilityLabel` 在「开始语音输入 / 停止语音输入」间切换；`accessibilityIdentifier("voice.mic")`。
++
++**交互规则**
++
++- 点击开始：检查权限（Speech 授权 + 麦克风授权）；已授权则启动音频会话与识别；未决定则请求；被拒绝/受限则弹出说明与「去设置」按钮（`UIApplication.openSettingsURLString`）。
++- 识别中：部分结果实时更新到输入框（不修改 `pending`）；用户可继续滚动对话，不强制收起键盘。
++- 再次点击（停止）：停止录音，等待最终结果（最多 1.5 秒），把最终文本写入 `draft`：
++  - `draft` 开始前为空 → 直接写入；
++  - 开始前非空 → 追加到末尾，前面加一个空格。
++  - 若最终结果为空但已有部分结果，保留部分结果；都为空则恢复开始前文本并提示「没有识别到内容」。
++- 取消：识别中提供「取消」按钮（或长按麦克风）；取消后丢弃本次识别结果，`draft` 恢复为开始前的快照。
++- 发送时若正在识别：先停止识别并等待最终结果（同上 1.5 秒），再执行发送；识别结果为空则按当前 `draft` 发送。
++- 切换对话、退出页面、App 进入后台：停止识别并保留已识别文本到对应对话的 `draft`（至少保留在输入框，不自动发送）。
++- 单次识别约 60 秒上限：到达后自动停止，保留文本并提示「已达到单次语音输入上限」。
++
++**权限与可用性**
++
++- `Info.plist` 新增：
++  - `NSSpeechRecognitionUsageDescription`：「将语音转成文字填入输入框。」
++  - `NSMicrophoneUsageDescription`：「语音输入时需要使用麦克风。」
++- 首次点击时请求授权；拒绝后不再反复弹系统框，每次点击给出说明与「去设置」。
++- 设备不支持语音识别 / 识别器不可用：提示「当前设备不支持语音识别」。
++- 无网络且不支持设备端识别：提示「语音识别不可用，请检查网络后重试」，保留已有文本。
++- 优先设备端：`supportsOnDeviceRecognition == true` 时设置 `requiresOnDeviceRecognition = true`；否则走系统在线识别。
++- 语言：跟随系统语言，中文环境用 `zh-CN`，从 `SFSpeechRecognizer.supportedLocales()` 中选择最接近的；找不到回退 `en-US`。
++
++**音频会话与中断**
++
++- 使用 `AVAudioSession` 的 `.record`（或 `.playAndRecord` + `.defaultToSpeaker`），开始前激活，结束后释放。
++- 来电、闹钟、音频路由变化、App 退后台：立即停止识别，保留已识别文本，不发送，不崩溃。
++- 不保存音频文件；识别结束后释放音频引擎与任务。
++
++**验收标准（R-10）**
++
++- [ ] 服务器会话点「+」选照片/文件立即得到明确提示，不加入 `pending`，已输入文字不丢；发送时也不会带附件。
++- [ ] 切换到服务器会话时 `pending` 被清空；不会出现本地会话附件被带进服务器会话的请求。
++- [ ] `runs_multimodal == true` 时（可用假网关验证）服务器会话图片按本地规则压缩并以 `/v1/runs` 发送，失败有错误提示。
++- [ ] 服务器会话历史中的图片能显示缩略图；加载失败显示 `[图片]`，不丢文本。
++- [ ] 选择 PDF/DOCX/ZIP 等二进制文件：不发送内容，消息里明确出现「不支持预览，仅保留文件名」占位。
++- [ ] 选择大于 20,000 字符的文本文件：只发送前 20,000 字符并有截断提示；空文件、读取失败各有明确提示。
++- [ ] 点麦克风开始识别，文字实时进入输入框；停止后文字保留在输入框，**不会自动发送**。
++- [ ] 识别中点发送：先结束识别，再携带识别文本发送。
++- [ ] 拒绝麦克风/语音识别权限：出现说明与「去设置」；设置中重新开启后再次点击可正常使用。
++- [ ] 飞行模式（无设备端识别）：给出「请检查网络」提示，不崩溃、不丢草稿。
++- [ ] 来电或退后台：识别停止，已识别文字保留。
++- [ ] 真机验证通过（模拟器语音识别能力有限）。
++
++---
++
++## 7. 兼容性矩阵
++
++| 场景 | R-05 | R-07 | R-08 | R-10 |
++|---|---|---|---|---|
++| 旧网关（无新字段/未重启） | 无「记录」入口 | 只读展示 | 不受影响 | 服务器会话附件被拦截并提示 |
++| 新网关，能力位为 true | 全部功能 | 全部功能 | 不受影响 | 仍按 `runs_multimodal`（当前 false） |
++| 演示模式 `-uiDemo` | 入口隐藏或空态 | 开关禁用 | 不发通知/不轮询 | 语音可禁用，附件流程可演示 |
++| 单服务器用户 | 正常 | 正常 | 通知带唯一服务器名 | 正常 |
++| 多服务器切换 | 仅当前服务器 | 仅当前服务器 | 全部服务器可通知/落盘 | 切换清空 pending |
++| 无网络 | 错误+重试 | 错误+重试，保留旧列表 | 退避，恢复后继续 | 语音明确提示，附件本地处理不受影响 |
++
++---
++
++## 8. 联调与测试要点
++
++### 8.1 网关重启后接口自检
++
++```bash
++BASE=http://127.0.0.1:8642
++TOKEN=...   # 从服务器配置读取，勿写入日志或对话
++
++curl -s -H "Authorization: Bearer $TOKEN" $BASE/v1/capabilities \
++  | jq '.features | {skills_write, toolsets_write, jobs_runs}'
++curl -s -H "Authorization: Bearer $TOKEN" $BASE/v1/skills | jq '.data[0]'
++curl -s -H "Authorization: Bearer $TOKEN" $BASE/v1/toolsets | jq '.data[0]'
++JOB=<12位hex任务ID>
++curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/jobs/$JOB/runs?limit=5" | jq
++```
++
++### 8.2 客户端测试重点
++
++- 单元/逻辑：`CronRun` 解码（缺字段、null、数字字符串、带/不带小数秒时间）、状态映射、耗时格式化；`buildPayloadMessages` 对占位附件的输出；`taskDescription` JSON 编解码与旧格式兼容。
++- 视图：分页去重、busy 时重复点击、失败回滚、空态/错误态、深浅色、VoiceOver。
++- 多服务器场景建议用两台测试网关或 mock 服务：验证跨服务器通知、落盘不串、通知点击路由、并发上限。
++- 语音输入必须真机验证；至少覆盖授权拒绝、飞行模式、来电中断、退后台。
++- 每项完成后对照各节「验收标准」逐条勾选。
++
++---
++
++## 9. 不在范围内
++
++- 不做网页面板、Mini App；不改 iPad 布局。
++- R-08 不引入 APNs 远程推送：通知仍由 App 本地发起（后台 URLSession 唤醒 / 前台轮询），App 被用户强杀后不再主动轮询。
++- R-05 不提供运行日志的流式实时输出；不做记录删除/清理。
++- R-07 不做技能内容编辑、安装/卸载、工具集参数配置。
++- R-10 不实现 PDF/Office 文档解析（仅占位）；不接入第三方语音服务；不做语音回复（TTS）。
++- 服务器会话多模态发送依赖网关后续提供能力位，本轮只做能力判定与明确提示。
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' HermesPanel-1.20/project.yml HermesPanel-1.21/project.yml
+--- HermesPanel-1.20/project.yml	2026-12-15 05:07:19.979426243 +0000
++++ HermesPanel-1.21/project.yml	2026-12-15 06:25:20.404586905 +0000
+@@ -7,8 +7,8 @@
+ settings:
+   base:
+     SWIFT_VERSION: "5.9"
+-    MARKETING_VERSION: "1.20"
+-    CURRENT_PROJECT_VERSION: "35"
++    MARKETING_VERSION: "1.21"
++    CURRENT_PROJECT_VERSION: "36"
+     TARGETED_DEVICE_FAMILY: "1"
+     SUPPORTS_MACCATALYST: NO
+ targets:
+diff '--color=auto' -ruN '--exclude=.DS_Store' '--exclude=改动清单-*.diff' "HermesPanel-1.20/\350\256\276\350\256\241\344\270\216\351\241\271\347\233\256\350\257\264\346\230\216.md" "HermesPanel-1.21/\350\256\276\350\256\241\344\270\216\351\241\271\347\233\256\350\257\264\346\230\216.md"
+--- "HermesPanel-1.20/\350\256\276\350\256\241\344\270\216\351\241\271\347\233\256\350\257\264\346\230\216.md"	2026-12-15 05:09:32.988428224 +0000
++++ "HermesPanel-1.21/\350\256\276\350\256\241\344\270\216\351\241\271\347\233\256\350\257\264\346\230\216.md"	2026-12-15 06:32:10.351593096 +0000
+@@ -284,3 +284,11 @@
+ - `改动清单.diff` — 1.2→1.3 的差异（历史）
+ - `dist/HermesPanel-unsigned.ipa` — 1.18（32）未签名构建产物
+ - `待办与修复清单.md` — 待完成功能与缺陷修复清单（含深色/浅色修复说明）
++
++
++## v1.21（Build 36）变更记录（R-05 / R-07 / R-08 / R-10）
++
++- **R-05 定时任务运行历史**：对接 `/v1/capabilities`（`jobs_runs`）、`GET /api/jobs/{job_id}/runs` 与 `GET /api/jobs/{job_id}/runs/{run_id}`；在 `RoutinesView` 任务卡片中增加「记录」入口，新增 `Views/JobRunsView.swift`（分页去重、下拉刷新、运行中 5 秒自动刷新、7 种状态映射、失败高亮、北京时间 4 行详情、200k 截断提示、失败时「重新运行」）。
++- **R-07 技能与工具集开关**：对接 `PATCH /v1/skills/{name}` 与 `PUT /v1/toolsets/{name}`（严格单段 URL 转义 `pathSegmentEscape`）；`CapabilitiesView` 按 `skills_write` / `toolsets_write` 动态显示开关或只读回退，支持必需技能锁定、失败回滚与 404 自动刷新、未配置提示、可关闭的重启提示横幅及行级「待重启生效」标签。
++- **R-08 多服务器后台任务通知**：`BackgroundTurnRunner` 使用 JSON `taskDescription`（兼容旧管道格式）携带 `backend_id` / `backend_name`；非当前服务器后台完成时直接写回磁盘存档（损坏时落盘 `pending-results-<backendID>.json` 并在切回时合并）；通知标题含服务器名与路由 `userInfo`，支持冷/热启动点击跳转并关闭抽屉/弹窗；新增非当前服务器前台受控轮询（15s 间隔、连续失败 3 次退避 60s、每服最多 2 项、全局最多 3 并发）与多服务器后台交接（每服最多 2 项、全局最多 6 项）及 50 条持久化去重。
++- **R-10 附件与输入增强**：服务器会话附件按 `runs_multimodal` 开关拦截并保留草稿，切换会话自动清空 `pending`；历史消息保留并展示 `image_url` 缩略图与全屏预览；`AttachmentPrep` 统一区分空文件、超 5MB/二进制占位与超 20,000 字 UTF-8 截断；新增原生 `Speech` + `AVFoundation` 语音输入（`Core/VoiceInput.swift`），实时写入草稿、支持 60 秒上限、发送前自动收尾及权限引导。

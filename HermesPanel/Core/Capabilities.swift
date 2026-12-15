@@ -1,17 +1,86 @@
 import Foundation
 
-/// A skill exposed by the gateway's `/v1/skills` endpoint. Read-only here: the
-/// phone can browse what the server knows, not edit the server's skill library.
+/// Feature flags advertised by `GET /v1/capabilities`. Any missing or malformed
+/// flag degrades safely to `false`.
+struct GatewayCapabilities: Equatable {
+    var sessionResources: Bool = false
+    var jobsRuns: Bool = false
+    var skillsWrite: Bool = false
+    var toolsetsWrite: Bool = false
+    var runsMultimodal: Bool = false
+}
+
+/// Response from `PATCH /v1/skills/{name}` or `PUT /v1/toolsets/{name}`.
+struct CapabilityMutationResponse: Decodable {
+    var ok: Bool?
+    var name: String?
+    var enabled: Bool?
+    var platform: String?
+    var restartRequired: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, name, enabled, platform
+        case restartRequired = "restart_required"
+    }
+}
+
+/// A skill exposed by the gateway's `/v1/skills` endpoint.
 struct SkillInfo: Decodable, Identifiable, Hashable {
     var name: String
     var description: String
     var category: String?
+    var enabled: Bool? = nil
+    var essential: Bool? = nil
+    var source: String? = nil
+    var enabledSource: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case name, description, category, enabled, essential, source
+        case enabledSource = "enabled_source"
+    }
+
+    init(name: String,
+         description: String,
+         category: String? = nil,
+         enabled: Bool? = nil,
+         essential: Bool? = nil,
+         source: String? = nil,
+         enabledSource: String? = nil) {
+        self.name = name
+        self.description = description
+        self.category = category
+        self.enabled = enabled
+        self.essential = essential
+        self.source = source
+        self.enabledSource = enabledSource
+    }
 
     var id: String { name }
 
-    /// The gateway description carries an English trigger sentence and Chinese
-    /// prose mixed together; keep the raw text for the detail view and build a
-    /// compact one-line summary for the list row.
+    /// Older gateways omit `enabled`; treat missing as installed/enabled.
+    var isEnabled: Bool { enabled ?? true }
+    var isEssential: Bool { essential ?? false }
+
+    var sourceTitle: String {
+        switch (source ?? "").lowercased() {
+        case "project": return "项目"
+        case "user": return "用户"
+        case "create_dir": return "自建目录"
+        case "external": return "外部"
+        default: return "未知"
+        }
+    }
+
+    var enabledSourceTitle: String {
+        switch (enabledSource ?? "").lowercased() {
+        case "essential": return "必需技能"
+        case "platform": return "平台配置"
+        case "global": return "全局配置"
+        case "default": return "默认启用"
+        default: return "未知"
+        }
+    }
+
     var summary: String {
         let flat = description
             .replacingOccurrences(of: "\n", with: " ")

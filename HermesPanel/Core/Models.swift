@@ -123,6 +123,52 @@ struct ChatAttachment: Identifiable, Codable, Hashable {
     var kind: Kind
     var data: Data?
     var textBody: String?
+    /// Explicit placeholder explanation for unsupported binary or empty files.
+    var placeholderNote: String? = nil
+    /// True when a large text file was truncated to `AttachmentPrep.maxTextChars`.
+    var isTruncated: Bool? = nil
+    /// Optional image URL from server session history (`http`/`https` or `data:`).
+    var remoteURL: String? = nil
+}
+
+/// Classifies non-image files into UTF-8 text attachments (capped at 20,000 chars)
+/// or explicit placeholder attachments (empty, oversized >5MB, or binary).
+enum AttachmentPrep {
+    static let maxTextChars = 20_000
+    static let maxBinaryReadBytes = 5 * 1024 * 1024
+
+    static func classifyFile(name: String, data: Data, totalSize: Int? = nil) -> (attachment: ChatAttachment, warning: String?) {
+        let size = totalSize ?? data.count
+        if size == 0 || data.isEmpty {
+            return (
+                ChatAttachment(name: name, kind: .file, data: nil, textBody: nil, placeholderNote: "空文件"),
+                "「\(name)」是空文件，将以占位说明发送"
+            )
+        }
+        if size > maxBinaryReadBytes {
+            return (
+                ChatAttachment(name: name, kind: .file, data: nil, textBody: nil, placeholderNote: "不支持预览，仅保留文件名"),
+                "「\(name)」超过 5MB，不支持预览，仅保留文件名"
+            )
+        }
+        if !data.contains(0), let decoded = String(data: data, encoding: .utf8) {
+            if decoded.count > maxTextChars {
+                let prefixText = String(decoded.prefix(maxTextChars))
+                return (
+                    ChatAttachment(name: name, kind: .file, data: nil, textBody: prefixText, isTruncated: true),
+                    "「\(name)」内容较长，仅发送前 20,000 字符"
+                )
+            }
+            return (
+                ChatAttachment(name: name, kind: .file, data: nil, textBody: decoded),
+                nil
+            )
+        }
+        return (
+            ChatAttachment(name: name, kind: .file, data: nil, textBody: nil, placeholderNote: "不支持预览，仅保留文件名"),
+            "「\(name)」不支持预览，将仅保留文件名发送"
+        )
+    }
 }
 
 struct ChatMessage: Identifiable, Codable, Hashable {

@@ -55,9 +55,13 @@ final class AppStore: ObservableObject {
     }
 
     private let client = HermesClient()
-    /// Gateway resumable-run support, probed once per connection.
+    /// Gateway resumable-run support and feature flags, probed once per connection.
     private var supportsRuns = false
     private var runsProbed = false
+    @Published private(set) var gatewayCapabilities = GatewayCapabilities()
+    /// Incremented when a notification tap requests jumping to a specific backend/chat
+    /// so `RootView` closes any open drawer or sheet.
+    @Published private(set) var notificationRouteNonce: Int = 0
     /// Server-side sessions (`/api/sessions`), shared with Telegram, CLI and desktop.
     @Published private(set) var serverSessions: [ServerSession] = []
     @Published private(set) var serverSessionsLoading = false
@@ -90,6 +94,10 @@ final class AppStore: ObservableObject {
     }
 
     private var turnObserver: NSObjectProtocol?
+    private var routeObserver: NSObjectProtocol?
+    private var inactivePollerTask: Task<Void, Never>?
+    private var inactiveBackendFailures: [String: Int] = [:]
+    private var inactiveBackendNextPoll: [String: Date] = [:]
 
     init() {
         turnObserver = NotificationCenter.default.addObserver(
@@ -100,6 +108,17 @@ final class AppStore: ObservableObject {
             let info = note.userInfo ?? [:]
             Task { @MainActor [weak self] in
                 self?.applyBackgroundTurn(info)
+            }
+        }
+        routeObserver = NotificationCenter.default.addObserver(
+            forName: LocalNotifications.routeRequested,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let info = note.userInfo ?? [:]
+            Task { @MainActor [weak self] in
+                AppDelegate.pendingNotificationRoute = nil
+                self?.openFromNotification(userInfo: info)
             }
         }
         if Self.isDemoMode {
@@ -116,6 +135,11 @@ final class AppStore: ObservableObject {
             }
             Task { await probeRunsIfNeeded() }
             resumePendingRuns()
+            startInactiveBackendPoller()
+        }
+        if let pendingRoute = AppDelegate.pendingNotificationRoute {
+            AppDelegate.pendingNotificationRoute = nil
+            openFromNotification(userInfo: pendingRoute)
         }
     }
 
@@ -193,11 +217,16 @@ final class AppStore: ObservableObject {
             hasToken = true
             recordActiveBackend(url: address)
             supportsRuns = false
+            gatewayCapabilities = GatewayCapabilities()
             supportsServerSessions = false
             serverSessions = []
             serverSessionsError = nil
             skills = []
             toolsets = []
+            skillBusy.removeAll()
+            toolsetBusy.removeAll()
+            toolsetsPendingRestart.removeAll()
+            toolsetRestartBannerVisible = false
             capabilitiesLoaded = false
             capabilitiesError = nil
             runsProbed = false
@@ -439,9 +468,10 @@ final class AppStore: ObservableObject {
 
     // MARK: - Chat
 
-    func send(text: String, attachments: [ChatAttachment] = []) {
+    @discardableResult
+    func send(text: String, attachments: [ChatAttachment] = []) -> Bool {
         guard let conversationID = selectedID,
-              let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+              let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return false }
 
         // A stalled turn must never swallow the next message: cancel it and start over.
         if streaming.contains(conversationID) {
@@ -449,13 +479,13 @@ final class AppStore: ObservableObject {
         }
 
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
 
-        // `/v1/runs` with a `session_id` only carries text; images and files stay
-        // a local-conversation feature for now.
-        if conversations[index].serverSessionID != nil, !attachments.isEmpty {
-            notice = "服务器会话暂不支持附加图片或文件，请直接发送文字"
-            return
+        // `/v1/runs` with a `session_id` only carries text unless `runs_multimodal`
+        // is explicitly advertised by `/v1/capabilities`.
+        if conversations[index].serverSessionID != nil, !attachments.isEmpty, !gatewayCapabilities.runsMultimodal {
+            notice = "服务器会话暂不支持图片或文件，只能发送文字"
+            return false
         }
 
         lastError = nil
@@ -467,6 +497,7 @@ final class AppStore: ObservableObject {
         conversations[index].updatedAt = Date()
 
         startStream(conversationID: conversationID)
+        return true
     }
 
     /// Re-send the last user message after a transport failure. The pending agent
@@ -775,13 +806,15 @@ final class AppStore: ObservableObject {
         return (input, rows)
     }
 
-    private func probeRunsIfNeeded() async {
-        if runsProbed { return }
+    func probeRunsIfNeeded(force: Bool = false) async {
+        if runsProbed && !force { return }
         runsProbed = true
         guard !serverURL.isEmpty,
               let token = Keychain.value(account: serverTokenAccount) else { return }
-        supportsRuns = await client.supportsRuns(base: serverURL, token: token)
-        supportsServerSessions = await client.supportsSessions(base: serverURL, token: token)
+        let result = await client.fetchCapabilities(base: serverURL, token: token)
+        gatewayCapabilities = result.capabilities
+        supportsRuns = result.supportsRuns
+        supportsServerSessions = result.capabilities.sessionResources
     }
 
     private func runTurn(candidate: (entry: ModelEntry, endpoint: ChatEndpoint),
@@ -1119,7 +1152,14 @@ final class AppStore: ObservableObject {
         persist()
         let command = request.command.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = command.isEmpty ? "有操作等待你的授权" : "等待授权：\(String(command.prefix(90)))"
-        LocalNotifications.post(title: "Hermes 需要授权", body: body, identifier: "approval-\(request.id)")
+        postTurnNotification(backendID: activeBackendID,
+                             backendName: activeBackend?.name,
+                             conversationID: conversationID,
+                             messageID: messageID,
+                             runID: conversations[conversationIndex].messages[messageIndex].runID,
+                             body: body,
+                             approval: true,
+                             approvalID: request.id)
     }
 
     /// Clears the pending approval. With a request id, only that exact request is
@@ -1374,6 +1414,7 @@ final class AppStore: ObservableObject {
     func handleScenePhase(_ phase: ScenePhase) {
         switch phase {
         case .background:
+            stopInactiveBackendPoller()
             handOffToBackground()
             beginBackgroundWork()
         case .active:
@@ -1381,31 +1422,104 @@ final class AppStore: ObservableObject {
             resumePendingRuns()
             resumeInterruptedTurns()
             refreshPendingApprovals()
+            startInactiveBackendPoller()
         default:
             break
         }
     }
 
-    /// iOS suspends the process a few seconds after it leaves the foreground, and a
-    /// streaming data task dies with it. When a turn has produced nothing yet, retry
-    /// it as a background upload task: the system keeps that running while suspended
-    /// and wakes the app with the finished answer, so leaving the app no longer
-    /// truncates the answer. Partial answers are left alone rather than regenerated.
+    private func backendDisplayName(for backendID: String) -> String {
+        if let name = backends.first(where: { $0.id == backendID })?.name, !name.isEmpty {
+            return name
+        }
+        if backendID == activeBackendID, !serverURL.isEmpty {
+            return BackendStore.defaultName(for: serverURL)
+        }
+        return "Hermes"
+    }
+
+    private func postTurnNotification(backendID: String,
+                                      backendName: String?,
+                                      conversationID: String,
+                                      messageID: String,
+                                      runID: String?,
+                                      body: String,
+                                      approval: Bool = false,
+                                      approvalID: String? = nil) {
+        let key: String
+        if approval {
+            key = "approval:\(backendID):\(approvalID ?? messageID)"
+        } else {
+            key = "done:\(backendID):\(runID ?? messageID)"
+        }
+        guard Persistence.recordNotifiedKey(key) else { return }
+        let resolvedName = (backendName?.isEmpty == false) ? backendName! : backendDisplayName(for: backendID)
+        let title = LocalNotifications.title(serverName: resolvedName, approval: approval)
+        var userInfo: [AnyHashable: Any] = [
+            "backend_id": backendID,
+            "conversation_id": conversationID,
+            "message_id": messageID
+        ]
+        if let runID, !runID.isEmpty { userInfo["run_id"] = runID }
+        LocalNotifications.post(title: title, body: body, identifier: key, userInfo: userInfo)
+    }
+
+    /// Routes a tapped local notification to the matching server and conversation,
+    /// unarchiving the chat if needed and signalling `RootView` to dismiss overlays.
+    func openFromNotification(userInfo: [AnyHashable: Any]) {
+        let backendID = userInfo["backend_id"] as? String
+        let conversationID = userInfo["conversation_id"] as? String
+        let messageID = userInfo["message_id"] as? String
+        openFromNotification(backendID: backendID, conversationID: conversationID, messageID: messageID)
+    }
+
+    func openFromNotification(backendID: String?, conversationID: String?, messageID: String?) {
+        if let backendID, !backendID.isEmpty, backendID != activeBackendID {
+            guard backends.contains(where: { $0.id == backendID }) else {
+                notice = "通知对应的服务器已被移除"
+                return
+            }
+            switchBackend(backendID)
+        }
+        if let conversationID, !conversationID.isEmpty {
+            if let idx = conversations.firstIndex(where: { $0.id == conversationID }) {
+                if conversations[idx].archived {
+                    conversations[idx].archived = false
+                    persist()
+                }
+                selectedID = conversationID
+            } else {
+                notice = "通知对应的对话已不存在"
+            }
+        }
+        _ = messageID
+        notificationRouteNonce &+= 1
+    }
+
+    /// Hands running turns across the active and inactive servers to background
+    /// URLSession tasks (capped at 2 per server, 6 globally).
     private func handOffToBackground() {
         guard !Self.isDemoMode else { return }
+        let activeName = backendDisplayName(for: activeBackendID)
+        var globalWatched = 0
+        var activeWatched = 0
+
         for id in streaming {
             guard let index = conversations.firstIndex(where: { $0.id == id }) else { continue }
-            // A gateway run keeps going without the app. Follow it from a background
-            // download task instead: iOS wakes us with the finished stream.
             if let pending = conversations[index].messages.last(where: { $0.role == .assistant && $0.runID != nil }),
                let runID = pending.runID,
+               activeWatched < 2, globalWatched < 6,
                let token = Keychain.value(account: serverTokenAccount),
                let request = client.runWatchRequest(base: serverURL, token: token, runID: runID),
                BackgroundTurnRunner.shared.watch(request: request,
                                                  conversationID: id,
                                                  messageID: pending.id,
                                                  model: model(for: conversations[index])?.model ?? "",
-                                                 runID: runID) {
+                                                 runID: runID,
+                                                 backendID: activeBackendID,
+                                                 backendName: activeName) {
+                activeWatched += 1
+                globalWatched += 1
                 notice = "已转到后台继续生成，完成后会通知"
                 continue
             }
@@ -1420,25 +1534,232 @@ final class AppStore: ObservableObject {
                                                      body: built.body,
                                                      conversationID: id,
                                                      messageID: "",
-                                                     model: entry.model)
+                                                     model: entry.model,
+                                                     backendID: activeBackendID,
+                                                     backendName: activeName)
             else { continue }
             cancelStream(id)
             notice = "已转到后台继续生成，完成后会通知"
         }
+
+        // Also register background watches for pending runs on inactive servers.
+        for backend in backends where backend.id != activeBackendID {
+            guard globalWatched < 6 else { break }
+            guard !backend.url.isEmpty,
+                  let token = Keychain.value(account: BackendStore.tokenAccount(for: backend.id)),
+                  let state = try? Persistence.load(backendID: backend.id) else { continue }
+            var perServer = 0
+            for conversation in state.conversations {
+                guard perServer < 2, globalWatched < 6 else { break }
+                guard let pending = conversation.messages.last(where: { $0.role == .assistant && $0.runID != nil }),
+                      let runID = pending.runID,
+                      let request = client.runWatchRequest(base: backend.url, token: token, runID: runID) else { continue }
+                if BackgroundTurnRunner.shared.watch(request: request,
+                                                     conversationID: conversation.id,
+                                                     messageID: pending.id,
+                                                     model: pending.servedModel ?? "",
+                                                     runID: runID,
+                                                     backendID: backend.id,
+                                                     backendName: backend.name) {
+                    perServer += 1
+                    globalWatched += 1
+                }
+            }
+        }
     }
 
-    /// Called when a background upload finishes, possibly after the app was relaunched.
+    /// Bounded foreground poller for inactive servers: checks pending runs every 15s
+    /// (backing off to 60s after 3 consecutive failures), max 2 runs per server and
+    /// max 3 concurrent requests globally.
+    private func startInactiveBackendPoller() {
+        guard !Self.isDemoMode, backends.count > 1 else {
+            stopInactiveBackendPoller()
+            return
+        }
+        guard inactivePollerTask == nil else { return }
+        inactivePollerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                guard !Task.isCancelled, let self else { break }
+                await self.pollInactiveBackendsOnce()
+            }
+        }
+    }
+
+    private func stopInactiveBackendPoller() {
+        inactivePollerTask?.cancel()
+        inactivePollerTask = nil
+    }
+
+    private func pollInactiveBackendsOnce() async {
+        let now = Date()
+        let inactive = backends.filter { $0.id != activeBackendID }
+        guard !inactive.isEmpty else { return }
+
+        struct Target {
+            let backend: Backend
+            let token: String
+            let conversationID: String
+            let messageID: String
+            let runID: String
+        }
+
+        var targets: [Target] = []
+        for backend in inactive {
+            if let nextAllowed = inactiveBackendNextPoll[backend.id], now < nextAllowed { continue }
+            guard !backend.url.isEmpty,
+                  let token = Keychain.value(account: BackendStore.tokenAccount(for: backend.id)),
+                  let state = try? Persistence.load(backendID: backend.id) else { continue }
+            var added = 0
+            for conversation in state.conversations {
+                guard added < 2 else { break }
+                guard let pending = conversation.messages.last(where: { $0.role == .assistant && $0.runID != nil }),
+                      let runID = pending.runID else { continue }
+                targets.append(Target(backend: backend,
+                                      token: token,
+                                      conversationID: conversation.id,
+                                      messageID: pending.id,
+                                      runID: runID))
+                added += 1
+            }
+        }
+        guard !targets.isEmpty else { return }
+
+        let client = self.client
+        var index = 0
+        await withTaskGroup(of: (Target, Result<RunStatus, Error>).self) { group in
+            let maxConcurrent = min(3, targets.count)
+            for _ in 0..<maxConcurrent {
+                let target = targets[index]
+                index += 1
+                group.addTask {
+                    do {
+                        let status = try await client.runStatus(base: target.backend.url,
+                                                                token: target.token,
+                                                                runID: target.runID)
+                        return (target, .success(status))
+                    } catch {
+                        return (target, .failure(error))
+                    }
+                }
+            }
+            for await (target, result) in group {
+                switch result {
+                case let .success(status):
+                    inactiveBackendFailures[target.backend.id] = 0
+                    inactiveBackendNextPoll[target.backend.id] = nil
+                    handleInactivePollStatus(target: target.backend,
+                                             conversationID: target.conversationID,
+                                             messageID: target.messageID,
+                                             runID: target.runID,
+                                             status: status)
+                case .failure:
+                    let count = (inactiveBackendFailures[target.backend.id] ?? 0) + 1
+                    inactiveBackendFailures[target.backend.id] = count
+                    if count >= 3 {
+                        inactiveBackendNextPoll[target.backend.id] = Date().addingTimeInterval(60)
+                    }
+                }
+                if index < targets.count {
+                    let next = targets[index]
+                    index += 1
+                    group.addTask {
+                        do {
+                            let status = try await client.runStatus(base: next.backend.url,
+                                                                    token: next.token,
+                                                                    runID: next.runID)
+                            return (next, .success(status))
+                        } catch {
+                            return (next, .failure(error))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func handleInactivePollStatus(target backend: Backend,
+                                          conversationID: String,
+                                          messageID: String,
+                                          runID: String,
+                                          status: RunStatus) {
+        // Race guard: if the user switched to this backend while polling, let active watcher handle it.
+        guard backend.id != activeBackendID else { return }
+        if status.terminal {
+            var info: [AnyHashable: Any] = [
+                "backend_id": backend.id,
+                "backend_name": backend.name,
+                "conversation": conversationID,
+                "message": messageID,
+                "run": runID,
+                "notify": "1"
+            ]
+            if let output = status.output, !output.isEmpty { info["text"] = output }
+            if let model = status.runtime?.model, !model.isEmpty { info["model"] = model }
+            if let usage = status.usage {
+                info["prompt"] = String(usage.prompt)
+                info["completion"] = String(usage.completion)
+            }
+            switch status.status {
+            case "completed": break
+            case "cancelled": info["failure"] = "已停止"
+            case "interrupted": info["failure"] = status.error ?? "网关重启，运行已中断"
+            default: info["failure"] = status.error ?? "运行失败"
+            }
+            applyBackgroundTurnToInactiveBackend(backendID: backend.id, backendName: backend.name, info: info)
+            if UIApplication.shared.applicationState == .active {
+                let shortName = LocalNotifications.truncatedServerName(backend.name)
+                notice = info["failure"] != nil ? "「\(shortName)」有任务失败" : "「\(shortName)」有回复已完成"
+            }
+        } else if let approval = status.approval {
+            if var state = try? Persistence.load(backendID: backend.id),
+               let cIdx = state.conversations.firstIndex(where: { $0.id == conversationID }),
+               let mIdx = state.conversations[cIdx].messages.firstIndex(where: { $0.id == messageID }),
+               state.conversations[cIdx].messages[mIdx].approval != approval {
+                state.conversations[cIdx].messages[mIdx].approval = approval
+                try? Persistence.save(state, backendID: backend.id)
+                let cmd = approval.command.trimmingCharacters(in: .whitespacesAndNewlines)
+                let body = cmd.isEmpty ? "有操作等待你的授权" : "等待授权：\(String(cmd.prefix(90)))"
+                postTurnNotification(backendID: backend.id,
+                                     backendName: backend.name,
+                                     conversationID: conversationID,
+                                     messageID: messageID,
+                                     runID: runID,
+                                     body: body,
+                                     approval: true,
+                                     approvalID: approval.id)
+                if UIApplication.shared.applicationState == .active {
+                    let shortName = LocalNotifications.truncatedServerName(backend.name)
+                    notice = "「\(shortName)」有操作等待授权"
+                }
+            }
+        }
+    }
+
+    /// Called when a background upload or run download finishes, possibly after app
+    /// relaunch or for a non-active server.
     private func applyBackgroundTurn(_ info: [AnyHashable: Any]) {
-        guard let conversationID = info["conversation"] as? String,
-              let index = conversations.firstIndex(where: { $0.id == conversationID })
-        else { return }
+        guard let conversationID = info["conversation"] as? String else { return }
+        let rawBackendID = (info["backend_id"] as? String) ?? ""
+        let targetBackendID = rawBackendID.isEmpty ? activeBackendID : rawBackendID
+        let rawBackendName = (info["backend_name"] as? String) ?? ""
+        let targetBackendName = rawBackendName.isEmpty ? backendDisplayName(for: targetBackendID) : rawBackendName
+
+        if targetBackendID != activeBackendID {
+            applyBackgroundTurnToInactiveBackend(backendID: targetBackendID,
+                                                 backendName: targetBackendName,
+                                                 info: info)
+            return
+        }
+
+        guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
         let text = (info["text"] as? String) ?? ""
         let failure = info["failure"] as? String
         let messageID = (info["message"] as? String) ?? ""
-        // A followed run carries its run id: the answer belongs to the existing
-        // message, not to a new bubble. If the message is gone (stopped) or the
-        // run was already closed locally, drop the late delivery.
-        if info["run"] != nil {
+        let runID = info["run"] as? String
+        let shouldNotify = (info["notify"] as? String) != "0"
+
+        if runID != nil {
             commitStreamingText(conversationID: conversationID, messageID: messageID)
             guard let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == messageID }),
                   conversations[index].messages[messageIndex].runID != nil else { return }
@@ -1472,6 +1793,16 @@ final class AppStore: ObservableObject {
                     tasks[conversationID]?.cancel()
                     tasks[conversationID] = nil
                 }
+                if shouldNotify {
+                    let body = failure.map { "回复失败：\($0)" }
+                        ?? Self.notificationPreview(conversations[index].messages[messageIndex].text)
+                    postTurnNotification(backendID: targetBackendID,
+                                         backendName: targetBackendName,
+                                         conversationID: conversationID,
+                                         messageID: messageID,
+                                         runID: runID,
+                                         body: body)
+                }
             }
             conversations[index].updatedAt = Date()
             persist()
@@ -1488,6 +1819,113 @@ final class AppStore: ObservableObject {
         conversations[index].messages.append(message)
         conversations[index].updatedAt = Date()
         persist()
+        if shouldNotify {
+            let body = failure.map { "回复失败：\($0)" } ?? Self.notificationPreview(text)
+            postTurnNotification(backendID: targetBackendID,
+                                 backendName: targetBackendName,
+                                 conversationID: conversationID,
+                                 messageID: message.id,
+                                 runID: nil,
+                                 body: body)
+        }
+    }
+
+    private func applyBackgroundTurnToInactiveBackend(backendID: String,
+                                                      backendName: String,
+                                                      info: [AnyHashable: Any]) {
+        guard let conversationID = info["conversation"] as? String else { return }
+        let text = (info["text"] as? String) ?? ""
+        let failure = info["failure"] as? String
+        let messageID = (info["message"] as? String) ?? ""
+        let runID = info["run"] as? String
+        let pending = (info["pending"] as? String) == "1"
+        let shouldNotify = (info["notify"] as? String) != "0"
+        let prompt = Int((info["prompt"] as? String) ?? "")
+        let completion = Int((info["completion"] as? String) ?? "")
+        let model = info["model"] as? String
+
+        let item = PendingTurnResult(conversationID: conversationID,
+                                     messageID: messageID,
+                                     text: text.isEmpty ? nil : text,
+                                     failure: failure,
+                                     model: model,
+                                     promptTokens: prompt,
+                                     completionTokens: completion,
+                                     isRun: runID != nil,
+                                     pending: pending)
+
+        var wroteDisk = false
+        if var state = try? Persistence.load(backendID: backendID) {
+            if Self.applyPendingResult(item, to: &state.conversations) {
+                if (try? Persistence.save(state, backendID: backendID)) != nil {
+                    wroteDisk = true
+                }
+            } else {
+                // Conversation or run no longer exists on disk; treat as handled.
+                wroteDisk = true
+            }
+        }
+        if !wroteDisk {
+            Persistence.savePendingResult(item, backendID: backendID)
+        }
+
+        if shouldNotify && !pending {
+            let body = failure.map { "回复失败：\($0)" } ?? Self.notificationPreview(text)
+            postTurnNotification(backendID: backendID,
+                                 backendName: backendName,
+                                 conversationID: conversationID,
+                                 messageID: messageID,
+                                 runID: runID,
+                                 body: body)
+        }
+    }
+
+    private static func notificationPreview(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "回复已完成" : String(trimmed.prefix(140))
+    }
+
+    @discardableResult
+    private static func applyPendingResult(_ item: PendingTurnResult,
+                                           to conversations: inout [Conversation]) -> Bool {
+        guard let cIdx = conversations.firstIndex(where: { $0.id == item.conversationID }) else { return false }
+        if item.isRun {
+            guard let mIdx = conversations[cIdx].messages.firstIndex(where: { $0.id == item.messageID }),
+                  conversations[cIdx].messages[mIdx].runID != nil else { return false }
+            if let text = item.text, !text.isEmpty {
+                conversations[cIdx].messages[mIdx].text = text
+            }
+            if let model = item.model, !model.isEmpty {
+                conversations[cIdx].messages[mIdx].servedModel = model
+            }
+            if let p = item.promptTokens, let c = item.completionTokens {
+                conversations[cIdx].promptTokens = p
+                conversations[cIdx].completionTokens = c
+            }
+            if !item.pending {
+                conversations[cIdx].messages[mIdx].runID = nil
+                conversations[cIdx].messages[mIdx].approval = nil
+                if let failure = item.failure {
+                    conversations[cIdx].messages[mIdx].failed = true
+                    conversations[cIdx].messages[mIdx].failureReason = failure
+                } else if conversations[cIdx].messages[mIdx].text.isEmpty {
+                    conversations[cIdx].messages[mIdx].failed = true
+                    conversations[cIdx].messages[mIdx].failureReason = "模型没有返回内容"
+                }
+            }
+            conversations[cIdx].updatedAt = Date()
+            return true
+        }
+        guard (item.text?.isEmpty == false) || item.failure != nil else { return false }
+        var msg = ChatMessage(role: .assistant, text: item.text ?? "")
+        msg.servedModel = item.model
+        if let failure = item.failure {
+            msg.failed = true
+            msg.failureReason = failure
+        }
+        conversations[cIdx].messages.append(msg)
+        conversations[cIdx].updatedAt = Date()
+        return true
     }
 
     /// iOS suspends sockets in the background; ask for the extra ~30s so short
@@ -1640,18 +2078,18 @@ final class AppStore: ObservableObject {
         persist()
 
         // If the user left the app while a turn was running, tell them it ended.
-        let chatTitle = conversations[conversationIndex].title
+        let body: String
         if let failure {
-            LocalNotifications.post(title: "Hermes · \(chatTitle)",
-                                    body: "生成失败：\(failure)",
-                                    identifier: "done-\(messageID)")
+            body = "生成失败：\(failure)"
         } else {
-            let preview = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            let body = preview.isEmpty ? "已回复" : String(preview.prefix(140))
-            LocalNotifications.post(title: "Hermes · \(chatTitle)",
-                                    body: body,
-                                    identifier: "done-\(messageID)")
+            body = Self.notificationPreview(text)
         }
+        postTurnNotification(backendID: activeBackendID,
+                             backendName: activeBackend?.name,
+                             conversationID: conversationID,
+                             messageID: messageID,
+                             runID: nil,
+                             body: body)
     }
 
     private func endpoint(for entry: ModelEntry, conversation: Conversation) -> ChatEndpoint? {
@@ -1720,9 +2158,12 @@ final class AppStore: ObservableObject {
             for attachment in message.attachments where attachment.kind == .file {
                 if !includeAttachments {
                     text += "\n\n[文件 \(attachment.name)（续写不重发）]"
+                } else if let note = attachment.placeholderNote, !note.isEmpty {
+                    text += "\n\n[文件 \(attachment.name)（\(note)）]"
                 } else if let body = attachment.textBody, !body.isEmpty {
                     if keepFileBody.contains(message.id) {
-                        text += "\n\n[文件 \(attachment.name)]\n\(body)"
+                        let tag = (attachment.isTruncated == true) ? "（已截断）" : ""
+                        text += "\n\n[文件 \(attachment.name)\(tag)]\n\(body)"
                     } else {
                         text += "\n\n[文件 \(attachment.name)]（内容已省略）"
                     }
@@ -1764,6 +2205,10 @@ final class AppStore: ObservableObject {
     @Published private(set) var capabilitiesLoading = false
     @Published private(set) var capabilitiesLoaded = false
     @Published var capabilitiesError: String?
+    @Published private(set) var skillBusy: Set<String> = []
+    @Published private(set) var toolsetBusy: Set<String> = []
+    @Published private(set) var toolsetsPendingRestart: Set<String> = []
+    @Published var toolsetRestartBannerVisible = false
 
     /// Loads the server's installed skills and toolsets. Cached after the first
     /// success; pass `force` to pull again (pull-to-refresh in the browser).
@@ -1786,6 +2231,67 @@ final class AppStore: ObservableObject {
         } catch is CancellationError {
         } catch {
             capabilitiesError = Self.friendly(error)
+        }
+    }
+
+    func toggleSkill(_ skill: SkillInfo, enabled: Bool) async {
+        guard !Self.isDemoMode,
+              gatewayCapabilities.skillsWrite,
+              !skill.isEssential,
+              !skillBusy.contains(skill.name),
+              !serverURL.isEmpty,
+              let token = Keychain.value(account: serverTokenAccount),
+              let idx = skills.firstIndex(where: { $0.name == skill.name }) else { return }
+        let previous = skills[idx].enabled
+        skillBusy.insert(skill.name)
+        skills[idx].enabled = enabled
+        defer { skillBusy.remove(skill.name) }
+        do {
+            let res = try await client.setSkillEnabled(base: serverURL, token: token, name: skill.name, enabled: enabled)
+            if let freshIdx = skills.firstIndex(where: { $0.name == skill.name }) {
+                skills[freshIdx].enabled = res.enabled ?? enabled
+            }
+            capabilitiesError = nil
+            notice = (res.enabled ?? enabled) ? "已启用「\(skill.name)」" : "已停用「\(skill.name)」"
+        } catch {
+            if let freshIdx = skills.firstIndex(where: { $0.name == skill.name }) {
+                skills[freshIdx].enabled = previous
+            }
+            capabilitiesError = "切换技能失败：\(Self.friendly(error))"
+            if let hermes = error as? HermesError, case let .server(status, _) = hermes, status == 404 {
+                await refreshCapabilities(force: true)
+            }
+        }
+    }
+
+    func toggleToolset(_ toolset: ToolsetInfo, enabled: Bool) async {
+        guard !Self.isDemoMode,
+              gatewayCapabilities.toolsetsWrite,
+              !toolsetBusy.contains(toolset.name),
+              !serverURL.isEmpty,
+              let token = Keychain.value(account: serverTokenAccount),
+              let idx = toolsets.firstIndex(where: { $0.name == toolset.name }) else { return }
+        let previous = toolsets[idx].enabled
+        toolsetBusy.insert(toolset.name)
+        toolsets[idx].enabled = enabled
+        defer { toolsetBusy.remove(toolset.name) }
+        do {
+            let res = try await client.setToolsetEnabled(base: serverURL, token: token, name: toolset.name, enabled: enabled)
+            if let freshIdx = toolsets.firstIndex(where: { $0.name == toolset.name }) {
+                toolsets[freshIdx].enabled = res.enabled ?? enabled
+            }
+            toolsetsPendingRestart.insert(toolset.name)
+            toolsetRestartBannerVisible = true
+            capabilitiesError = nil
+            notice = "已保存「\(toolset.title)」，需重启网关后完全生效"
+        } catch {
+            if let freshIdx = toolsets.firstIndex(where: { $0.name == toolset.name }) {
+                toolsets[freshIdx].enabled = previous
+            }
+            capabilitiesError = "切换工具集失败：\(Self.friendly(error))"
+            if let hermes = error as? HermesError, case let .server(status, _) = hermes, status == 404 {
+                await refreshCapabilities(force: true)
+            }
         }
     }
 
@@ -2083,6 +2589,22 @@ final class AppStore: ObservableObject {
         }
     }
 
+    func fetchJobRuns(jobID: String, limit: Int = 20, before: String? = nil) async throws -> JobRunsPage {
+        guard !Self.isDemoMode, !serverURL.isEmpty,
+              let token = Keychain.value(account: serverTokenAccount) else {
+            throw HermesError.transport("尚未连接 Hermes 服务器")
+        }
+        return try await client.listJobRuns(base: serverURL, token: token, jobID: jobID, limit: limit, before: before)
+    }
+
+    func fetchJobRunDetail(jobID: String, runID: String) async throws -> CronRun {
+        guard !Self.isDemoMode, !serverURL.isEmpty,
+              let token = Keychain.value(account: serverTokenAccount) else {
+            throw HermesError.transport("尚未连接 Hermes 服务器")
+        }
+        return try await client.getJobRun(base: serverURL, token: token, jobID: jobID, runID: runID)
+    }
+
     // MARK: - Persistence
 
     private func loadDemo() {
@@ -2182,6 +2704,17 @@ final class AppStore: ObservableObject {
             }
             hasToken = Keychain.value(account: serverTokenAccount) != nil
             adoptLegacyBackendIfNeeded()
+            let pendingItems = Persistence.loadPendingResults(backendID: activeBackendID)
+            if !pendingItems.isEmpty {
+                var merged = false
+                for item in pendingItems {
+                    if Self.applyPendingResult(item, to: &conversations) {
+                        merged = true
+                    }
+                }
+                Persistence.clearPendingResults(backendID: activeBackendID)
+                if merged { persist() }
+            }
         } catch {
             if let backup = Persistence.backupUnreadable(backendID: activeBackendID) {
                 let message = "本地存档已损坏，原文件已备份为 \(backup.lastPathComponent)，不会覆盖你的旧数据。"
@@ -2290,12 +2823,17 @@ final class AppStore: ObservableObject {
         approvalSubmitting.removeAll()
         supportsRuns = false
         runsProbed = false
+        gatewayCapabilities = GatewayCapabilities()
         supportsServerSessions = false
         serverSessions = []
         serverSessionsLoading = false
         serverSessionsError = nil
         skills = []
         toolsets = []
+        skillBusy.removeAll()
+        toolsetBusy.removeAll()
+        toolsetsPendingRestart.removeAll()
+        toolsetRestartBannerVisible = false
         capabilitiesLoading = false
         capabilitiesLoaded = false
         capabilitiesError = nil
@@ -2334,6 +2872,7 @@ final class AppStore: ObservableObject {
         if !needsSetup {
             Task { await probeRunsIfNeeded() }
             resumePendingRuns()
+            startInactiveBackendPoller()
         }
     }
 

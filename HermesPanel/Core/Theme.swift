@@ -45,6 +45,7 @@ enum Theme {
     static let accent = Color.adaptive(light: 0x2C8BE8, dark: 0x3FA5F5)
     static let danger = Color.adaptive(light: 0xE0484D, dark: 0xFF5A5A)
     static let online = Color.adaptive(light: 0x22A06B, dark: 0x3BD18A)
+    static let warning = Color.adaptive(light: 0xD97706, dark: 0xF59E0B)
     static let bubbleOut = Color.adaptive(light: 0xD8E9FB, dark: 0x2B5278)
     static let bubbleIn = Color.adaptive(light: 0xF2F5F9, dark: 0x182533)
     static let textPrimary = Color.adaptive(light: 0x16202B, dark: 0xE9EEF3)

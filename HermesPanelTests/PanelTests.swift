@@ -633,3 +633,140 @@ final class RoutineValidationAndBackendHealthTests: XCTestCase {
         XCTAssertEqual(BackendHealth(state: .offline).statusText, "离线")
     }
 }
+
+final class JobRunsAndCapabilitiesTests: XCTestCase {
+    func testCronJobValidRunHistoryID() {
+        let valid = CronJob(id: "a1b2c3d4e5f6", name: "ok", prompt: "hi", schedule: "0 9 * * *")
+        let upper = CronJob(id: "A1B2C3D4E5F6", name: "upper", prompt: "hi", schedule: "0 9 * * *")
+        let short = CronJob(id: "abc123", name: "short", prompt: "hi", schedule: "0 9 * * *")
+        XCTAssertTrue(valid.isValidRunHistoryID)
+        XCTAssertFalse(upper.isValidRunHistoryID)
+        XCTAssertFalse(short.isValidRunHistoryID)
+    }
+
+    func testCronRunDecodingAndDurationFormatting() throws {
+        let json = """
+        {
+          "runs": [
+            {"id": "r1", "status": "completed", "duration_ms": 450, "claimed_at": "2026-04-20T01:00:00Z"},
+            {"id": "r2", "status": "failed", "duration_ms": 2350, "error": "timeout"},
+            {"id": "r3", "status": "running", "duration_ms": 125000},
+            {"id": "r4", "status": "claimed", "duration_ms": 3720000},
+            {"id": "r5", "status": "cancelled"},
+            {"id": "r6", "status": "missed"},
+            {"id": "r7", "status": "weird"}
+          ],
+          "has_more": true,
+          "next_before": "2026-04-19T00:00:00Z"
+        }
+        """
+        let page = try JSONDecoder().decode(JobRunsPage.self, from: Data(json.utf8))
+        XCTAssertEqual(page.runs.count, 7)
+        XCTAssertTrue(page.hasMore)
+        XCTAssertEqual(page.nextBefore, "2026-04-19T00:00:00Z")
+
+        XCTAssertEqual(page.runs[0].statusTitle, "成功")
+        XCTAssertEqual(page.runs[0].durationText, "<1 秒")
+        XCTAssertEqual(page.runs[1].statusTitle, "失败")
+        XCTAssertEqual(page.runs[1].durationText, "2.4 秒")
+        XCTAssertTrue(page.runs[1].isFailure)
+        XCTAssertEqual(page.runs[2].statusTitle, "运行中")
+        XCTAssertTrue(page.runs[2].isRunning)
+        XCTAssertEqual(page.runs[2].durationText, "2 分 05 秒")
+        XCTAssertEqual(page.runs[3].statusTitle, "排队中")
+        XCTAssertEqual(page.runs[3].durationText, "1 小时 02 分")
+        XCTAssertEqual(page.runs[4].statusTitle, "已取消")
+        XCTAssertEqual(page.runs[5].statusTitle, "已错过")
+        XCTAssertEqual(page.runs[6].statusTitle, "未知")
+    }
+
+    func testSkillSourceAndPathSegmentEscape() {
+        let skill = SkillInfo(name: "owner:my/skill 中文", description: "desc",
+                              enabled: true, essential: false,
+                              source: "create_dir", enabledSource: "platform")
+        XCTAssertEqual(skill.sourceTitle, "自建目录")
+        XCTAssertEqual(skill.enabledSourceTitle, "平台配置")
+
+        let escaped = HermesClient.pathSegmentEscape(skill.name)
+        XCTAssertFalse(escaped.contains(":"))
+        XCTAssertFalse(escaped.contains("/"))
+        XCTAssertFalse(escaped.contains(" "))
+    }
+}
+
+final class MultiServerNotificationAndAttachmentTests: XCTestCase {
+    func testBackgroundJobMetaRoundTripAndLegacyFallback() {
+        let meta = BackgroundJobMeta(backendID: "office",
+                                     backendName: "公司服务器",
+                                     conversationID: "c1",
+                                     messageID: "m1",
+                                     model: "deepseek",
+                                     runID: "run-99",
+                                     kind: "run")
+        let encoded = meta.encodeTaskDescription()
+        XCTAssertNotNil(encoded)
+        let decoded = BackgroundJobMeta.decodeTaskDescription(encoded)
+        XCTAssertEqual(decoded, meta)
+
+        let legacyRun = BackgroundJobMeta.decodeTaskDescription("c2|m2|gpt-4|run-77")
+        XCTAssertEqual(legacyRun?.conversationID, "c2")
+        XCTAssertEqual(legacyRun?.messageID, "m2")
+        XCTAssertEqual(legacyRun?.model, "gpt-4")
+        XCTAssertEqual(legacyRun?.runID, "run-77")
+        XCTAssertNil(legacyRun?.backendID)
+
+        let legacyUpload = BackgroundJobMeta.decodeTaskDescription("c3|m3|claude")
+        XCTAssertEqual(legacyUpload?.conversationID, "c3")
+        XCTAssertNil(legacyUpload?.runID)
+    }
+
+    func testNotificationTitleFormatting() {
+        XCTAssertEqual(LocalNotifications.title(serverName: "家里的 VPS", approval: false), "Hermes · 家里的 VPS")
+        XCTAssertEqual(LocalNotifications.title(serverName: "家里的 VPS", approval: true), "Hermes · 家里的 VPS · 需要授权")
+        let longName = String(repeating: "测", count: 24)
+        XCTAssertEqual(LocalNotifications.truncatedServerName(longName).count, 16)
+    }
+
+    func testAttachmentClassificationAndPayloadPlaceholders() {
+        let empty = AttachmentPrep.classifyFile(name: "empty.txt", data: Data())
+        XCTAssertEqual(empty.placeholderNote, "空文件")
+        XCTAssertNil(empty.textBody)
+
+        let binary = AttachmentPrep.classifyFile(name: "app.bin", data: Data([0xFF, 0xFE, 0x00, 0x01]))
+        XCTAssertEqual(binary.placeholderNote, "不支持预览，仅保留文件名")
+        XCTAssertNil(binary.textBody)
+
+        let longText = String(repeating: "a", count: 25_000)
+        let truncated = AttachmentPrep.classifyFile(name: "big.log", data: Data(longText.utf8))
+        XCTAssertEqual(truncated.isTruncated, true)
+        XCTAssertEqual(truncated.textBody?.count, 20_000)
+
+        let msg = ChatMessage(role: .user, text: "看附件", attachments: [empty, binary, truncated])
+        let built = AppStore.buildPayloadMessages([msg])
+        let content = built.payload.first?["content"] as? String ?? ""
+        XCTAssertTrue(content.contains("[文件 empty.txt（空文件）]"))
+        XCTAssertTrue(content.contains("[文件 app.bin（不支持预览，仅保留文件名）]"))
+        XCTAssertTrue(content.contains("[文件 big.log（已截断）]"))
+    }
+
+    func testServerMessageImageURLDecoding() throws {
+        let json = """
+        {
+          "role": "user",
+          "content": [
+            {"type": "text", "text": "看看这张图"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/pic.png"}}
+          ]
+        }
+        """
+        let serverMsg = try JSONDecoder().decode(ServerMessage.self, from: Data(json.utf8))
+        XCTAssertEqual(serverMsg.text, "看看这张图")
+        XCTAssertEqual(serverMsg.imageURLs, ["https://example.com/pic.png"])
+
+        let chatMsgs = ServerTranscript.messages(from: [serverMsg])
+        XCTAssertEqual(chatMsgs.count, 1)
+        XCTAssertEqual(chatMsgs[0].attachments.count, 1)
+        XCTAssertEqual(chatMsgs[0].attachments[0].kind, .image)
+        XCTAssertEqual(chatMsgs[0].attachments[0].remoteURL, "https://example.com/pic.png")
+    }
+}

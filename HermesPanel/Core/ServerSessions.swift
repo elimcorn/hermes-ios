@@ -106,12 +106,37 @@ struct ServerMessage: Decodable {
     var id: String?
     var role: String
     var content: String?
+    var imageURLs: [String] = []
     var timestamp: Double?
     var displayKind: String?
     var finishReason: String?
 
+    private struct ImageURLObject: Decodable {
+        var url: String?
+    }
+
     private struct Part: Decodable {
+        var type: String?
         var text: String?
+        var imageURL: ImageURLObject?
+
+        enum CodingKeys: String, CodingKey {
+            case type, text
+            case imageURL = "image_url"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            type = try? c.decodeIfPresent(String.self, forKey: .type)
+            text = try? c.decodeIfPresent(String.self, forKey: .text)
+            if let obj = try? c.decodeIfPresent(ImageURLObject.self, forKey: .imageURL) {
+                imageURL = obj
+            } else if let raw = try? c.decodeIfPresent(String.self, forKey: .imageURL) {
+                imageURL = ImageURLObject(url: raw)
+            } else {
+                imageURL = nil
+            }
+        }
     }
 
     enum CodingKeys: String, CodingKey {
@@ -127,6 +152,8 @@ struct ServerMessage: Decodable {
             content = text
         } else if let parts = try? c.decode([Part].self, forKey: .content) {
             content = parts.compactMap { $0.text }.joined(separator: "\n")
+            imageURLs = parts.compactMap { $0.imageURL?.url?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
         } else {
             content = nil
         }
@@ -163,10 +190,23 @@ enum ServerTranscript {
             default: continue
             }
             let text = (row.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
+            let attachments: [ChatAttachment] = row.imageURLs.enumerated().map { idx, urlString in
+                var inlineData: Data?
+                if urlString.hasPrefix("data:image/"),
+                   let comma = urlString.firstIndex(of: ",") {
+                    let b64 = String(urlString[urlString.index(after: comma)...])
+                    inlineData = Data(base64Encoded: b64)
+                }
+                return ChatAttachment(name: "图片 \(idx + 1)",
+                                      kind: .image,
+                                      data: inlineData,
+                                      textBody: nil,
+                                      remoteURL: inlineData == nil ? urlString : nil)
+            }
+            guard !text.isEmpty || !attachments.isEmpty else { continue }
             let date = row.timestamp.map { Date(timeIntervalSince1970: $0) } ?? Date()
             let id = row.id.map { "m-\($0)" } ?? UUID().uuidString
-            result.append(ChatMessage(id: id, role: role, text: text, date: date))
+            result.append(ChatMessage(id: id, role: role, text: text, date: date, attachments: attachments))
         }
         return result
     }
