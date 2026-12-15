@@ -11,6 +11,8 @@ final class AppStore: ObservableObject {
     /// All gateways the user has added (desktop calls them machines) and the active one.
     @Published private(set) var backends: [Backend] = []
     @Published private(set) var activeBackendID: String = BackendStore.legacyID
+    /// Server the app opens with; nil means "use whatever was active last".
+    @Published private(set) var defaultBackendID: String?
     @Published var selectedID: String?
     @Published private(set) var streaming: Set<String> = []
     /// Message ids whose approval answer is in flight; their buttons are disabled.
@@ -1902,6 +1904,12 @@ final class AppStore: ObservableObject {
         modelOrder = models.map { $0.id }
         serverURL = "https://api.example.com:8443"
         hasToken = true
+        backends = [
+            Backend(id: BackendStore.legacyID, name: "家里的 VPS", url: serverURL),
+            Backend(id: "office", name: "公司服务器", url: "https://office.example.com:8443")
+        ]
+        activeBackendID = BackendStore.legacyID
+        defaultBackendID = BackendStore.legacyID
 
         var main = Conversation(title: "上下文面板", modelID: models.first?.id)
         let yesterday = Date().addingTimeInterval(-86_400)
@@ -1950,8 +1958,12 @@ final class AppStore: ObservableObject {
     private func load() {
         if let index = BackendStore.load(), !index.backends.isEmpty {
             backends = index.backends
-            activeBackendID = index.backends.contains { $0.id == index.activeID }
-                ? index.activeID
+            defaultBackendID = index.defaultID.flatMap { id in
+                index.backends.contains { $0.id == id } ? id : nil
+            }
+            let preferred = defaultBackendID ?? index.activeID
+            activeBackendID = index.backends.contains { $0.id == preferred }
+                ? preferred
                 : index.backends[0].id
         }
         do {
@@ -1962,6 +1974,11 @@ final class AppStore: ObservableObject {
             conversations = state.conversations
             models = state.models
             serverURL = state.serverURL
+            // The server list is authoritative for the address: editing an inactive
+            // backend must take effect the next time it is opened.
+            if let saved = backends.first(where: { $0.id == activeBackendID }), !saved.url.isEmpty {
+                serverURL = saved.url
+            }
             selectedID = state.selectedID
             appearance = AppAppearance(rawValue: state.appearance ?? "system") ?? .system
             modelHealth = state.modelHealth ?? [:]
@@ -1994,7 +2011,9 @@ final class AppStore: ObservableObject {
 
     private func persistBackends() {
         if Self.isDemoMode { return }
-        BackendStore.save(BackendStore.Index(backends: backends, activeID: activeBackendID))
+        BackendStore.save(BackendStore.Index(backends: backends,
+                                             activeID: activeBackendID,
+                                             defaultID: defaultBackendID))
     }
 
     private func recordActiveBackend(url: String) {
@@ -2075,6 +2094,59 @@ final class AppStore: ObservableObject {
         persistBackends()
     }
 
+    /// Marks a server as the one the app starts on. Switching inside the app is
+    /// still allowed; this only decides which one is opened next launch.
+    func setDefaultBackend(_ id: String) {
+        guard backends.contains(where: { $0.id == id }) else { return }
+        defaultBackendID = id
+        persistBackends()
+    }
+
+    /// Edits a saved server. The address and key are verified when either changes;
+    /// an empty token field keeps the key already in the keychain.
+    func updateBackend(_ id: String, name: String, urlString: String, token: String) async -> String? {
+        guard let index = backends.firstIndex(where: { $0.id == id }) else { return nil }
+        let address = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard HermesClient.endpointURL(base: address, path: "/v1/models") != nil else {
+            return "API 地址格式不正确"
+        }
+        let newSecret = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = newSecret.isEmpty
+            ? (Keychain.value(account: BackendStore.tokenAccount(for: id)) ?? "")
+            : newSecret
+        guard !secret.isEmpty else { return "请填写访问密钥" }
+        let old = backends[index]
+        var fetched: [ModelEntry]?
+        if old.url != address || !newSecret.isEmpty {
+            do {
+                let entries = try await fetchEntries(base: address, token: secret)
+                guard !entries.isEmpty else {
+                    return "网关没有返回任何模型，请检查地址与密钥"
+                }
+                fetched = entries
+            } catch {
+                return Self.friendly(error)
+            }
+        }
+        if !newSecret.isEmpty,
+           !Keychain.set(newSecret, account: BackendStore.tokenAccount(for: id)) {
+            return "无法保存访问密钥"
+        }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        backends[index].name = trimmedName.isEmpty ? BackendStore.defaultName(for: address) : trimmedName
+        backends[index].url = address
+        persistBackends()
+        if id == activeBackendID {
+            serverURL = address
+            hasToken = true
+            if let fetched {
+                applyGatewayEntries(fetched)
+                persist()
+            }
+        }
+        return nil
+    }
+
     /// Validates a new gateway before storing anything, so a typo never leaves an
     /// unreachable entry in the list. On success it becomes the active backend.
     func addBackend(name: String, urlString: String, token: String) async -> String? {
@@ -2121,6 +2193,7 @@ final class AppStore: ObservableObject {
             switchBackend(next)
         }
         backends.removeAll { $0.id == id }
+        if defaultBackendID == id { defaultBackendID = nil }
         persistBackends()
         Keychain.delete(account: BackendStore.tokenAccount(for: id))
         Persistence.remove(backendID: id)

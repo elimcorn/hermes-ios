@@ -49,6 +49,7 @@ struct SettingsView: View {
         }
         .onAppear {
             if ProcessInfo.processInfo.arguments.contains("-uiDemoArchive") { route = .archive }
+            if ProcessInfo.processInfo.arguments.contains("-uiDemoServers") { route = .servers }
         }
     }
 
@@ -67,7 +68,14 @@ struct SettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    SectionTitle("模型管理")
+                    SectionTitle("服务器")
+
+                    navRow(title: "服务器",
+                           detail: serverDetail) { route = .servers }
+                        .accessibilityIdentifier("settings.servers")
+
+                    SectionTitle("模型")
+                        .padding(.top, 12)
 
                     navRow(title: "模型管理",
                            detail: "\(store.models.count)") { route = .models }
@@ -94,42 +102,10 @@ struct SettingsView: View {
                     navRow(title: "已归档的对话",
                            detail: "\(store.archivedConversations.count)") { route = .archive }
 
-                    SectionTitle("其他")
+                    SectionTitle("外观")
                         .padding(.top, 12)
 
                     appearancePicker
-
-                    navRow(title: "服务器",
-                           detail: store.backends.isEmpty
-                               ? (store.serverURL.isEmpty ? "未连接" : store.serverURL)
-                               : "\(store.backends.count) 个") { route = .servers }
-                        .accessibilityIdentifier("settings.servers")
-
-                    Button {
-                        route = .server
-                    } label: {
-                        HStack(spacing: 10) {
-                            Text("当前服务器地址")
-                                .font(.system(size: 13))
-                                .foregroundStyle(Theme.textSecondary)
-                            Spacer(minLength: 8)
-                            Text(store.serverURL.isEmpty ? "未连接" : store.serverURL)
-                                .font(.system(size: 12))
-                                .foregroundStyle(Theme.textSecondary)
-                                .lineLimit(1)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Theme.textSecondary)
-                        }
-                        .padding(.horizontal, 14)
-                        .frame(height: 44)
-                        .background(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(Theme.card.opacity(0.7))
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("settings.serverAddress")
 
                     Text(appVersionText)
                         .font(.system(size: 11))
@@ -143,6 +119,14 @@ struct SettingsView: View {
             }
         }
 
+    }
+
+    /// Shows the active server's name, or the bare address before names exist.
+    private var serverDetail: String {
+        if let active = store.activeBackend {
+            return active.name.isEmpty ? active.url : active.name
+        }
+        return store.serverURL.isEmpty ? "未连接" : store.serverURL
     }
 
     private var appearancePicker: some View {

@@ -25,14 +25,25 @@ final class BackendsTests: XCTestCase {
                 Backend(id: "default", name: "家里的 VPS", url: "https://a.example.com"),
                 Backend(id: "b2", name: "公司", url: "https://b.example.com:8443")
             ],
-            activeID: "b2"
+            activeID: "b2",
+            defaultID: "default"
         )
         let data = try JSONEncoder().encode(index)
         let decoded = try JSONDecoder().decode(BackendStore.Index.self, from: data)
         XCTAssertEqual(decoded.backends, index.backends)
         XCTAssertEqual(decoded.activeID, "b2")
+        XCTAssertEqual(decoded.defaultID, "default")
         XCTAssertEqual(decoded.backends[0].id, "default")
         XCTAssertEqual(decoded.backends[1].id, "b2")
+    }
+
+    func testLegacyIndexWithoutDefaultStillDecodes() throws {
+        let json = """
+        {"backends":[{"id":"default","name":"VPS","url":"https://a.example.com"}],"activeID":"default"}
+        """
+        let decoded = try JSONDecoder().decode(BackendStore.Index.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.activeID, "default")
+        XCTAssertNil(decoded.defaultID)
     }
 
     func testStateFilesAreSeparatePerBackend() {

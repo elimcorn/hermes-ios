@@ -155,6 +155,7 @@ jobs:
           shoot menu -uiDemo 1 -uiDemoMenu 1
           shoot model-picker -uiDemo 1 -uiDemoPicker 1
           shoot settings -uiDemo 1 -uiDemoSettings 1
+          shoot servers -uiDemo 1 -uiDemoSettings 1 -uiDemoServers 1
           shoot archive -uiDemo 1 -uiDemoSettings 1 -uiDemoArchive 1
 
           xcrun simctl ui "$DEVICE" appearance light

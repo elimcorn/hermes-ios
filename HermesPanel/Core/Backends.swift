@@ -20,6 +20,9 @@ enum BackendStore {
     struct Index: Codable {
         var backends: [Backend]
         var activeID: String
+        /// Backend the app opens with on launch. `activeID` only remembers the
+        /// last switch inside a session, so the two are kept separately.
+        var defaultID: String? = nil
     }
 
     static var file: URL {

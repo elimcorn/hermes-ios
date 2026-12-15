@@ -37,7 +37,6 @@ struct ChatView: View {
     @State private var photoItem: PhotosPickerItem?
     @State private var showPhotoPicker = false
     @State private var showFilePicker = false
-    @State private var showServerSheet = false
     @State private var showSteer = false
     @State private var steerText = ""
     @State private var steerError: String?
@@ -102,20 +101,11 @@ struct ChatView: View {
         return min(rows, pickerMaxHeight)
     }
 
-    private func textWidth(_ text: String, size: CGFloat, weight: UIFont.Weight = .regular) -> CGFloat {
-        (text as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: size, weight: weight)]).width
-    }
-
-    /// Shrink the card to its longest label so there is no dead space between
-    /// the name and the tick; long names still truncate at the screen edge.
-    private var pickerWidth: CGFloat {
-        let labelWidth = filteredModels.map { textWidth($0.label, size: 13) }.max() ?? 0
-        let hasDot = filteredModels.contains { store.isUnavailable($0) }
-        let row = labelWidth + 28 + 8 + 14 + (hasDot ? 13 : 0)
-        let header = textWidth("选择模型", size: 12, weight: .semibold) + 14 + 8 + 26
-        let search: CGFloat = store.models.count > 8 ? 180 : 0
-        let available = UIScreen.main.bounds.width - 40
-        return min(max(160, max(row, max(header, search))), available)
+    /// Full height of the floating picker, used to lift it above the input bar
+    /// without taking any layout space away from the transcript.
+    private var pickerTotalHeight: CGFloat {
+        let search: CGFloat = store.models.count > 8 ? 40 : 0
+        return 34 + search + 1 + pickerContentHeight
     }
 
     private var scrollTick: String {
@@ -139,10 +129,6 @@ struct ChatView: View {
                       allowedContentTypes: [.data, .text, .image],
                       allowsMultipleSelection: true) { result in
             loadFiles(result)
-        }
-        .sheet(isPresented: $showServerSheet) {
-            ConnectView(isFirstRun: false)
-                .environmentObject(store)
         }
         .sheet(isPresented: $showSteer) { steerSheet }
     }
@@ -293,25 +279,18 @@ struct ChatView: View {
 
                 Spacer(minLength: 8)
 
-                Menu {
-                    Button {
-                        showSettings = true
-                    } label: {
-                        Label("设置", systemImage: "gearshape")
-                    }
-                    Button {
-                        showServerSheet = true
-                    } label: {
-                        Label("服务器", systemImage: "network")
-                    }
+                Button {
+                    showSettings = true
                 } label: {
-                    Image(systemName: "ellipsis")
+                    Image(systemName: "gearshape")
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(Theme.textSecondary)
                         .frame(width: 34, height: 40)
                         .contentShape(Rectangle())
                 }
-                .accessibilityLabel("更多")
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("settings.button")
+                .accessibilityLabel("设置")
             }
         }
         .padding(.horizontal, 12)
@@ -468,13 +447,6 @@ struct ChatView: View {
 
     private var inputBar: some View {
         VStack(spacing: 8) {
-            if showModelPicker {
-                HStack(spacing: 0) {
-                    Spacer(minLength: 0)
-                    modelPicker
-                }
-            }
-
             if !pending.isEmpty { pendingStrip }
 
             if let conversation, isStreaming, store.hasActiveRun(conversation.id) {
@@ -582,6 +554,15 @@ struct ChatView: View {
         .padding(.top, 8)
         .padding(.bottom, 8)
         .background(Theme.barBG)
+        .overlay(alignment: .top) {
+            if showModelPicker {
+                modelPicker
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 6)
+                    .offset(y: -(pickerTotalHeight + 6))
+                    .transition(.opacity)
+            }
+        }
     }
 
     private var pendingStrip: some View {
@@ -663,14 +644,22 @@ struct ChatView: View {
             }
             .frame(height: pickerContentHeight)
         }
-        .frame(width: pickerWidth)
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Theme.card))
+        .frame(maxWidth: 420)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(.ultraThinMaterial)
+        )
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Theme.card.opacity(0.55))
+        )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Theme.stroke.opacity(0.08), lineWidth: 1)
+                .stroke(Theme.stroke.opacity(0.10), lineWidth: 1)
         )
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .shadow(color: .black.opacity(0.4), radius: 16, y: 6)
-        .padding(.horizontal, 10)
+        .contentShape(Rectangle())
         .accessibilityIdentifier("model.picker")
     }
 

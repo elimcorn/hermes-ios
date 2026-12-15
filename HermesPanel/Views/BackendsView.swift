@@ -2,15 +2,14 @@ import SwiftUI
 import UIKit
 
 /// Lists every gateway the phone knows about (desktop calls them machines) and lets
-/// the user switch, rename, delete or add one. Each backend keeps its own history,
-/// models and key, so switching never mixes two servers.
+/// the user switch, edit, delete, add one or pick the one the app starts on. Each
+/// backend keeps its own history, models and key, so switching never mixes servers.
 struct BackendsView: View {
     @EnvironmentObject private var store: AppStore
     var onBack: () -> Void
 
     @State private var showAdd = false
-    @State private var renameTarget: Backend?
-    @State private var renameText = ""
+    @State private var editTarget: Backend?
     @State private var deleteTarget: Backend?
     @State private var error: String?
 
@@ -57,7 +56,7 @@ struct BackendsView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    Text("每个服务器各自保存对话、模型与密钥，切换后互不影响；删除只清理本机记录。")
+                    Text("点一行即可切换；「设为默认」决定下次打开 App 时先用哪台服务器。每个服务器各自保存对话、模型与密钥，删除只清理本机记录。")
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -70,18 +69,8 @@ struct BackendsView: View {
         .sheet(isPresented: $showAdd) {
             AddBackendView().environmentObject(store)
         }
-        .alert("重命名服务器", isPresented: Binding(
-            get: { renameTarget != nil },
-            set: { if !$0 { renameTarget = nil } }
-        )) {
-            TextField("名称", text: $renameText)
-            Button("取消", role: .cancel) { renameTarget = nil }
-            Button("保存") {
-                if let target = renameTarget {
-                    store.renameBackend(target.id, name: renameText)
-                }
-                renameTarget = nil
-            }
+        .sheet(item: $editTarget) { backend in
+            EditBackendView(backend: backend).environmentObject(store)
         }
         .alert("删除服务器", isPresented: Binding(
             get: { deleteTarget != nil },
@@ -101,6 +90,7 @@ struct BackendsView: View {
 
     private func row(_ backend: Backend) -> some View {
         let active = backend.id == store.activeBackendID
+        let isDefault = backend.id == store.defaultBackendID
         return HStack(spacing: 4) {
             Button {
                 guard !active else { return }
@@ -110,10 +100,20 @@ struct BackendsView: View {
             } label: {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(backend.name.isEmpty ? "未命名服务器" : backend.name)
-                            .font(.system(size: 14.5, weight: .medium))
-                            .foregroundStyle(Theme.textPrimary)
-                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            Text(backend.name.isEmpty ? "未命名服务器" : backend.name)
+                                .font(.system(size: 14.5, weight: .medium))
+                                .foregroundStyle(Theme.textPrimary)
+                                .lineLimit(1)
+                            if isDefault {
+                                Text("默认")
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(Theme.accent)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Theme.accent.opacity(0.14)))
+                            }
+                        }
                         Text(backend.url.isEmpty ? "未连接" : backend.url)
                             .font(.system(size: 11.5))
                             .foregroundStyle(Theme.textSecondary)
@@ -135,10 +135,16 @@ struct BackendsView: View {
 
             Menu {
                 Button {
-                    renameText = backend.name
-                    renameTarget = backend
+                    editTarget = backend
                 } label: {
-                    Label("重命名", systemImage: "pencil")
+                    Label("编辑", systemImage: "pencil")
+                }
+                if !isDefault {
+                    Button {
+                        store.setDefaultBackend(backend.id)
+                    } label: {
+                        Label("设为默认", systemImage: "star")
+                    }
                 }
                 Button(role: .destructive) {
                     deleteTarget = backend
@@ -222,6 +228,90 @@ struct AddBackendView: View {
         error = nil
         Task { @MainActor in
             let failure = await store.addBackend(name: name, urlString: address, token: token)
+            busy = false
+            if let failure {
+                error = failure
+                return
+            }
+            token = ""
+            dismiss()
+        }
+    }
+}
+
+/// Edits a saved gateway. The key field stays empty and keeps the stored key unless
+/// the user types a new one, so renaming never requires re-entering the secret.
+struct EditBackendView: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+
+    let backend: Backend
+
+    @State private var name: String
+    @State private var address: String
+    @State private var token = ""
+    @State private var error: String?
+    @State private var busy = false
+
+    init(backend: Backend) {
+        self.backend = backend
+        _name = State(initialValue: backend.name)
+        _address = State(initialValue: backend.url)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            DarkHeader(title: "编辑服务器", leadingTitle: "取消", onLeading: { dismiss() })
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    DarkField(title: "名称", placeholder: "例如：家里的 VPS", text: $name)
+                    DarkField(title: "API 地址",
+                              placeholder: "https://api.example.com:8443",
+                              text: $address,
+                              keyboard: .URL)
+                    DarkField(title: "访问密钥",
+                              placeholder: "留空则保持原密钥",
+                              text: $token,
+                              secure: true)
+
+                    if let error {
+                        Text(error)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.danger)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Button(action: save) {
+                        HStack(spacing: 8) {
+                            if busy { ProgressView().tint(.white) }
+                            Text(busy ? "正在保存" : "保存")
+                                .font(.system(size: 15, weight: .semibold))
+                        }
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .disabled(busy)
+                    .accessibilityIdentifier("server.edit.save")
+
+                    Text("修改地址或密钥时会先验证连接，验证失败不会改动原有配置。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(16)
+            }
+        }
+        .background(Theme.bg)
+    }
+
+    private func save() {
+        busy = true
+        error = nil
+        Task { @MainActor in
+            let failure = await store.updateBackend(backend.id,
+                                                    name: name,
+                                                    urlString: address,
+                                                    token: token)
             busy = false
             if let failure {
                 error = failure
