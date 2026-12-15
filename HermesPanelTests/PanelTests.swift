@@ -727,6 +727,7 @@ final class MultiServerNotificationAndAttachmentTests: XCTestCase {
         XCTAssertEqual(LocalNotifications.truncatedServerName(longName).count, 16)
     }
 
+    @MainActor
     func testAttachmentClassificationAndPayloadPlaceholders() {
         let empty = AttachmentPrep.classifyFile(name: "empty.txt", data: Data()).attachment
         XCTAssertEqual(empty.placeholderNote, "空文件")
