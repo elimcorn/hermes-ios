@@ -728,18 +728,24 @@ final class MultiServerNotificationAndAttachmentTests: XCTestCase {
     }
 
     func testAttachmentClassificationAndPayloadPlaceholders() {
-        let empty = AttachmentPrep.classifyFile(name: "empty.txt", data: Data())
+        let emptyResult = AttachmentPrep.classifyFile(name: "empty.txt", data: Data())
+        let empty = emptyResult.attachment
         XCTAssertEqual(empty.placeholderNote, "空文件")
         XCTAssertNil(empty.textBody)
+        XCTAssertNotNil(emptyResult.warning)
 
-        let binary = AttachmentPrep.classifyFile(name: "app.bin", data: Data([0xFF, 0xFE, 0x00, 0x01]))
+        let binaryResult = AttachmentPrep.classifyFile(name: "app.bin", data: Data([0xFF, 0xFE, 0x00, 0x01]))
+        let binary = binaryResult.attachment
         XCTAssertEqual(binary.placeholderNote, "不支持预览，仅保留文件名")
         XCTAssertNil(binary.textBody)
+        XCTAssertNotNil(binaryResult.warning)
 
         let longText = String(repeating: "a", count: 25_000)
-        let truncated = AttachmentPrep.classifyFile(name: "big.log", data: Data(longText.utf8))
+        let truncatedResult = AttachmentPrep.classifyFile(name: "big.log", data: Data(longText.utf8))
+        let truncated = truncatedResult.attachment
         XCTAssertEqual(truncated.isTruncated, true)
         XCTAssertEqual(truncated.textBody?.count, 20_000)
+        XCTAssertNotNil(truncatedResult.warning)
 
         let msg = ChatMessage(role: .user, text: "看附件", attachments: [empty, binary, truncated])
         let built = AppStore.buildPayloadMessages([msg])
@@ -760,7 +766,7 @@ final class MultiServerNotificationAndAttachmentTests: XCTestCase {
         }
         """
         let serverMsg = try JSONDecoder().decode(ServerMessage.self, from: Data(json.utf8))
-        XCTAssertEqual(serverMsg.text, "看看这张图")
+        XCTAssertEqual(serverMsg.content, "看看这张图")
         XCTAssertEqual(serverMsg.imageURLs, ["https://example.com/pic.png"])
 
         let chatMsgs = ServerTranscript.messages(from: [serverMsg])
