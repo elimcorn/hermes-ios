@@ -62,6 +62,8 @@ enum Theme {
     static let glassDivider = Color.adaptive(light: 0x0F2233, dark: 0xFFFFFF)
     static let glassField = Color.adaptive(light: 0x0F2233, dark: 0xFFFFFF)
 
+    static let codeBG = Color.adaptive(light: 0xE4EAF0, dark: 0x101923)
+    static let textTertiary = Color.adaptive(light: 0x596A7C, dark: 0xA1AFBD)
     static let drawerWidth: CGFloat = 304
 
     static var bubbleStroke: Color { stroke.opacity(0.07) }

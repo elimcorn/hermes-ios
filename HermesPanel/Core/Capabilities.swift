@@ -8,6 +8,11 @@ struct GatewayCapabilities: Equatable {
     var skillsWrite: Bool = false
     var toolsetsWrite: Bool = false
     var runsMultimodal: Bool = false
+    var version: String? = nil
+    var probeError: String? = nil
+    var missingFields: Set<String> = []
+    static let minimumVersion = "1.22"
+    static let requiredProtocol = "v1 (jobs_runs / skills_write / toolsets_write)"
 }
 
 /// Response from `PATCH /v1/skills/{name}` or `PUT /v1/toolsets/{name}`.

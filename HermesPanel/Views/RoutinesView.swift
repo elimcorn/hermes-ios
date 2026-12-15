@@ -59,15 +59,19 @@ struct RoutinesView: View {
     @State private var runsJob: CronJob?
     @State private var pendingDelete: CronJob?
     @State private var filter: JobFilter = .all
+    @State private var jobSearch = ""
 
     private var activeCount: Int { store.jobs.filter { !$0.isPaused }.count }
 
     private var visibleJobs: [CronJob] {
+        let filtered: [CronJob]
         switch filter {
-        case .all: return store.jobs
-        case .active: return store.jobs.filter { !$0.isPaused }
-        case .paused: return store.jobs.filter { $0.isPaused }
+        case .all: filtered = store.jobs
+        case .active: filtered = store.jobs.filter { !$0.isPaused }
+        case .paused: filtered = store.jobs.filter { $0.isPaused }
         }
+        let query = jobSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        return query.isEmpty ? filtered : filtered.filter { $0.title.localizedCaseInsensitiveContains(query) }
     }
 
     private func count(for item: JobFilter) -> Int {
@@ -83,6 +87,8 @@ struct RoutinesView: View {
             DarkHeader(title: "定时任务", leadingTitle: "返回", onLeading: onBack,
                        trailingTitle: "新建", onTrailing: { editor = JobDraft(job: nil) })
 
+            CompatibilityBanner(capabilities: store.gatewayCapabilities, feature: "jobs_runs", title: "运行历史")
+                .id(store.activeBackendID)
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     if let error = store.jobsError, store.jobs.isEmpty {
@@ -189,6 +195,9 @@ struct RoutinesView: View {
                     .accessibilityIdentifier("routine.filter.\(item.rawValue)")
                 }
             }
+            TextField("搜索任务名称", text: $jobSearch)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("routine.search")
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
@@ -283,6 +292,15 @@ struct RoutinesView: View {
                     .font(.system(size: 12.5))
                     .foregroundStyle(Theme.textSecondary)
                     .lineLimit(3)
+            }
+
+            if let next = job.nextRunDate, !job.isPaused {
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    Text("下次运行：\(next.formatted(date: .abbreviated, time: .shortened)) · \(max(0, Int(next.timeIntervalSince(context.date) / 60))) 分钟后")
+                        .font(.caption)
+                        .foregroundStyle(Theme.accent)
+                        .accessibilityIdentifier("routine.nextRun.\(job.id)")
+                }
             }
 
             HStack(spacing: 14) {

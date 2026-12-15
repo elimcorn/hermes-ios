@@ -2,14 +2,18 @@
 
 完整设计文档（最初设计 / 已实现 / 未完成 / 项目说明）见 `设计与项目说明.md`。
 
-独立 SwiftUI App，按 2026-12-12 定稿需求实现：汉堡抽屉式对话列表、顶部居中头像与上下文用量、全宽主聊天区、模型切换药丸、设置页（模型管理 / 技能与工具 / 定时任务 / 归档）。
+独立 SwiftUI App，当前客户端版本 1.22（Build 37）。1.22 增加 CI UI 测试门禁、回归清单、诊断导出、网关兼容提示、Markdown 消息与 PDF 附件提取。已实现项、外部依赖和后续工作见 `docs/实施状态-1.22.md`。
 
 ## 结构
 
 - `HermesPanel/Core` — 主题、模型、上下文用量、SSE 解析、Keychain、持久化、Hermes API 客户端、AppStore、技能/工具集模型、定时任务、本地通知、多服务器（Backends）
 - `HermesPanel/Views` — RootView、ConversationDrawer、ChatView、SettingsView、ArchiveView、AddModelView、ConnectView、CapabilitiesView、RoutinesView、BackendsView、MessageBubble、Components
-- `HermesPanelTests` — 用量格式、模型命名、session key、模型顺序、SSE 解析单测
-- `HermesPanelUITests` — 抽屉新建对话、模型切换、设置页删除按钮
+- `HermesPanelTests` — Core 与 Markdown 解析单测
+- `HermesPanelUITests` — 使用本地 demo fixture 检查主要页面与控件标识
+- `docs/回归清单-1.21.md` — 发版前真机回归步骤
+- `docs/隐私与审核备注草稿.md` — 上架材料初稿，提交前需按实际数据实践确认
+
+设置页的「完整备份」导出会话、应用设置与服务器配置，不导出 Keychain 内容；导入会先在 Application Support 中生成一份导入前备份。导入的新服务器需要重新输入访问密钥。
 
 ## 界面约定
 
@@ -50,4 +54,8 @@ xcodebuild -project HermesPanel.xcodeproj -scheme HermesPanel \
 ./scripts/build-ipa.sh build
 ```
 
-CI（GitHub Actions, macos-15）先跑单测，再产出未签名 IPA 工件；`workflow_dispatch` 可额外生成 1.4 界面截图。未签名 IPA 需自行签名/自签安装。
+CI（GitHub Actions, macos-15）在 push 时运行单测和阻塞式 UI 测试，IPA job 依赖单测成功。单测 `.xcresult` 会作为工件上传。未签名 IPA 需自行签名/自签安装。
+
+### 网关与更新服务
+
+设置页会读取 `/v1/capabilities` 返回的 `version` 或 `gateway_version`。更新检查读取 `https://dl.lcorn.top/version.json`，字段为 `build`、`download_url`、`release_notes`、`minimum_supported_version`；服务端需另行托管该清单。

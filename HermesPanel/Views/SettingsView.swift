@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// Settings has the two blocks the design asks for: model management (list with a
 /// red delete per row, then one blue add button) and the archive entry. Appearance
@@ -9,6 +10,14 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var route: Route = .root
+    @State private var diagnosticShare = false
+    @State private var diagnosticText = ""
+    @State private var showClearDiagnostics = false
+    @State private var showBackupPicker = false
+    @State private var pendingBackup: BackupPackage?
+    @State private var backupShare = false
+    @State private var backupFileURL: URL?
+    @StateObject private var updates = UpdateChecker.shared
 
     enum Route {
         case root
@@ -48,6 +57,9 @@ struct SettingsView: View {
             }
         }
         .onAppear {
+            if ProcessInfo.processInfo.arguments.contains("-uiDemoConnect") { route = .server }
+            if ProcessInfo.processInfo.arguments.contains("-uiDemoCapabilities") { route = .capabilities }
+            if ProcessInfo.processInfo.arguments.contains("-uiDemoRoutines") { route = .routines }
             if ProcessInfo.processInfo.arguments.contains("-uiDemoArchive") { route = .archive }
             if ProcessInfo.processInfo.arguments.contains("-uiDemoServers") { route = .servers }
         }
@@ -69,6 +81,20 @@ struct SettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     SectionTitle("服务器")
+
+                    HStack {
+                        Text("网关版本").foregroundStyle(Theme.textPrimary)
+                        Spacer()
+                        Text(store.gatewayCapabilities.version ?? "未提供")
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    .font(.body)
+                    .padding(14)
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+                    Text("客户端最低版本：\(GatewayCapabilities.minimumVersion) · 协议 \(GatewayCapabilities.requiredProtocol)")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.horizontal, 4)
 
                     navRow(title: "服务器",
                            detail: serverDetail) { route = .servers }
@@ -107,6 +133,55 @@ struct SettingsView: View {
 
                     imageBudgetRow
 
+                    SectionTitle("诊断与更新")
+                        .padding(.top, 12)
+                    Button {
+                        diagnosticText = Diagnostics.shared.export()
+                        diagnosticShare = true
+                    } label: {
+                        settingsAction("导出诊断信息", detail: "最近 500 条脱敏事件")
+                    }
+                    .accessibilityIdentifier("settings.diagnostics.export")
+                    Button {
+                        diagnosticText = CrashDiagnostics.export()
+                        diagnosticShare = true
+                    } label: {
+                        settingsAction("分享异常退出诊断", detail: "MetricKit 本机记录")
+                    }
+                    .accessibilityIdentifier("settings.crash.export")
+                    Button { showClearDiagnostics = true } label: {
+                        settingsAction("清空诊断日志", detail: "仅清除本机日志")
+                    }
+                    .accessibilityIdentifier("settings.diagnostics.clear")
+                    Button {
+                        do {
+                            let data = try store.exportBackupData()
+                            let url = FileManager.default.temporaryDirectory.appendingPathComponent("HermesPanel-Backup.json")
+                            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                            backupFileURL = url
+                            backupShare = true
+                        } catch { store.notice = "备份导出失败：\(error.localizedDescription)" }
+                    } label: {
+                        settingsAction("导出完整备份", detail: "会话、设置和服务器信息，不含密钥")
+                    }
+                    .accessibilityIdentifier("settings.backup.export")
+                    Button { showBackupPicker = true } label: {
+                        settingsAction("导入备份", detail: "导入前自动备份现有数据")
+                    }
+                    .accessibilityIdentifier("settings.backup.import")
+                    if let update = updates.available {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("发现新版本 Build \(update.build)").font(.headline)
+                            Text(update.releaseNotes).font(.caption).foregroundStyle(Theme.textSecondary)
+                            HStack {
+                                Link("在浏览器中下载", destination: update.downloadURL)
+                                Spacer()
+                                Button("跳过此版本") { updates.skip() }
+                            }.font(.caption)
+                        }.padding(12).background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+                            .accessibilityIdentifier("settings.update.available")
+                    }
+
                     SectionTitle("外观")
                         .padding(.top, 12)
 
@@ -123,7 +198,33 @@ struct SettingsView: View {
                 .padding(.bottom, 24)
             }
         }
-
+        .sheet(isPresented: $diagnosticShare) { TextShareSheet(text: diagnosticText) }
+        .sheet(isPresented: $backupShare) {
+            if let backupFileURL { FileShareSheet(fileURL: backupFileURL) }
+        }
+        .fileImporter(isPresented: $showBackupPicker, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
+            guard case let .success(urls) = result, let url = urls.first else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                pendingBackup = try DataTransfer.decodeBackup(Data(contentsOf: url))
+            } catch { store.notice = "无法导入备份：\(error.localizedDescription)" }
+        }
+        .confirmationDialog("清空本机诊断日志？", isPresented: $showClearDiagnostics, titleVisibility: .visible) {
+            Button("清空", role: .destructive) { Diagnostics.shared.clear() }
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog("导入备份？", isPresented: Binding(get: { pendingBackup != nil }, set: { if !$0 { pendingBackup = nil } }), titleVisibility: .visible) {
+            Button("导入并替换本机存档", role: .destructive) {
+                guard let package = pendingBackup else { return }
+                pendingBackup = nil
+                do { store.notice = try store.importBackupData(try DataTransfer.encode(package)) }
+                catch { store.notice = "备份导入失败：\(error.localizedDescription)" }
+            }
+            Button("取消", role: .cancel) { pendingBackup = nil }
+        } message: {
+            Text(pendingBackup.map { "\($0.conversationCount) 个对话、\($0.servers.count) 台服务器。系统会先备份当前数据；备份不含访问密钥。" } ?? "")
+        }
     }
 
     /// Shows the active server's name, or the bare address before names exist.
@@ -132,6 +233,17 @@ struct SettingsView: View {
             return active.name.isEmpty ? active.url : active.name
         }
         return store.serverURL.isEmpty ? "未连接" : store.serverURL
+    }
+
+    private func settingsAction(_ title: String, detail: String) -> some View {
+        HStack {
+            Text(title).foregroundStyle(Theme.textPrimary)
+            Spacer()
+            Text(detail).font(.caption).foregroundStyle(Theme.textSecondary)
+            Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.textSecondary)
+        }
+        .font(.body).padding(14).background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+        .contentShape(Rectangle())
     }
 
     private var imageBudgetRow: some View {

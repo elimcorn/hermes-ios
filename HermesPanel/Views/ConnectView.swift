@@ -56,6 +56,7 @@ struct ConnectView: View {
                         }
                     }
                     .buttonStyle(PrimaryButtonStyle())
+                    .accessibilityIdentifier("connect.save")
                     .disabled(busy)
 
                     HStack(spacing: 10) {

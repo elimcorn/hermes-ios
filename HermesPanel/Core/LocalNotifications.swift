@@ -34,9 +34,24 @@ enum LocalNotifications {
             let content = UNMutableNotificationContent()
             content.title = title
             content.body = body
-            content.sound = .default
+            let quiet = isQuietNow
+            content.sound = quiet ? nil : .default
+            if quiet { content.interruptionLevel = .passive }
             content.userInfo = userInfo
             center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
         }
+    }
+
+    /// Quiet hours suppress the sound/banner presentation while retaining the
+    /// notification in Notification Center. Values are local `HH:mm` strings.
+    static var isQuietNow: Bool {
+        guard UserDefaults.standard.bool(forKey: "quietEnabled") else { return false }
+        let start = UserDefaults.standard.string(forKey: "quietStart") ?? "23:00"
+        let end = UserDefaults.standard.string(forKey: "quietEnd") ?? "08:00"
+        let formatter = DateFormatter(); formatter.dateFormat = "HH:mm"
+        guard let s = formatter.date(from: start), let e = formatter.date(from: end),
+              let now = formatter.date(from: formatter.string(from: Date())) else { return false }
+        if s <= e { return now >= s && now < e }
+        return now >= s || now < e
     }
 }

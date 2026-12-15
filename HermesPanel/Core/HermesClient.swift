@@ -358,24 +358,34 @@ final class HermesClient {
         guard let url = Self.endpointURL(base: base, path: "/v1/capabilities") else {
             return (GatewayCapabilities(), false)
         }
+        let start = Date()
         do {
             let (data, response) = try await session.data(for: request(url: url, token: token))
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let features = object["features"] as? [String: Any]
-            else { return (GatewayCapabilities(), false) }
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            Diagnostics.shared.record(.http, status: status, duration: Date().timeIntervalSince(start))
+            guard (200...299).contains(status) else {
+                let message = status == 401 ? "401 密钥错误，请检查访问密钥" : "能力探测失败（HTTP \(status)）"
+                return (GatewayCapabilities(probeError: message), false)
+            }
+            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let features = object["features"] as? [String: Any] else {
+                return (GatewayCapabilities(probeError: "网关未提供能力字段，请升级网关"), false)
+            }
             let caps = GatewayCapabilities(
                 sessionResources: (features["session_resources"] as? Bool) == true,
                 jobsRuns: (features["jobs_runs"] as? Bool) == true,
                 skillsWrite: (features["skills_write"] as? Bool) == true,
                 toolsetsWrite: (features["toolsets_write"] as? Bool) == true,
-                runsMultimodal: (features["runs_multimodal"] as? Bool) == true
+                runsMultimodal: (features["runs_multimodal"] as? Bool) == true,
+                version: (object["version"] as? String) ?? (object["gateway_version"] as? String),
+                missingFields: Set(["jobs_runs", "skills_write", "toolsets_write", "runs_multimodal"].filter { !(features[$0] is Bool) })
             )
             let runs = (features["run_submission"] as? Bool) == true
                 && (features["run_events_sse"] as? Bool) == true
             return (caps, runs)
         } catch {
-            return (GatewayCapabilities(), false)
+            Diagnostics.shared.record(.transport, duration: Date().timeIntervalSince(start))
+            return (GatewayCapabilities(probeError: "网络错误：" + Self.describe(error)), false)
         }
     }
 

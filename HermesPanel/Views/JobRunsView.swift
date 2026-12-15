@@ -15,6 +15,22 @@ struct JobRunsView: View {
     @State private var loadingMore = false
     @State private var errorMessage: String?
     @State private var loadedOnce = false
+    @State private var statusFilter = "all"
+    @State private var outputSearch = ""
+
+    private var visibleRuns: [CronRun] {
+        runs.filter { run in
+            let statusMatches = statusFilter == "all"
+                || (statusFilter == "success" && !run.isFailure && !run.isRunning)
+                || (statusFilter == "failure" && run.isFailure)
+                || (statusFilter == "running" && run.isRunning)
+            let query = outputSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+            let textMatches = query.isEmpty || (run.outputPreview ?? "").localizedCaseInsensitiveContains(query)
+                || (run.output ?? "").localizedCaseInsensitiveContains(query)
+                || (run.error ?? "").localizedCaseInsensitiveContains(query)
+            return statusMatches && textMatches
+        }
+    }
 
     private var hasRunningItem: Bool {
         runs.contains { $0.isRunning }
@@ -117,6 +133,16 @@ struct JobRunsView: View {
     private var listContent: some View {
         ScrollView {
             LazyVStack(spacing: 10) {
+                TextField("搜索输出", text: $outputSearch)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("jobruns.search")
+                HStack {
+                    ForEach([("all", "全部"), ("success", "成功"), ("failure", "失败"), ("running", "运行中")], id: \.0) { value in
+                        Button(value.1) { statusFilter = value.0 }
+                            .font(.caption)
+                            .accessibilityIdentifier("jobruns.filter.\(value.0)")
+                    }
+                }
                 if let error = errorMessage {
                     Text(error)
                         .font(.system(size: 12))
@@ -125,7 +151,7 @@ struct JobRunsView: View {
                         .padding(.horizontal, 4)
                 }
 
-                ForEach(runs) { run in
+                ForEach(visibleRuns) { run in
                     NavigationLink {
                         JobRunDetailView(job: job, initialRun: run) {
                             Task { await loadInitial() }
@@ -234,7 +260,7 @@ struct JobRunsView: View {
         do {
             let page = try await store.fetchJobRuns(jobID: job.id, limit: 20, before: nil)
             runs = page.runs
-            hasMore = page.hasMore ?? false
+            hasMore = page.hasMore
             nextBefore = page.nextBefore
             errorMessage = nil
             loadedOnce = true
@@ -252,7 +278,7 @@ struct JobRunsView: View {
             let tail = runs.filter { !incomingIDs.contains($0.id) }
             runs = page.runs + tail
             if tail.isEmpty {
-                hasMore = page.hasMore ?? false
+                hasMore = page.hasMore
                 nextBefore = page.nextBefore
             }
         } catch {}
@@ -268,7 +294,7 @@ struct JobRunsView: View {
             for item in page.runs where existing.insert(item.id).inserted {
                 runs.append(item)
             }
-            hasMore = page.hasMore ?? false
+            hasMore = page.hasMore
             nextBefore = page.nextBefore
             errorMessage = nil
         } catch is CancellationError {

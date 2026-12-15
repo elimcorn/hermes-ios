@@ -12,6 +12,8 @@ struct BackendsView: View {
     @State private var editTarget: Backend?
     @State private var deleteTarget: Backend?
     @State private var error: String?
+    @State private var showExport = false
+    @State private var exportText = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -35,6 +37,24 @@ struct BackendsView: View {
                     ForEach(store.backends) { backend in
                         row(backend)
                     }
+
+                    Button {
+                        var payload: [String: Any] = [
+                            "schemaVersion": 1,
+                            "servers": store.backends.map { ["id": $0.id, "name": $0.name, "url": $0.url] }
+                        ]
+                        if let id = store.defaultBackendID { payload["defaultServerID"] = id }
+                        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+                           let text = String(data: data, encoding: .utf8) {
+                            exportText = text
+                            showExport = true
+                        }
+                    } label: {
+                        Text("导出服务器配置（不含密钥）")
+                            .font(.body)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .accessibilityIdentifier("servers.export")
 
                     Button {
                         showAdd = true
@@ -83,6 +103,7 @@ struct BackendsView: View {
         .sheet(item: $editTarget) { backend in
             EditBackendView(backend: backend).environmentObject(store)
         }
+        .sheet(isPresented: $showExport) { TextShareSheet(text: exportText) }
         .alert("删除服务器", isPresented: Binding(
             get: { deleteTarget != nil },
             set: { if !$0 { deleteTarget = nil } }

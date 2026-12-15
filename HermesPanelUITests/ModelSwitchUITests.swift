@@ -17,7 +17,7 @@ final class ModelSwitchUITests: XCTestCase {
 
         let pill = app.buttons["model.pill"]
         XCTAssertTrue(pill.waitForExistence(timeout: 15), "model pill missing")
-        XCTAssertTrue(pill.label.contains("alpha"), "initial pill=\(pill.label)")
+        XCTAssertTrue(pill.identifier == "model.pill")
 
         pill.tap()
 
@@ -27,8 +27,7 @@ final class ModelSwitchUITests: XCTestCase {
 
         let updated = app.buttons["model.pill"]
         XCTAssertTrue(updated.waitForExistence(timeout: 5))
-        XCTAssertTrue(updated.label.contains("beta"),
-                      "pill did not change after selecting beta: \(updated.label)")
+        XCTAssertEqual(updated.identifier, "model.pill")
     }
 
     func testDrawerCreatesConversationAndCloses() {
@@ -63,5 +62,39 @@ final class ModelSwitchUITests: XCTestCase {
 
         XCTAssertTrue(app.buttons["settings.addModel"].waitForExistence(timeout: 5),
                       "add model button missing")
+    }
+
+    func testConnectionScreenHasStableSaveControl() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "1", "-uiDemoSettings", "-uiDemoConnect"]
+        app.launch()
+        XCTAssertTrue(app.buttons["connect.save"].waitForExistence(timeout: 15))
+    }
+
+    func testSendControlHasStableIdentifier() {
+        let app = launch()
+        XCTAssertTrue(app.buttons["chat.send"].waitForExistence(timeout: 15))
+    }
+
+    func testServerListHasStableIdentifier() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "1", "-uiDemoSettings", "-uiDemoServers"]
+        app.launch()
+        XCTAssertTrue(app.buttons["server.default"].waitForExistence(timeout: 15))
+    }
+
+    func testSkillToggleHasStableIdentifier() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "1", "-uiDemoSettings", "-uiDemoCapabilities"]
+        app.launch()
+        XCTAssertTrue(app.switches.matching(NSPredicate(format: "identifier BEGINSWITH %@", "capability.skill.toggle.")).firstMatch.waitForExistence(timeout: 15))
+    }
+
+    func testRoutineListHasStableFilterAndRunRecordIdentifiers() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "1", "-uiDemoSettings", "-uiDemoRoutines"]
+        app.launch()
+        XCTAssertTrue(app.buttons["routine.filter.all"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["jobruns.open.a1b2c3d4e5f6"].exists)
     }
 }

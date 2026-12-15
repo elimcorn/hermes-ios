@@ -178,6 +178,22 @@ final class BackgroundTurnRunner: NSObject, URLSessionDownloadDelegate, URLSessi
         return true
     }
 
+    /// Cancels background *watch* downloads only. A watch is just a read of the
+    /// run event stream, so dropping it leaves the gateway run untouched and stops
+    /// the background task from writing a second copy of the same answer while the
+    /// foreground watcher is reattaching.
+    func cancelRunWatches() {
+        guard let session else { return }
+        session.getAllTasks { tasks in
+            for task in tasks where task is URLSessionDownloadTask {
+                let meta = BackgroundJobMeta.decodeTaskDescription(task.taskDescription)
+                if meta?.kind == "run" || meta?.runID != nil {
+                    task.cancel()
+                }
+            }
+        }
+    }
+
     // MARK: - URLSessionDownloadDelegate
 
     func urlSession(_ session: URLSession,

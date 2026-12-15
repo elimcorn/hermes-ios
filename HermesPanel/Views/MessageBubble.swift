@@ -22,6 +22,7 @@ struct MessageBubble: View {
     var onApproval: ((String) -> Void)?
     /// True while the approval answer is being submitted; buttons are disabled.
     var approvalBusy: Bool = false
+    var onQuote: ((String) -> Void)? = nil
     var onCopy: (() -> Void)? = nil
     var onRegenerate: (() -> Void)? = nil
     var onEdit: (() -> Void)? = nil
@@ -53,8 +54,7 @@ struct MessageBubble: View {
                 if !message.steersList.isEmpty { steersBlock }
 
                 if !effectiveText.isEmpty {
-                    Text(effectiveText)
-                        .font(.system(size: 15))
+                    MarkdownMessageView(text: effectiveText, isStreaming: isStreaming)
                         .foregroundStyle(Theme.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
@@ -82,8 +82,14 @@ struct MessageBubble: View {
                         UIPasteboard.general.string = effectiveText
                         onCopy?()
                     } label: {
-                        Label("复制", systemImage: "doc.on.doc")
+                        Label("复制全文", systemImage: "doc.on.doc")
                     }
+                }
+                if !MarkdownBlocks.code(in: effectiveText).isEmpty {
+                    Button("复制代码") { UIPasteboard.general.string = MarkdownBlocks.code(in: effectiveText) }
+                }
+                if let onQuote {
+                    Button("引用回复") { onQuote(MarkdownBlocks.quote(effectiveText)) }
                 }
                 if isUser, let onEdit {
                     Button(action: onEdit) {

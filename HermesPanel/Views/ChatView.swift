@@ -99,6 +99,11 @@ struct ChatView: View {
         return ContextLimits.usageText(used: used, limit: ContextLimits.limit(for: activeModel))
     }
 
+    private var contextUsageFraction: Double {
+        let limit = max(ContextLimits.limit(for: activeModel), 1)
+        return Double(conversation?.usedTokens ?? 0) / Double(limit)
+    }
+
     private var pickerMaxHeight: CGFloat {
         min(240, max(110, viewportHeight * 0.30))
     }
@@ -108,7 +113,7 @@ struct ChatView: View {
         max(190, min(300, viewportWidth * 0.58))
     }
 
-    private let pickerRowHeight: CGFloat = 26
+    private let pickerRowHeight: CGFloat = 40
 
     /// Fit the card to the rows it actually has: a greedy ScrollView with only a
     /// max height used to stretch a 2-model list into a ~300 pt empty box.
@@ -361,9 +366,15 @@ struct ChatView: View {
                     .accessibilityIdentifier("chat.title")
                 Text(usageLine)
                     .font(.system(size: 10))
-                    .foregroundStyle(Theme.textSecondary)
+                    .foregroundStyle(contextUsageFraction > 0.8 ? Theme.warning : Theme.textSecondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
+                if contextUsageFraction > 0.8 {
+                    Button("新建对话") { store.startNewConversation() }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.warning)
+                        .accessibilityIdentifier("chat.context.newConversation")
+                }
             }
             .frame(maxWidth: 210)
             .padding(.top, 2)
@@ -439,6 +450,7 @@ struct ChatView: View {
                                         }
                                         : nil,
                                     approvalBusy: store.approvalSubmitting.contains(message.id),
+                                    onQuote: { quote in draft = quote; inputFocused = true },
                                     onCopy: { store.notice = "已复制到剪贴板" },
                                     onRegenerate: message.role == .assistant
                                         ? {
@@ -651,6 +663,7 @@ struct ChatView: View {
                 }
 
                 TextField("消息", text: $draft, axis: .vertical)
+                    .accessibilityIdentifier("chat.input")
                     .font(.system(size: 15))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1...5)
@@ -727,6 +740,7 @@ struct ChatView: View {
                 }
                 .disabled((!canSend && !isStreaming) || voice.isFinalizing)
                 .accessibilityLabel(isStreaming ? "停止" : "发送")
+                .accessibilityIdentifier("chat.send")
             }
         }
         .padding(.horizontal, 10)
@@ -905,7 +919,9 @@ struct ChatView: View {
         .padding(.bottom, 6)
     }
 
-    /// One line per model: name, then a small grey provider tag, tick on the right.
+    /// Two lines per model, matching Settings → 模型管理: name (with the
+    /// reasoning tag) on top, `提供商 · model` underneath so the provider is
+    /// always readable even when the name is long.
     private func modelRow(_ entry: ModelEntry) -> some View {
         Button {
             if let conversation {
@@ -913,30 +929,34 @@ struct ChatView: View {
             }
             closeModelPicker()
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 if store.isUnavailable(entry) {
                     Circle()
                         .fill(Theme.danger)
                         .frame(width: 5, height: 5)
                 }
-                Text(entry.displayName)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(entry.provider)
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(Theme.textSecondary)
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                if entry.reasoning == true {
-                    Text("思考")
-                        .font(.system(size: 8.5, weight: .medium))
-                        .foregroundStyle(Theme.accent)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(Theme.accent.opacity(0.14)))
-                        .layoutPriority(1)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 4) {
+                        Text(entry.displayName)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if entry.reasoning == true {
+                            Text("思考")
+                                .font(.system(size: 8.5, weight: .medium))
+                                .foregroundStyle(Theme.accent)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Theme.accent.opacity(0.14)))
+                                .layoutPriority(1)
+                        }
+                    }
+                    Text(entry.subtitle)
+                        .font(.system(size: 10))
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 Spacer(minLength: 4)
                 Image(systemName: "checkmark")
@@ -951,7 +971,7 @@ struct ChatView: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("model.row.\(entry.id)")
-        .accessibilityLabel(entry.label)
+        .accessibilityLabel("\(entry.label)，\(entry.subtitle)")
     }
 
     // MARK: - Actions
@@ -1015,37 +1035,35 @@ struct ChatView: View {
 
     private func loadFiles(_ result: Result<[URL], Error>) {
         guard case let .success(urls) = result else { return }
-        var truncatedCount = 0
-        var placeholderCount = 0
-        var failedCount = 0
-        for url in urls {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-
-            let name = url.lastPathComponent
-            guard let data = try? Data(contentsOf: url) else {
-                failedCount += 1
-                continue
-            }
-            let isImage = (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType?.conforms(to: .image) ?? false
-
-            if isImage, let prepared = ImagePrep.prepare(data) {
-                pending.append(ChatAttachment(name: name, kind: .image, data: prepared))
-                warnIfOversized(prepared)
-            } else {
-                let classified = AttachmentPrep.classifyFile(name: name, data: data)
-                let attachment = classified.attachment
-                if attachment.isTruncated == true { truncatedCount += 1 }
-                if attachment.placeholderNote != nil { placeholderCount += 1 }
-                pending.append(attachment)
-            }
-        }
-        var notes: [String] = []
-        if truncatedCount > 0 { notes.append("\(truncatedCount) 个文本文件超过 20,000 字已截断") }
-        if placeholderCount > 0 { notes.append("\(placeholderCount) 个文件不支持预览或为空，仅保留文件名") }
-        if failedCount > 0 { notes.append("\(failedCount) 个文件读取失败") }
-        if !notes.isEmpty {
-            store.notice = notes.joined(separator: "；")
+        Task { @MainActor in
+            let prepared = await Task.detached(priority: .userInitiated) { () -> ([ChatAttachment], [String]) in
+                var attachments: [ChatAttachment] = []
+                var warnings: [String] = []
+                for url in urls {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    let name = url.lastPathComponent
+                    let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                    if size > AttachmentPrep.maxBinaryReadBytes {
+                        let result = AttachmentPrep.classifyFile(name: name, data: Data([1]), totalSize: size)
+                        attachments.append(result.attachment)
+                        if let warning = result.warning { warnings.append(warning) }
+                        continue
+                    }
+                    guard let data = try? Data(contentsOf: url) else { warnings.append("文件读取失败：\(name)"); continue }
+                    let isImage = (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType?.conforms(to: .image) ?? false
+                    if isImage, let image = ImagePrep.prepare(data) {
+                        attachments.append(ChatAttachment(name: name, kind: .image, data: image))
+                    } else {
+                        let result = AttachmentPrep.classifyFile(name: name, data: data)
+                        attachments.append(result.attachment)
+                        if let warning = result.warning { warnings.append(warning) }
+                    }
+                }
+                return (attachments, warnings)
+            }.value
+            pending.append(contentsOf: prepared.0)
+            if !prepared.1.isEmpty { store.notice = prepared.1.joined(separator: "；") }
         }
     }
 

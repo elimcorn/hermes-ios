@@ -1,4 +1,5 @@
 import Foundation
+import PDFKit
 
 /// Price per million tokens as reported by `/api/model/options`.
 /// Values are already display-ready strings (e.g. `"$1.20"`, `"free"`).
@@ -137,6 +138,15 @@ enum AttachmentPrep {
     static let maxTextChars = 20_000
     static let maxBinaryReadBytes = 5 * 1024 * 1024
 
+    static func utf8Prefix(_ text: String, limit: Int) -> String {
+        var bytes = Array(text.utf8.prefix(max(0, limit)))
+        while !bytes.isEmpty {
+            if let result = String(bytes: bytes, encoding: .utf8) { return result }
+            bytes.removeLast()
+        }
+        return ""
+    }
+
     static func classifyFile(name: String, data: Data, totalSize: Int? = nil) -> (attachment: ChatAttachment, warning: String?) {
         let size = totalSize ?? data.count
         if size == 0 || data.isEmpty {
@@ -151,12 +161,19 @@ enum AttachmentPrep {
                 "「\(name)」超过 5MB，不支持预览，仅保留文件名"
             )
         }
-        if !data.contains(0), let decoded = String(data: data, encoding: .utf8) {
-            if decoded.count > maxTextChars {
-                let prefixText = String(decoded.prefix(maxTextChars))
+        let ext = (name as NSString).pathExtension.lowercased()
+        let decodedText: String?
+        if ext == "pdf" {
+            decodedText = PDFDocument(data: data)?.string
+        } else {
+            decodedText = !data.contains(0) ? String(data: data, encoding: .utf8) : nil
+        }
+        if let decoded = decodedText, !decoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if decoded.utf8.count > maxTextChars {
+                let prefixText = utf8Prefix(decoded, limit: maxTextChars)
                 return (
                     ChatAttachment(name: name, kind: .file, data: nil, textBody: prefixText, isTruncated: true),
-                    "「\(name)」内容较长，仅发送前 20,000 字符"
+                    "「\(name)」内容较长，仅发送前 20,000 UTF-8 字节"
                 )
             }
             return (

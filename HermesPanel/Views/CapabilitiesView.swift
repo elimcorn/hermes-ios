@@ -28,6 +28,9 @@ struct CapabilitiesView: View {
         VStack(spacing: 0) {
             DarkHeader(title: "技能与工具", leadingTitle: "返回", onLeading: onBack)
 
+            CompatibilityBanner(capabilities: store.gatewayCapabilities,
+                                feature: tab == .skills ? "skills_write" : "toolsets_write", title: "配置写入")
+                .id(store.activeBackendID + tab.id)
             VStack(spacing: 10) {
                 tabPicker
                 searchBar

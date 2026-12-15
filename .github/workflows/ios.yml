@@ -4,13 +4,20 @@ on:
   push:
     branches: [ main ]
     paths-ignore:
-      - "README.md"
-      - "*.md"
+      - '**.md'
+      - 'docs/**'
+      - '*.diff'
+      - '*.zip'
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   unit-tests:
     runs-on: macos-15-intel
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,26 +29,41 @@ jobs:
         run: xcodegen generate
 
       - name: Run Unit Tests (simulator)
+        timeout-minutes: 20
         run: |
-          SIM=$(xcrun simctl list devices available | grep -E '^[[:space:]]+iPhone' | head -1 | sed -E 's/^[[:space:]]+//; s/ \([0-9A-F-]{36}\).*//')
-          echo "simulator=$SIM"
+          # Boot the first available iPhone simulator explicitly and wait for it;
+          # a cold `xcodebuild test` used to hang for 18+ minutes when the runner
+          # picked a device that never finished booting.
+          UDID=$(xcrun simctl list devices available | grep -E '^[[:space:]]+iPhone' | head -1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
+          echo "simulator=$UDID"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
           xcodebuild test \
             -project HermesPanel.xcodeproj \
             -scheme HermesPanel \
-            -destination "platform=iOS Simulator,name=$SIM" \
+            -destination "id=$UDID" \
             -derivedDataPath build \
             -only-testing:HermesPanelTests \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 120 \
+            -enableCodeCoverage YES \
+            -resultBundlePath build/unit-tests.xcresult \
             CODE_SIGNING_ALLOWED=NO
 
+      - name: Verify strict concurrency setting
+        run: grep -q 'SWIFT_STRICT_CONCURRENCY: complete' project.yml
+
+      - name: Upload unit test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-results
+          path: build/unit-tests.xcresult
+
   ui-tests:
-    # Simulator boot keeps stalling on the shared macOS runner and the queued
-    # job then times out; run it only when dispatched by hand.
-    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15
-    # Identifier-based assertions now, but this stays non-blocking until one green
-    # run has been observed on the real runner; a red UI job must not hide the IPA.
-    continue-on-error: true
-    timeout-minutes: 15
+    needs: unit-tests
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -67,10 +89,20 @@ jobs:
             -only-testing:HermesPanelUITests \
             -test-timeouts-enabled YES \
             -default-test-execution-time-allowance 90 \
+            -resultBundlePath build/ui-tests.xcresult \
             CODE_SIGNING_ALLOWED=NO
+
+      - name: Upload UI test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-test-results
+          path: build/ui-tests.xcresult
 
   build-ipa:
     runs-on: macos-15-intel
+    timeout-minutes: 30
+    needs: [unit-tests, ui-tests]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

@@ -2,13 +2,6 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// Request payload budgets. Kept outside the main-actor class so the pure
-/// payload builder can use them as default arguments.
-enum PayloadBudget {
-    static let defaultImageTurnBudget = 4
-    static let fileCharBudget = 60_000
-}
-
 @MainActor
 final class AppStore: ObservableObject {
     @Published private(set) var conversations: [Conversation] = []
@@ -87,14 +80,14 @@ final class AppStore: ObservableObject {
     private var serverTokenAccount: String { BackendStore.tokenAccount(for: activeBackendID) }
 
     /// Chunks arrive far faster than the screen can use them; 20 fps is plenty.
-    private static let flushInterval: TimeInterval = 0.05
+    private static let flushInterval: TimeInterval = 0.2
 
     /// Default number of newest user turns that keep their images in the request body.
-    static let defaultImageTurnBudget = PayloadBudget.defaultImageTurnBudget
+    nonisolated static let defaultImageTurnBudget = 4
 
     /// Total characters of attached file bodies in one request. Allocated newest
     /// first, so a long conversation keeps the freshest files instead of the oldest.
-    private static let fileCharBudget = PayloadBudget.fileCharBudget
+    nonisolated private static let fileCharBudget = 60_000
 
     static var isDemoMode: Bool {
         ProcessInfo.processInfo.arguments.contains("-uiDemo")
@@ -133,6 +126,11 @@ final class AppStore: ObservableObject {
             return
         }
         load()
+        if UserDefaults.standard.bool(forKey: "crashDiagnosticsUnread") {
+            recoveryAlert = "上次异常退出，诊断信息已保存在本机，可在设置中手动分享。"
+            UserDefaults.standard.set(false, forKey: "crashDiagnosticsUnread")
+        }
+        Task { await UpdateChecker.shared.check() }
         if !needsSetup {
             if selectedID == nil || conversations.first(where: { $0.id == selectedID }) == nil {
                 selectedID = activeConversations.first?.id
@@ -820,6 +818,7 @@ final class AppStore: ObservableObject {
               let token = Keychain.value(account: serverTokenAccount) else { return }
         let result = await client.fetchCapabilities(base: serverURL, token: token)
         gatewayCapabilities = result.capabilities
+        if let error = result.capabilities.probeError { capabilitiesError = error }
         supportsRuns = result.supportsRuns
         supportsServerSessions = result.capabilities.sessionResources
     }
@@ -1426,6 +1425,7 @@ final class AppStore: ObservableObject {
             beginBackgroundWork()
         case .active:
             endBackgroundWork()
+            BackgroundTurnRunner.shared.cancelRunWatches()
             resumePendingRuns()
             resumeInterruptedTurns()
             refreshPendingApprovals()
@@ -1530,23 +1530,11 @@ final class AppStore: ObservableObject {
                 notice = "已转到后台继续生成，完成后会通知"
                 continue
             }
-            let partial = conversations[index].messages.last
-                .map { $0.role == .assistant && !displayText(for: $0).isEmpty } ?? false
-            guard !partial else { continue }
-            let history = payloadMessages(conversations[index].messages)
-            guard let entry = model(for: conversations[index]),
-                  let endpoint = endpoint(for: entry, conversation: conversations[index]),
-                  let built = try? client.backgroundRequest(endpoint: endpoint, messages: history),
-                  BackgroundTurnRunner.shared.submit(request: built.request,
-                                                     body: built.body,
-                                                     conversationID: id,
-                                                     messageID: "",
-                                                     model: entry.model,
-                                                     backendID: activeBackendID,
-                                                     backendName: activeName)
-            else { continue }
-            cancelStream(id)
-            notice = "已转到后台继续生成，完成后会通知"
+            // A turn that has not received its run id yet cannot be handed to a
+            // background task safely: replaying it as a non-streaming chat
+            // completion creates a second user turn on the gateway and dies with a
+            // Cloudflare 524 on long answers. Let the foreground stream fail and
+            // leave a manual retry instead of silently resubmitting.
         }
 
         // Also register background watches for pending runs on inactive servers.
@@ -1967,14 +1955,26 @@ final class AppStore: ObservableObject {
             if conversation.messages.contains(where: { $0.role == .assistant && $0.runID != nil }) {
                 continue
             }
+            // Never resubmit automatically: the gateway may already have accepted
+            // (or finished) the original turn, so a silent replay would append a
+            // second user message and burn tokens twice. Leave the turn failed
+            // with a manual retry instead.
             let partial = conversation.messages.last.map { $0.role == .assistant && !displayText(for: $0).isEmpty } ?? false
             cancelStream(id)
             if partial {
                 markLastAssistantFailed(id)
-                notice = "连接已中断，可点重试"
-            } else {
-                retry(id)
+            } else if let index = conversations.firstIndex(where: { $0.id == id }) {
+                // cancelStream removes an empty assistant bubble; keep a failed
+                // placeholder so the chat shows "连接已中断" and the retry button.
+                conversations[index].messages.append({
+                    var message = ChatMessage(role: .assistant, text: "")
+                    message.failed = true
+                    message.failureReason = "连接已中断"
+                    return message
+                }())
+                persist()
             }
+            notice = "连接已中断，可点重试"
         }
     }
 
@@ -2119,16 +2119,16 @@ final class AppStore: ObservableObject {
                                  includeAttachments: Bool = true) -> [[String: Any]] {
         Self.buildPayloadMessages(messages,
                                   imageTurnBudget: imageTurnBudget,
-                                  fileCharBudget: PayloadBudget.fileCharBudget,
+                                  fileCharBudget: Self.fileCharBudget,
                                   includeAttachments: includeAttachments).payload
     }
 
     /// Pure request-body builder: keeps images only for the newest `imageTurnBudget`
     /// user turns (replacing older images with text placeholders), and omits all
     /// attachment payloads when `includeAttachments` is false (continuation retries).
-    static func buildPayloadMessages(_ messages: [ChatMessage],
-                                     imageTurnBudget: Int = PayloadBudget.defaultImageTurnBudget,
-                                     fileCharBudget: Int = PayloadBudget.fileCharBudget,
+    nonisolated static func buildPayloadMessages(_ messages: [ChatMessage],
+                                     imageTurnBudget: Int = defaultImageTurnBudget,
+                                     fileCharBudget: Int = fileCharBudget,
                                      includeAttachments: Bool = true) -> (payload: [[String: Any]], omittedImages: Int) {
         var remainingImageTurns = includeAttachments ? max(imageTurnBudget, 0) : 0
         var keepImages = Set<String>()
@@ -2227,6 +2227,7 @@ final class AppStore: ObservableObject {
         capabilitiesLoading = true
         defer { capabilitiesLoading = false }
         let base = serverURL
+        let startedAt = Date()
         do {
             async let skillsTask = client.listSkills(base: base, token: token)
             async let toolsetsTask = client.listToolsets(base: base, token: token)
@@ -2235,8 +2236,10 @@ final class AppStore: ObservableObject {
             toolsets = loadedToolsets
             capabilitiesError = nil
             capabilitiesLoaded = true
+            Diagnostics.shared.record(.http, status: 200, duration: Date().timeIntervalSince(startedAt))
         } catch is CancellationError {
         } catch {
+            Diagnostics.shared.record(.transport, duration: Date().timeIntervalSince(startedAt))
             capabilitiesError = Self.friendly(error)
         }
     }
@@ -2614,7 +2617,38 @@ final class AppStore: ObservableObject {
 
     // MARK: - Persistence
 
+    func exportBackupData() throws -> Data {
+        let portable = try DataTransfer.package(backends: backends,
+                                               activeID: activeBackendID,
+                                               defaultID: defaultBackendID)
+        let secrets = backends.compactMap { Keychain.value(account: BackendStore.tokenAccount(for: $0.id)) }
+        return try DataTransfer.encode(portable, secrets: secrets)
+    }
+
+    func importBackupData(_ data: Data) throws -> String {
+        let package = try DataTransfer.decodeBackup(data)
+        let existing = try exportBackupData()
+        let date = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let backupURL = Persistence.directory.appendingPathComponent("pre-import-\(date).json")
+        try FileManager.default.createDirectory(at: Persistence.directory, withIntermediateDirectories: true)
+        try existing.write(to: backupURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try DataTransfer.restore(package)
+        for (key, value) in package.preferences {
+            if let bool = Bool(value) { UserDefaults.standard.set(bool, forKey: key) }
+            else { UserDefaults.standard.set(value, forKey: key) }
+        }
+        activeBackendID = package.activeServerID
+        resetForBackendSwitch()
+        load()
+        if !needsSetup { Task { await probeRunsIfNeeded() } }
+        return "已导入 \(package.conversationCount) 个对话和 \(package.servers.count) 台服务器。无密钥备份中的服务器需重新填写访问密钥。"
+    }
+
     private func loadDemo() {
+        gatewayCapabilities = GatewayCapabilities(jobsRuns: true, skillsWrite: true, toolsetsWrite: true)
+        skills = [SkillInfo(name: "weather", description: "Weather lookup", enabled: true)]
+        jobs = [CronJob(id: "a1b2c3d4e5f6", name: "Demo task", prompt: "Local UI test fixture", schedule: "0 9 * * *")]
+        jobsLoaded = true
         models = [
             .seeded(provider: "alpha", model: "deepseek-v4-1-flash-1017", displayName: "DeepSeek V4.1"),
             .seeded(provider: "beta", model: "deepseek-v4-1-flash-1017", displayName: "DeepSeek V4.1"),
@@ -2673,6 +2707,7 @@ final class AppStore: ObservableObject {
         do {
             try Persistence.save(state, backendID: activeBackendID)
         } catch {
+            Diagnostics.shared.record(.persistence)
             lastError = "本地存储失败"
         }
     }

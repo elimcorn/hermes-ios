@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "1.21"
-    CURRENT_PROJECT_VERSION: "36"
+    MARKETING_VERSION: "1.22"
+    CURRENT_PROJECT_VERSION: "37"
     TARGETED_DEVICE_FAMILY: "1"
     SUPPORTS_MACCATALYST: NO
 targets:
@@ -36,6 +36,7 @@ targets:
       - target: HermesPanel
     settings:
       base:
+        SWIFT_STRICT_CONCURRENCY: complete
         PRODUCT_BUNDLE_IDENTIFIER: com.example.hermespanel.tests
         GENERATE_INFOPLIST_FILE: YES
   HermesPanelUITests:
@@ -47,6 +48,7 @@ targets:
       - target: HermesPanel
     settings:
       base:
+        SWIFT_STRICT_CONCURRENCY: complete
         PRODUCT_BUNDLE_IDENTIFIER: com.example.hermespanel.uitests
         GENERATE_INFOPLIST_FILE: YES
 schemes:
@@ -58,6 +60,7 @@ schemes:
       config: Debug
     test:
       config: Debug
+      gatherCoverageData: true
       targets:
         - HermesPanelTests
         - HermesPanelUITests

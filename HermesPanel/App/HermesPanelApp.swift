@@ -14,6 +14,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         UNUserNotificationCenter.current().delegate = self
         BackgroundTurnRunner.shared.activate()
         BackgroundTurnRunner.shared.requestNotificationPermission()
+        CrashDiagnostics.shared.start()
+        Diagnostics.shared.record(.lifecycle)
         return true
     }
 
