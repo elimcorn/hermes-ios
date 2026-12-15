@@ -1012,7 +1012,8 @@ final class AppStore: ObservableObject {
             defer { self.approvalSubmitting.remove(messageID) }
             do {
                 try await self.client.runApproval(base: base, token: token, runID: runID,
-                                                  choice: choice, requestID: requestID)
+                                                  choice: choice, requestID: requestID,
+                                                  executionGeneration: request.executionGeneration)
                 self.clearApproval(requestID: requestID, conversationID: conversationID, messageID: messageID)
                 self.notice = Self.approvalNotice(choice)
             } catch {

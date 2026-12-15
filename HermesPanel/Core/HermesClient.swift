@@ -425,13 +425,21 @@ final class HermesClient {
 
     /// Answers a pending approval of a run. A 409 means it was already answered or
     /// timed out on the server (`approval_not_pending`), so the caller clears the card.
+    /// Servers backed by the session-authority store also require `execution_generation`;
+    /// when the prompt did not carry one, fetch it from the run status first.
     func runApproval(base: String, token: String, runID: String,
-                     choice: String, requestID: String?) async throws {
+                     choice: String, requestID: String?,
+                     executionGeneration: Int? = nil) async throws {
         guard let url = Self.endpointURL(base: base, path: "/v1/runs/\(runID)/approval") else {
             throw HermesError.badURL
         }
+        var generation = executionGeneration
+        if generation == nil {
+            generation = try? await runStatus(base: base, token: token, runID: runID).executionGeneration
+        }
         var payload: [String: Any] = ["choice": choice]
         if let requestID, !requestID.isEmpty { payload["request_id"] = requestID }
+        if let generation { payload["execution_generation"] = generation }
         let body = try JSONSerialization.data(withJSONObject: payload)
         var request = self.request(url: url, token: token, method: "POST", body: body)
         request.timeoutInterval = 20

@@ -401,6 +401,36 @@ final class RunEventParserTests: XCTestCase {
         let status = try JSONDecoder().decode(RunStatus.self, from: json)
         XCTAssertNil(status.approval)
     }
+
+    func testParsesApprovalExecutionGeneration() {
+        let body = """
+        data: {"event":"approval.request","run_id":"r1","request_id":"req_1","execution_generation":4,"command":"ls","choices":["once","deny"],"seq":1}
+
+        """
+        guard case let .approval(request) = RunEventParser.parse(body).first?.kind else {
+            return XCTFail()
+        }
+        XCTAssertEqual(request.executionGeneration, 4)
+    }
+
+    /// Session-authority gateways report pending prompts under `pending_controls` with
+    /// `prompt_id` and a top-level `execution_generation`, not an `approval` object.
+    func testRunStatusDecodesPendingControls() throws {
+        let json = """
+        {"object":"hermes.run","run_id":"run_4b8d","status":"waiting_for_approval","execution_generation":4,
+         "pending_controls":[{"kind":"approval","prompt_id":"f5be","execution_generation":4,
+         "command":"chmod -R 777 /tmp/x","description":"world/other-writable permissions",
+         "choices":["once","deny","session","always"]}]}
+        """.data(using: .utf8)!
+        let status = try JSONDecoder().decode(RunStatus.self, from: json)
+        XCTAssertEqual(status.status, "waiting_for_approval")
+        XCTAssertEqual(status.executionGeneration, 4)
+        XCTAssertEqual(status.approval?.requestID, "f5be")
+        XCTAssertEqual(status.approval?.command, "chmod -R 777 /tmp/x")
+        XCTAssertEqual(status.approval?.detail, "world/other-writable permissions")
+        XCTAssertEqual(status.approval?.executionGeneration, 4)
+        XCTAssertEqual(status.approval?.choices, ["once", "deny", "session", "always"])
+    }
 }
 
 @MainActor

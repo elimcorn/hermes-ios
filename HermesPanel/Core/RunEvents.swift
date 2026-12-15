@@ -24,6 +24,9 @@ struct ApprovalRequest: Codable, Equatable, Hashable, Identifiable {
     var detail: String?
     var choices: [String]
     var timeoutSeconds: Double?
+    /// The execution generation the prompt belongs to. Servers running the session-authority
+    /// store reject an approval without it (400 `invalid_params`).
+    var executionGeneration: Int?
 
     var id: String { requestID ?? command }
 
@@ -33,14 +36,17 @@ struct ApprovalRequest: Codable, Equatable, Hashable, Identifiable {
         case detail = "description"
         case choices
         case timeoutSeconds = "timeout_s"
+        case executionGeneration = "execution_generation"
     }
 
-    init(requestID: String?, command: String, detail: String?, choices: [String], timeoutSeconds: Double? = nil) {
+    init(requestID: String?, command: String, detail: String?, choices: [String],
+         timeoutSeconds: Double? = nil, executionGeneration: Int? = nil) {
         self.requestID = requestID
         self.command = command
         self.detail = detail
         self.choices = choices
         self.timeoutSeconds = timeoutSeconds
+        self.executionGeneration = executionGeneration
     }
 
     init(from decoder: Decoder) throws {
@@ -55,6 +61,13 @@ struct ApprovalRequest: Codable, Equatable, Hashable, Identifiable {
             timeoutSeconds = Double(value)
         } else {
             timeoutSeconds = nil
+        }
+        if let value = try? container.decode(Int.self, forKey: .executionGeneration) {
+            executionGeneration = value
+        } else if let value = try? container.decode(Double.self, forKey: .executionGeneration) {
+            executionGeneration = Int(value)
+        } else {
+            executionGeneration = nil
         }
     }
 }
@@ -136,6 +149,9 @@ struct RunStatus: Decodable {
     /// The gateway session this run wrote into — used to bind a fresh local
     /// conversation to the shared server session after its first turn.
     let sessionID: String?
+    /// Execution generation of the run; required when answering an approval on servers
+    /// backed by the session-authority store.
+    let executionGeneration: Int?
 
     static let terminalStates: Set<String> = ["completed", "failed", "cancelled", "interrupted"]
 
@@ -144,6 +160,50 @@ struct RunStatus: Decodable {
     enum CodingKeys: String, CodingKey {
         case status, output, error, usage, runtime, approval
         case sessionID = "session_id"
+        case executionGeneration = "execution_generation"
+        case pendingControls = "pending_controls"
+    }
+
+    /// One entry of the session-authority run's `pending_controls` list.
+    private struct PendingControl: Decodable {
+        let kind: String?
+        let promptID: String?
+        let executionGeneration: Int?
+        let command: String?
+        let detail: String?
+        let choices: [String]?
+        let timeoutSeconds: Double?
+
+        enum CodingKeys: String, CodingKey {
+            case kind, command, choices
+            case detail = "description"
+            case promptID = "prompt_id"
+            case executionGeneration = "execution_generation"
+            case timeoutSeconds = "timeout_s"
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            kind = try? container.decode(String.self, forKey: .kind)
+            promptID = try? container.decode(String.self, forKey: .promptID)
+            if let value = try? container.decode(Int.self, forKey: .executionGeneration) {
+                executionGeneration = value
+            } else if let value = try? container.decode(Double.self, forKey: .executionGeneration) {
+                executionGeneration = Int(value)
+            } else {
+                executionGeneration = nil
+            }
+            command = try? container.decode(String.self, forKey: .command)
+            detail = try? container.decode(String.self, forKey: .detail)
+            choices = try? container.decode([String].self, forKey: .choices)
+            if let value = try? container.decode(Double.self, forKey: .timeoutSeconds) {
+                timeoutSeconds = value
+            } else if let value = try? container.decode(Int.self, forKey: .timeoutSeconds) {
+                timeoutSeconds = Double(value)
+            } else {
+                timeoutSeconds = nil
+            }
+        }
     }
 
     init(from decoder: Decoder) throws {
@@ -153,8 +213,28 @@ struct RunStatus: Decodable {
         error = try? container.decode(String.self, forKey: .error)
         usage = try? container.decode(RunUsage.self, forKey: .usage)
         runtime = try? container.decode(RunRuntime.self, forKey: .runtime)
-        approval = try? container.decode(ApprovalRequest.self, forKey: .approval)
         sessionID = try? container.decode(String.self, forKey: .sessionID)
+        if let value = try? container.decode(Int.self, forKey: .executionGeneration) {
+            executionGeneration = value
+        } else if let value = try? container.decode(Double.self, forKey: .executionGeneration) {
+            executionGeneration = Int(value)
+        } else {
+            executionGeneration = nil
+        }
+        if let direct = try? container.decode(ApprovalRequest.self, forKey: .approval) {
+            approval = direct
+        } else if let controls = try? container.decode([PendingControl].self, forKey: .pendingControls),
+                  let pending = controls.first(where: { ($0.kind ?? "approval") == "approval" }) {
+            approval = ApprovalRequest(
+                requestID: pending.promptID,
+                command: pending.command ?? "",
+                detail: pending.detail,
+                choices: pending.choices ?? ["once", "deny"],
+                timeoutSeconds: pending.timeoutSeconds,
+                executionGeneration: pending.executionGeneration ?? executionGeneration)
+        } else {
+            approval = nil
+        }
     }
 }
 
@@ -295,12 +375,14 @@ struct RunEventParser {
         let choices = (object["choices"] as? [String]) ?? ["once", "deny"]
         var timeout: Double?
         if let value = object["timeout_s"] as? NSNumber { timeout = value.doubleValue }
+        let generation = (object["execution_generation"] as? NSNumber)?.intValue
         return ApprovalRequest(
             requestID: object["request_id"] as? String,
             command: (object["command"] as? String) ?? "",
             detail: object["description"] as? String,
             choices: choices,
-            timeoutSeconds: timeout
+            timeoutSeconds: timeout,
+            executionGeneration: generation
         )
     }
 
