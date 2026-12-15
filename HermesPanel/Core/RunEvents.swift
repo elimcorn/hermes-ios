@@ -32,6 +32,9 @@ struct ApprovalRequest: Codable, Equatable, Hashable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case requestID = "request_id"
+        // The session-authority SSE stream names the prompt `prompt_id`; the status
+        // snapshot and older gateways use `request_id`. Read both.
+        case promptID = "prompt_id"
         case command
         case detail = "description"
         case choices
@@ -51,7 +54,8 @@ struct ApprovalRequest: Codable, Equatable, Hashable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        requestID = try? container.decode(String.self, forKey: .requestID)
+        requestID = (try? container.decode(String.self, forKey: .requestID))
+            ?? (try? container.decode(String.self, forKey: .promptID))
         command = (try? container.decode(String.self, forKey: .command)) ?? ""
         detail = try? container.decode(String.self, forKey: .detail)
         choices = (try? container.decode([String].self, forKey: .choices)) ?? ["once", "deny"]
@@ -69,6 +73,16 @@ struct ApprovalRequest: Codable, Equatable, Hashable, Identifiable {
         } else {
             executionGeneration = nil
         }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(requestID, forKey: .requestID)
+        try container.encode(command, forKey: .command)
+        try container.encodeIfPresent(detail, forKey: .detail)
+        try container.encode(choices, forKey: .choices)
+        try container.encodeIfPresent(timeoutSeconds, forKey: .timeoutSeconds)
+        try container.encodeIfPresent(executionGeneration, forKey: .executionGeneration)
     }
 }
 
@@ -377,7 +391,7 @@ struct RunEventParser {
         if let value = object["timeout_s"] as? NSNumber { timeout = value.doubleValue }
         let generation = (object["execution_generation"] as? NSNumber)?.intValue
         return ApprovalRequest(
-            requestID: object["request_id"] as? String,
+            requestID: (object["request_id"] as? String) ?? (object["prompt_id"] as? String),
             command: (object["command"] as? String) ?? "",
             detail: object["description"] as? String,
             choices: choices,
