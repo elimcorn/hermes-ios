@@ -43,6 +43,9 @@ struct ChatView: View {
     @State private var steerText = ""
     @State private var steerError: String?
     @State private var steering = false
+    @State private var editingMessage: ChatMessage?
+    @State private var editDraft = ""
+    @State private var sharePayload: SharePayload?
     /// True while the list should follow new content. Only the user changes it:
     /// a growing message must not be mistaken for "scrolled up".
     @State private var isNearBottom = true
@@ -117,7 +120,10 @@ struct ChatView: View {
 
     private var scrollTick: String {
         guard let conversation else { return "" }
-        return "\(conversation.id)-\(conversation.messages.count)-\(conversation.messages.last?.text.count ?? 0)"
+        let lastID = conversation.messages.last?.id ?? ""
+        let persisted = conversation.messages.last?.text.count ?? 0
+        let buffered = store.streamingText[lastID]?.count ?? 0
+        return "\(conversation.id)-\(conversation.messages.count)-\(persisted + buffered)"
     }
 
     var body: some View {
@@ -138,6 +144,11 @@ struct ChatView: View {
             loadFiles(result)
         }
         .sheet(isPresented: $showSteer) { steerSheet }
+        .sheet(item: $editingMessage) { target in editMessageSheet(target) }
+        .sheet(item: $sharePayload) { payload in
+            ActivityShareSheet(text: payload.text)
+                .ignoresSafeArea()
+        }
     }
 
     // MARK: - Steer
@@ -206,6 +217,61 @@ struct ChatView: View {
         .onAppear {
             steerText = ""
             steerError = nil
+        }
+    }
+
+    private func editMessageSheet(_ target: ChatMessage) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("编辑并重发")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Theme.textPrimary)
+            Text("修改后将重新发送这条消息，并清除它之后的回复。")
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("输入新内容", text: $editDraft, axis: .vertical)
+                .font(.system(size: 14))
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(3...8)
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.inputBG)
+                )
+                .tint(Theme.accent)
+            Spacer(minLength: 0)
+            HStack {
+                Button("取消") {
+                    editingMessage = nil
+                }
+                .font(.system(size: 14))
+                .foregroundStyle(Theme.textSecondary)
+                Spacer()
+                Button {
+                    let updated = editDraft
+                    editingMessage = nil
+                    if let conversation {
+                        isNearBottom = true
+                        store.editAndResend(conversationID: conversation.id,
+                                            messageID: target.id,
+                                            newText: updated)
+                    }
+                } label: {
+                    Text("重新发送")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(Theme.accent))
+                }
+                .disabled(editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .opacity(editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1)
+            }
+        }
+        .padding(18)
+        .presentationDetents([.height(300)])
+        .presentationDragIndicator(.visible)
+        .onAppear {
+            editDraft = target.text
         }
     }
 
@@ -320,8 +386,10 @@ struct ChatView: View {
                                 if showsDate(conversation, index: index) {
                                     DatePill(date: message.date)
                                 }
+                                let liveText = store.streamingText[message.id].map { message.text + $0 }
                                 MessageBubble(
                                     message: message,
+                                    displayText: liveText,
                                     isStreaming: store.isStreaming(conversation.id)
                                         && message.id == conversation.messages.last?.id,
                                     isLastOfRun: isLastOfRun(conversation, index: index),
@@ -339,12 +407,34 @@ struct ChatView: View {
                                                                   choice: choice)
                                         }
                                         : nil,
-                                    approvalBusy: store.approvalSubmitting.contains(message.id)
+                                    approvalBusy: store.approvalSubmitting.contains(message.id),
+                                    onCopy: { store.notice = "已复制到剪贴板" },
+                                    onRegenerate: message.role == .assistant
+                                        ? {
+                                            isNearBottom = true
+                                            store.regenerate(conversationID: conversation.id, messageID: message.id)
+                                        }
+                                        : nil,
+                                    onEdit: message.role == .user
+                                        ? {
+                                            editDraft = message.text
+                                            editingMessage = message
+                                        }
+                                        : nil,
+                                    onShareMessage: {
+                                        let formatted = ConversationExport.markdown(for: message, textOverride: liveText)
+                                        sharePayload = SharePayload(text: formatted)
+                                    },
+                                    onExportConversation: {
+                                        let formatted = ConversationExport.markdown(for: conversation)
+                                        sharePayload = SharePayload(text: formatted)
+                                    }
                                 )
                                 .id(message.id)
                             }
                             if store.isStreaming(conversation.id),
-                               conversation.messages.last?.text.isEmpty == true {
+                               let last = conversation.messages.last,
+                               store.displayText(for: last).isEmpty {
                                 TypingBubble().id(typingAnchor)
                             }
                         }
@@ -873,4 +963,20 @@ enum ImagePrep {
         if data.starts(with: [0xFF, 0xD8, 0xFF]) { return data }
         return image.jpegData(compressionQuality: 0.9)
     }
+}
+
+
+private struct SharePayload: Identifiable {
+    let id = UUID()
+    let text: String
+}
+
+private struct ActivityShareSheet: UIViewControllerRepresentable {
+    let text: String
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [text], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

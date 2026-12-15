@@ -81,11 +81,16 @@ struct RootView: View {
             .coordinateSpace(name: "root")
             .animation(.easeOut(duration: 0.22), value: drawerOpen)
         }
-        .preferredColorScheme(store.preferredScheme)
         .onChange(of: store.appearance) { _, value in
             Self.applyWindowAppearance(value)
         }
+        .onChange(of: showSettings) { _, _ in
+            Self.applyWindowAppearance(store.appearance)
+        }
         .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                Self.applyWindowAppearance(store.appearance)
+            }
             store.handleScenePhase(phase)
         }
         .onPreferenceChange(CellFramePreferenceKey.self) { frames = $0 }
@@ -130,20 +135,40 @@ struct RootView: View {
         }
     }
 
-    /// Appearance changes must reach every window, including the settings sheet
-    /// that is already on screen; preferredColorScheme alone leaves sheets stale.
+    /// Appearance changes are driven solely by window-level `overrideUserInterfaceStyle`
+    /// (avoiding conflicts with SwiftUI's `.preferredColorScheme` on sheets and when
+    /// returning to `.system`), plus keyboard appearance sync.
     static func applyWindowAppearance(_ appearance: AppAppearance) {
         let style: UIUserInterfaceStyle
+        let keyboard: UIKeyboardAppearance
         switch appearance {
-        case .system: style = .unspecified
-        case .light: style = .light
-        case .dark: style = .dark
+        case .system:
+            style = .unspecified
+            keyboard = .default
+        case .light:
+            style = .light
+            keyboard = .light
+        case .dark:
+            style = .dark
+            keyboard = .dark
         }
+        UITextField.appearance().keyboardAppearance = keyboard
+        UITextView.appearance().keyboardAppearance = keyboard
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene else { continue }
             for window in windowScene.windows {
                 window.overrideUserInterfaceStyle = style
+                applyStyle(style, to: window.rootViewController)
             }
+        }
+    }
+
+    private static func applyStyle(_ style: UIUserInterfaceStyle, to controller: UIViewController?) {
+        guard let controller else { return }
+        controller.overrideUserInterfaceStyle = style
+        controller.setNeedsStatusBarAppearanceUpdate()
+        if let presented = controller.presentedViewController {
+            applyStyle(style, to: presented)
         }
     }
 

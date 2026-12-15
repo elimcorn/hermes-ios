@@ -10,6 +10,8 @@ private struct StepsHeightKey: PreferenceKey {
 
 struct MessageBubble: View {
     let message: ChatMessage
+    /// Live text override while streaming; falls back to `message.text` once committed.
+    var displayText: String? = nil
     var isStreaming: Bool = false
     /// Last message of a consecutive run from the same sender: gets the tail and the time.
     var isLastOfRun: Bool = true
@@ -20,6 +22,11 @@ struct MessageBubble: View {
     var onApproval: ((String) -> Void)?
     /// True while the approval answer is being submitted; buttons are disabled.
     var approvalBusy: Bool = false
+    var onCopy: (() -> Void)? = nil
+    var onRegenerate: (() -> Void)? = nil
+    var onEdit: (() -> Void)? = nil
+    var onShareMessage: (() -> Void)? = nil
+    var onExportConversation: (() -> Void)? = nil
 
     /// nil = follow the default (open while running, collapsed once finished).
     @State private var expanded: Bool?
@@ -31,6 +38,7 @@ struct MessageBubble: View {
     private static let stepsMaxHeight: CGFloat = 156
 
     private var isUser: Bool { message.role == .user }
+    private var effectiveText: String { displayText ?? message.text }
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 0) {
@@ -43,8 +51,8 @@ struct MessageBubble: View {
 
                 if !message.steersList.isEmpty { steersBlock }
 
-                if !message.text.isEmpty {
-                    Text(message.text)
+                if !effectiveText.isEmpty {
+                    Text(effectiveText)
                         .font(.system(size: 15))
                         .foregroundStyle(Theme.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -67,6 +75,36 @@ struct MessageBubble: View {
                 bubbleShape
                     .stroke(Theme.bubbleStroke, lineWidth: 1)
             )
+            .contextMenu {
+                if !effectiveText.isEmpty {
+                    Button {
+                        UIPasteboard.general.string = effectiveText
+                        onCopy?()
+                    } label: {
+                        Label("复制", systemImage: "doc.on.doc")
+                    }
+                }
+                if isUser, let onEdit {
+                    Button(action: onEdit) {
+                        Label("编辑并重发", systemImage: "pencil")
+                    }
+                }
+                if !isUser, !isStreaming, let onRegenerate {
+                    Button(action: onRegenerate) {
+                        Label("重新生成", systemImage: "arrow.clockwise")
+                    }
+                }
+                if let onShareMessage {
+                    Button(action: onShareMessage) {
+                        Label("分享此消息", systemImage: "square.and.arrow.up")
+                    }
+                }
+                if let onExportConversation {
+                    Button(action: onExportConversation) {
+                        Label("导出对话 (Markdown)", systemImage: "doc.text")
+                    }
+                }
+            }
 
             if !isUser { Spacer(minLength: 44) }
         }

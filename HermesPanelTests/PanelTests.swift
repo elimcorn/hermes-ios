@@ -465,3 +465,77 @@ final class RunPayloadTests: XCTestCase {
         XCTAssertEqual(quick.durationText, "42ms")
     }
 }
+
+
+final class ConversationSearchTests: XCTestCase {
+    private func makeChat(title: String,
+                          messages: [String] = [],
+                          archived: Bool = false,
+                          updatedAt: Date = Date()) -> Conversation {
+        var chat = Conversation(title: title, createdAt: updatedAt, updatedAt: updatedAt, archived: archived)
+        chat.messages = messages.map { ChatMessage(role: .user, text: $0) }
+        return chat
+    }
+
+    func testEmptyQueryReturnsAllActiveSortedNewestFirst() {
+        let older = makeChat(title: "旧对话", updatedAt: Date(timeIntervalSince1970: 100))
+        let newer = makeChat(title: "新对话", updatedAt: Date(timeIntervalSince1970: 200))
+        let archived = makeChat(title: "已归档", archived: true, updatedAt: Date(timeIntervalSince1970: 300))
+
+        let hits = ConversationSearch.filter([older, archived, newer], query: "   ")
+        XCTAssertEqual(hits.map { $0.conversation.title }, ["新对话", "旧对话"])
+        XCTAssertTrue(hits.allSatisfy { $0.snippet == nil })
+    }
+
+    func testMatchesTitleAndBodyCaseInsensitivelyAndExcludesArchived() {
+        let titleHit = makeChat(title: "SwiftUI 布局讨论", messages: ["无关正文"])
+        let bodyHit = makeChat(title: "日常笔记", messages: ["昨天排查了 deepseek-v4 的超时问题"])
+        let archivedHit = makeChat(title: "SwiftUI 归档", messages: ["swiftui"], archived: true)
+
+        let swiftHits = ConversationSearch.filter([titleHit, bodyHit, archivedHit], query: "swiftui")
+        XCTAssertEqual(swiftHits.map { $0.conversation.title }, ["SwiftUI 布局讨论"])
+        XCTAssertNil(swiftHits.first?.snippet)
+
+        let bodyHits = ConversationSearch.filter([titleHit, bodyHit, archivedHit], query: "DEEPSEEK")
+        XCTAssertEqual(bodyHits.map { $0.conversation.title }, ["日常笔记"])
+        XCTAssertTrue(bodyHits.first?.snippet?.contains("deepseek-v4") == true)
+    }
+
+    func testNoMatchReturnsEmpty() {
+        let chat = makeChat(title: "测试", messages: ["hello world"])
+        XCTAssertTrue(ConversationSearch.filter([chat], query: "不存在的关键词").isEmpty)
+    }
+}
+
+final class ConversationExportTests: XCTestCase {
+    func testConversationMarkdownIncludesTitleRolesTimestampsAndAttachments() {
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        var chat = Conversation(title: "部署排查")
+        chat.messages = [
+            ChatMessage(role: .user,
+                        text: "帮我看看日志",
+                        date: date,
+                        attachments: [ChatAttachment(name: "error.log", kind: .file, data: nil, textBody: "boom")]),
+            ChatMessage(role: .assistant,
+                        text: "定位到端口冲突。",
+                        date: date,
+                        servedModel: "deepseek-v4-1-pro"),
+        ]
+
+        let md = ConversationExport.markdown(for: chat)
+        XCTAssertTrue(md.contains("# 部署排查"))
+        XCTAssertTrue(md.contains("### 我 · "))
+        XCTAssertTrue(md.contains("[文件 error.log]"))
+        XCTAssertTrue(md.contains("帮我看看日志"))
+        XCTAssertTrue(md.contains("### Hermes · "))
+        XCTAssertTrue(md.contains("DeepSeek V4.1 Pro"))
+        XCTAssertTrue(md.contains("定位到端口冲突。"))
+    }
+
+    func testSingleMessageExportHonorsTextOverride() {
+        let message = ChatMessage(role: .assistant, text: "前半段")
+        let md = ConversationExport.markdown(for: message, textOverride: "前半段+后半段")
+        XCTAssertTrue(md.contains("### Hermes · "))
+        XCTAssertTrue(md.contains("前半段+后半段"))
+    }
+}

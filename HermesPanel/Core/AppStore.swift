@@ -15,6 +15,10 @@ final class AppStore: ObservableObject {
     @Published private(set) var defaultBackendID: String?
     @Published var selectedID: String?
     @Published private(set) var streaming: Set<String> = []
+    /// Live streaming deltas keyed by message id. Keeping chunks out of `conversations`
+    /// while a reply is in flight prevents full-list re-renders on every token; text is
+    /// merged once when the turn completes, fails, or stops.
+    @Published private(set) var streamingText: [String: String] = [:]
     /// Message ids whose approval answer is in flight; their buttons are disabled.
     @Published private(set) var approvalSubmitting: Set<String> = []
     @Published var lastError: String?
@@ -132,6 +136,13 @@ final class AppStore: ObservableObject {
 
     func isStreaming(_ conversationID: String) -> Bool {
         streaming.contains(conversationID)
+    }
+
+    /// Full visible text for a message, combining persisted text with any buffered
+    /// streaming deltas that have not yet been committed into `conversations`.
+    func displayText(for message: ChatMessage) -> String {
+        guard let live = streamingText[message.id], !live.isEmpty else { return message.text }
+        return message.text + live
     }
 
     func model(for conversation: Conversation) -> ModelEntry? {
@@ -255,6 +266,9 @@ final class AppStore: ObservableObject {
         tasks[conversation.id]?.cancel()
         tasks[conversation.id] = nil
         streaming.remove(conversation.id)
+        for message in conversation.messages {
+            streamingText.removeValue(forKey: message.id)
+        }
         conversations.removeAll { $0.id == conversation.id }
         if selectedID == conversation.id {
             selectedID = activeConversations.first?.id ?? conversations.first?.id
@@ -468,6 +482,53 @@ final class AppStore: ObservableObject {
             conversations[index].messages.removeLast()
         }
         guard conversations[index].messages.last?.role == .user else { return }
+        startStream(conversationID: conversationID)
+    }
+
+    /// Re-runs generation starting from a specific assistant message, discarding
+    /// that reply (and any later turns) while keeping the preceding user prompt.
+    func regenerate(conversationID: String, messageID: String) {
+        guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        if streaming.contains(conversationID) {
+            cancelStream(conversationID)
+        }
+        guard let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == messageID }),
+              conversations[index].messages[messageIndex].role == .assistant else { return }
+        for removed in conversations[index].messages[messageIndex...] {
+            streamingText.removeValue(forKey: removed.id)
+        }
+        conversations[index].messages.removeSubrange(messageIndex...)
+        guard conversations[index].messages.last?.role == .user else {
+            persist()
+            return
+        }
+        conversations[index].updatedAt = Date()
+        startStream(conversationID: conversationID)
+    }
+
+    /// Updates a user message in place, drops all subsequent messages so only the
+    /// edited user message remains at the tail, and sends a fresh turn.
+    func editAndResend(conversationID: String, messageID: String, newText: String) {
+        let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        if streaming.contains(conversationID) {
+            cancelStream(conversationID)
+        }
+        guard let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == messageID }),
+              conversations[index].messages[messageIndex].role == .user else { return }
+        if messageIndex + 1 < conversations[index].messages.count {
+            for removed in conversations[index].messages[(messageIndex + 1)...] {
+                streamingText.removeValue(forKey: removed.id)
+            }
+            conversations[index].messages.removeSubrange((messageIndex + 1)...)
+        }
+        conversations[index].messages[messageIndex].text = trimmed
+        conversations[index].messages[messageIndex].date = Date()
+        if messageIndex == 0, conversations[index].titleLocked != true {
+            conversations[index].title = String(trimmed.prefix(14))
+        }
+        conversations[index].updatedAt = Date()
         startStream(conversationID: conversationID)
     }
 
@@ -780,25 +841,44 @@ final class AppStore: ObservableObject {
         var backoff: UInt64 = 1_000_000_000
         var statusFailures = 0
         while !Task.isCancelled {
+            var buffer = ""
+            var lastFlush = Date()
+            let flushBuffer: () -> Void = {
+                guard !buffer.isEmpty else { return }
+                let pending = buffer
+                buffer = ""
+                lastFlush = Date()
+                self.append(pending, to: conversationID, messageID: messageID)
+            }
             do {
                 for try await frame in client.runEvents(base: serverURL, token: token, runID: runID) {
                     lastActivity[conversationID] = Date()
                     switch frame.kind {
                     case let .delta(chunk):
-                        append(chunk, to: conversationID, messageID: messageID)
+                        buffer += chunk
+                        if Date().timeIntervalSince(lastFlush) >= Self.flushInterval {
+                            flushBuffer()
+                        }
                     case let .interim(chunk):
-                        append(chunk, to: conversationID, messageID: messageID)
+                        buffer += chunk
+                        if Date().timeIntervalSince(lastFlush) >= Self.flushInterval {
+                            flushBuffer()
+                        }
                     case let .usage(usage):
                         updateUsage(conversationID: conversationID,
                                     prompt: usage.prompt, completion: usage.completion)
                     case let .completed(output, usage, runtime):
+                        flushBuffer()
                         return completeRun(output: output, usage: usage, runtime: runtime,
                                            conversationID: conversationID, messageID: messageID)
                     case let .failed(message, _):
+                        flushBuffer()
                         return failRun(message, conversationID: conversationID, messageID: messageID)
                     case .cancelled:
+                        flushBuffer()
                         return failRun("已停止", conversationID: conversationID, messageID: messageID)
                     case let .interrupted(message):
+                        flushBuffer()
                         return failRun(message ?? "网关重启，运行已中断",
                                        conversationID: conversationID, messageID: messageID)
                     case let .toolStarted(event):
@@ -824,9 +904,12 @@ final class AppStore: ObservableObject {
                         break
                     }
                 }
+                flushBuffer()
             } catch is CancellationError {
+                flushBuffer()
                 return .cancelled
             } catch {
+                flushBuffer()
                 // Broken or closed stream: fall through and ask the gateway.
             }
             if Task.isCancelled { return .cancelled }
@@ -882,6 +965,7 @@ final class AppStore: ObservableObject {
 
     private func completeRun(output: String, usage: RunUsage?, runtime: RunRuntime?,
                              conversationID: String, messageID: String) -> TurnOutcome {
+        commitStreamingText(conversationID: conversationID, messageID: messageID)
         if let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
            let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID }) {
             // The terminal output is authoritative: it also repairs any delta lost
@@ -908,6 +992,7 @@ final class AppStore: ObservableObject {
     private func failRun(_ message: String,
                          conversationID: String,
                          messageID: String) -> TurnOutcome {
+        commitStreamingText(conversationID: conversationID, messageID: messageID)
         if let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
            let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID }) {
             conversations[conversationIndex].messages[messageIndex].runID = nil
@@ -1144,6 +1229,7 @@ final class AppStore: ObservableObject {
     }
 
     private func setText(_ text: String, conversationID: String, messageID: String) {
+        streamingText.removeValue(forKey: messageID)
         guard let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
               let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID })
         else { return }
@@ -1286,7 +1372,7 @@ final class AppStore: ObservableObject {
                 continue
             }
             let partial = conversations[index].messages.last
-                .map { $0.role == .assistant && !$0.text.isEmpty } ?? false
+                .map { $0.role == .assistant && !displayText(for: $0).isEmpty } ?? false
             guard !partial else { continue }
             let history = payloadMessages(conversations[index].messages)
             guard let entry = model(for: conversations[index]),
@@ -1315,6 +1401,7 @@ final class AppStore: ObservableObject {
         // message, not to a new bubble. If the message is gone (stopped) or the
         // run was already closed locally, drop the late delivery.
         if info["run"] != nil {
+            commitStreamingText(conversationID: conversationID, messageID: messageID)
             guard let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == messageID }),
                   conversations[index].messages[messageIndex].runID != nil else { return }
             let pending = (info["pending"] as? String) == "1"
@@ -1397,7 +1484,7 @@ final class AppStore: ObservableObject {
             if conversation.messages.contains(where: { $0.role == .assistant && $0.runID != nil }) {
                 continue
             }
-            let partial = conversation.messages.last.map { $0.role == .assistant && !$0.text.isEmpty } ?? false
+            let partial = conversation.messages.last.map { $0.role == .assistant && !displayText(for: $0).isEmpty } ?? false
             cancelStream(id)
             if partial {
                 markLastAssistantFailed(id)
@@ -1437,6 +1524,10 @@ final class AppStore: ObservableObject {
         tasks[conversationID] = nil
         streaming.remove(conversationID)
         if let index = conversations.firstIndex(where: { $0.id == conversationID }) {
+            // Flush any buffered deltas before inspecting partial text or removing empty replies.
+            for message in conversations[index].messages where streamingText[message.id] != nil {
+                commitStreamingText(conversationID: conversationID, messageID: message.id)
+            }
             // The run was told to stop; a late background delivery for it must not
             // mark the message failed or reattach the watcher.
             for messageIndex in conversations[index].messages.indices {
@@ -1458,13 +1549,18 @@ final class AppStore: ObservableObject {
     }
 
     private func append(_ chunk: String, to conversationID: String, messageID: String) {
-        guard !chunk.isEmpty,
-              let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+        guard !chunk.isEmpty else { return }
+        streamingText[messageID, default: ""] += chunk
+        lastActivity[conversationID] = Date()
+    }
+
+    private func commitStreamingText(conversationID: String, messageID: String) {
+        guard let buffered = streamingText.removeValue(forKey: messageID), !buffered.isEmpty else { return }
+        guard let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
               let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID })
         else { return }
-        conversations[conversationIndex].messages[messageIndex].text += chunk
+        conversations[conversationIndex].messages[messageIndex].text += buffered
         conversations[conversationIndex].updatedAt = Date()
-        lastActivity[conversationID] = Date()
     }
 
     private func updateUsage(conversationID: String, prompt: Int, completion: Int) {
@@ -1474,6 +1570,7 @@ final class AppStore: ObservableObject {
     }
 
     private func finish(conversationID: String, messageID: String, failure: String?) {
+        commitStreamingText(conversationID: conversationID, messageID: messageID)
         // A background watcher (or a stop) may already have closed this turn; a late
         // foreground task must not clear the flags of a newer turn in this chat.
         guard streaming.contains(conversationID) else {

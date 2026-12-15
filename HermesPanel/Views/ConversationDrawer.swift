@@ -21,9 +21,18 @@ struct ConversationDrawer: View {
     let onOpenServer: (ServerSession) -> Void
     let onForkServer: (ServerSession) -> Void
 
+    @State private var searchQuery = ""
     @State private var renameTarget: ServerSession?
     @State private var renameText = ""
     @State private var deleteTarget: ServerSession?
+
+    private var trimmedQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var searchHits: [ConversationSearchHit] {
+        ConversationSearch.filter(store.conversations, query: searchQuery)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -65,34 +74,57 @@ struct ConversationDrawer: View {
             .accessibilityIdentifier("drawer.new")
             .accessibilityLabel("新建对话")
 
+            searchBar
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+
             Rectangle()
                 .fill(Theme.hairline)
                 .frame(height: 1)
-                .padding(.top, 12)
+                .padding(.top, 10)
 
             ScrollView {
                 LazyVStack(spacing: 2) {
-                    ForEach(store.activeConversations) { conversation in
-                        DrawerRow(conversation: conversation,
-                                  selected: store.selectedID == conversation.id)
-                            .background(
-                                GeometryReader { proxy in
-                                    Color.clear.preference(
-                                        key: CellFramePreferenceKey.self,
-                                        value: [conversation.id: proxy.frame(in: .named("root"))]
-                                    )
+                    if searchHits.isEmpty && !trimmedQuery.isEmpty {
+                        VStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 18, weight: .medium))
+                                .foregroundStyle(Theme.textSecondary.opacity(0.65))
+                            Text("没有找到与“\(trimmedQuery)”相关的对话")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(Theme.textSecondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 28)
+                        .accessibilityIdentifier("drawer.search.empty")
+                    } else {
+                        ForEach(searchHits) { hit in
+                            let conversation = hit.conversation
+                            DrawerRow(conversation: conversation,
+                                      selected: store.selectedID == conversation.id,
+                                      highlightQuery: trimmedQuery,
+                                      snippet: hit.snippet)
+                                .background(
+                                    GeometryReader { proxy in
+                                        Color.clear.preference(
+                                            key: CellFramePreferenceKey.self,
+                                            value: [conversation.id: proxy.frame(in: .named("root"))]
+                                        )
+                                    }
+                                )
+                                .onTapGesture { onSelect(conversation.id) }
+                                .onLongPressGesture(minimumDuration: 0.35) {
+                                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                    if let frame = frames[conversation.id] {
+                                        onLongPress(conversation, frame)
+                                    }
                                 }
-                            )
-                            .onTapGesture { onSelect(conversation.id) }
-                            .onLongPressGesture(minimumDuration: 0.35) {
-                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                if let frame = frames[conversation.id] {
-                                    onLongPress(conversation, frame)
-                                }
-                            }
+                        }
                     }
 
-                    if store.supportsServerSessions {
+                    if trimmedQuery.isEmpty, store.supportsServerSessions {
                         serverSection
                     }
                 }
@@ -129,6 +161,37 @@ struct ConversationDrawer: View {
         } message: {
             Text("会话会从服务器彻底删除，Telegram、CLI 和桌面端都将看不到它。")
         }
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.textSecondary)
+            TextField("搜索对话标题或内容", text: $searchQuery)
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.textPrimary)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .accessibilityIdentifier("drawer.search")
+            if !searchQuery.isEmpty {
+                Button {
+                    searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清空搜索")
+                .accessibilityIdentifier("drawer.search.clear")
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 36)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.inputBG)
+        )
     }
 
     private var renameBinding: Binding<Bool> {
@@ -282,18 +345,34 @@ struct ServerSessionRow: View {
 struct DrawerRow: View {
     let conversation: Conversation
     let selected: Bool
+    var highlightQuery: String = ""
+    var snippet: String? = nil
 
     var body: some View {
         HStack(spacing: 8) {
-            Text(conversation.title)
-                .font(.system(size: 14, weight: selected ? .semibold : .regular))
-                .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(Self.highlighted(conversation.title,
+                                      query: highlightQuery,
+                                      fontSize: 14,
+                                      baseWeight: selected ? .semibold : .regular,
+                                      baseColor: selected ? Theme.textPrimary : Theme.textSecondary))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if let snippet, !snippet.isEmpty {
+                    Text(Self.highlighted(snippet,
+                                          query: highlightQuery,
+                                          fontSize: 11.5,
+                                          baseWeight: .regular,
+                                          baseColor: Theme.textSecondary.opacity(0.8)))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 11)
-        .frame(height: 42)
+        .padding(.vertical, snippet == nil ? 0 : 7)
+        .frame(minHeight: 42)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(selected ? Theme.cellSelected : Color.clear)
@@ -308,6 +387,28 @@ struct DrawerRow: View {
         .contentShape(Rectangle())
         .accessibilityIdentifier("drawer.row.\(conversation.title)")
         .accessibilityLabel("对话 \(conversation.title)")
+    }
+
+    private static func highlighted(_ text: String,
+                                    query: String,
+                                    fontSize: CGFloat,
+                                    baseWeight: Font.Weight,
+                                    baseColor: Color) -> AttributedString {
+        var result = AttributedString(text)
+        result.font = .system(size: fontSize, weight: baseWeight)
+        result.foregroundColor = baseColor
+        guard !query.isEmpty else { return result }
+        var cursor = text.startIndex
+        while cursor < text.endIndex,
+              let range = text.range(of: query, options: .caseInsensitive, range: cursor..<text.endIndex) {
+            if let lower = AttributedString.Index(range.lowerBound, within: result),
+               let upper = AttributedString.Index(range.upperBound, within: result) {
+                result[lower..<upper].foregroundColor = Theme.accent
+                result[lower..<upper].font = .system(size: fontSize, weight: .semibold)
+            }
+            cursor = range.upperBound
+        }
+        return result
     }
 }
 

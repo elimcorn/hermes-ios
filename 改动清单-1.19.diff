@@ -1,0 +1,1037 @@
+diff '--color=auto' -ruN '--exclude=*.ipa' '--exclude=*.png' HermesPanel-1.18/HermesPanel/Core/AppStore.swift HermesPanel-1.19/HermesPanel/Core/AppStore.swift
+--- HermesPanel-1.18/HermesPanel/Core/AppStore.swift	2026-12-15 03:23:40.000000000 +0000
++++ HermesPanel-1.19/HermesPanel/Core/AppStore.swift	2026-12-15 04:26:06.314416539 +0000
+@@ -15,6 +15,10 @@
+     @Published private(set) var defaultBackendID: String?
+     @Published var selectedID: String?
+     @Published private(set) var streaming: Set<String> = []
++    /// Live streaming deltas keyed by message id. Keeping chunks out of `conversations`
++    /// while a reply is in flight prevents full-list re-renders on every token; text is
++    /// merged once when the turn completes, fails, or stops.
++    @Published private(set) var streamingText: [String: String] = [:]
+     /// Message ids whose approval answer is in flight; their buttons are disabled.
+     @Published private(set) var approvalSubmitting: Set<String> = []
+     @Published var lastError: String?
+@@ -134,6 +138,13 @@
+         streaming.contains(conversationID)
+     }
+ 
++    /// Full visible text for a message, combining persisted text with any buffered
++    /// streaming deltas that have not yet been committed into `conversations`.
++    func displayText(for message: ChatMessage) -> String {
++        guard let live = streamingText[message.id], !live.isEmpty else { return message.text }
++        return message.text + live
++    }
++
+     func model(for conversation: Conversation) -> ModelEntry? {
+         if let id = conversation.modelID, let match = models.first(where: { $0.id == id }) {
+             return match
+@@ -255,6 +266,9 @@
+         tasks[conversation.id]?.cancel()
+         tasks[conversation.id] = nil
+         streaming.remove(conversation.id)
++        for message in conversation.messages {
++            streamingText.removeValue(forKey: message.id)
++        }
+         conversations.removeAll { $0.id == conversation.id }
+         if selectedID == conversation.id {
+             selectedID = activeConversations.first?.id ?? conversations.first?.id
+@@ -471,6 +485,53 @@
+         startStream(conversationID: conversationID)
+     }
+ 
++    /// Re-runs generation starting from a specific assistant message, discarding
++    /// that reply (and any later turns) while keeping the preceding user prompt.
++    func regenerate(conversationID: String, messageID: String) {
++        guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
++        if streaming.contains(conversationID) {
++            cancelStream(conversationID)
++        }
++        guard let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == messageID }),
++              conversations[index].messages[messageIndex].role == .assistant else { return }
++        for removed in conversations[index].messages[messageIndex...] {
++            streamingText.removeValue(forKey: removed.id)
++        }
++        conversations[index].messages.removeSubrange(messageIndex...)
++        guard conversations[index].messages.last?.role == .user else {
++            persist()
++            return
++        }
++        conversations[index].updatedAt = Date()
++        startStream(conversationID: conversationID)
++    }
++
++    /// Updates a user message in place, drops all subsequent messages so only the
++    /// edited user message remains at the tail, and sends a fresh turn.
++    func editAndResend(conversationID: String, messageID: String, newText: String) {
++        let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !trimmed.isEmpty,
++              let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
++        if streaming.contains(conversationID) {
++            cancelStream(conversationID)
++        }
++        guard let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == messageID }),
++              conversations[index].messages[messageIndex].role == .user else { return }
++        if messageIndex + 1 < conversations[index].messages.count {
++            for removed in conversations[index].messages[(messageIndex + 1)...] {
++                streamingText.removeValue(forKey: removed.id)
++            }
++            conversations[index].messages.removeSubrange((messageIndex + 1)...)
++        }
++        conversations[index].messages[messageIndex].text = trimmed
++        conversations[index].messages[messageIndex].date = Date()
++        if messageIndex == 0, conversations[index].titleLocked != true {
++            conversations[index].title = String(trimmed.prefix(14))
++        }
++        conversations[index].updatedAt = Date()
++        startStream(conversationID: conversationID)
++    }
++
+     private func startStream(conversationID: String) {
+         guard let index = conversations.firstIndex(where: { $0.id == conversationID }),
+               !streaming.contains(conversationID) else { return }
+@@ -780,25 +841,44 @@
+         var backoff: UInt64 = 1_000_000_000
+         var statusFailures = 0
+         while !Task.isCancelled {
++            var buffer = ""
++            var lastFlush = Date()
++            let flushBuffer: () -> Void = {
++                guard !buffer.isEmpty else { return }
++                let pending = buffer
++                buffer = ""
++                lastFlush = Date()
++                self.append(pending, to: conversationID, messageID: messageID)
++            }
+             do {
+                 for try await frame in client.runEvents(base: serverURL, token: token, runID: runID) {
+                     lastActivity[conversationID] = Date()
+                     switch frame.kind {
+                     case let .delta(chunk):
+-                        append(chunk, to: conversationID, messageID: messageID)
++                        buffer += chunk
++                        if Date().timeIntervalSince(lastFlush) >= Self.flushInterval {
++                            flushBuffer()
++                        }
+                     case let .interim(chunk):
+-                        append(chunk, to: conversationID, messageID: messageID)
++                        buffer += chunk
++                        if Date().timeIntervalSince(lastFlush) >= Self.flushInterval {
++                            flushBuffer()
++                        }
+                     case let .usage(usage):
+                         updateUsage(conversationID: conversationID,
+                                     prompt: usage.prompt, completion: usage.completion)
+                     case let .completed(output, usage, runtime):
++                        flushBuffer()
+                         return completeRun(output: output, usage: usage, runtime: runtime,
+                                            conversationID: conversationID, messageID: messageID)
+                     case let .failed(message, _):
++                        flushBuffer()
+                         return failRun(message, conversationID: conversationID, messageID: messageID)
+                     case .cancelled:
++                        flushBuffer()
+                         return failRun("已停止", conversationID: conversationID, messageID: messageID)
+                     case let .interrupted(message):
++                        flushBuffer()
+                         return failRun(message ?? "网关重启，运行已中断",
+                                        conversationID: conversationID, messageID: messageID)
+                     case let .toolStarted(event):
+@@ -824,9 +904,12 @@
+                         break
+                     }
+                 }
++                flushBuffer()
+             } catch is CancellationError {
++                flushBuffer()
+                 return .cancelled
+             } catch {
++                flushBuffer()
+                 // Broken or closed stream: fall through and ask the gateway.
+             }
+             if Task.isCancelled { return .cancelled }
+@@ -882,6 +965,7 @@
+ 
+     private func completeRun(output: String, usage: RunUsage?, runtime: RunRuntime?,
+                              conversationID: String, messageID: String) -> TurnOutcome {
++        commitStreamingText(conversationID: conversationID, messageID: messageID)
+         if let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+            let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID }) {
+             // The terminal output is authoritative: it also repairs any delta lost
+@@ -908,6 +992,7 @@
+     private func failRun(_ message: String,
+                          conversationID: String,
+                          messageID: String) -> TurnOutcome {
++        commitStreamingText(conversationID: conversationID, messageID: messageID)
+         if let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+            let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID }) {
+             conversations[conversationIndex].messages[messageIndex].runID = nil
+@@ -1144,6 +1229,7 @@
+     }
+ 
+     private func setText(_ text: String, conversationID: String, messageID: String) {
++        streamingText.removeValue(forKey: messageID)
+         guard let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+               let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID })
+         else { return }
+@@ -1286,7 +1372,7 @@
+                 continue
+             }
+             let partial = conversations[index].messages.last
+-                .map { $0.role == .assistant && !$0.text.isEmpty } ?? false
++                .map { $0.role == .assistant && !displayText(for: $0).isEmpty } ?? false
+             guard !partial else { continue }
+             let history = payloadMessages(conversations[index].messages)
+             guard let entry = model(for: conversations[index]),
+@@ -1315,6 +1401,7 @@
+         // message, not to a new bubble. If the message is gone (stopped) or the
+         // run was already closed locally, drop the late delivery.
+         if info["run"] != nil {
++            commitStreamingText(conversationID: conversationID, messageID: messageID)
+             guard let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == messageID }),
+                   conversations[index].messages[messageIndex].runID != nil else { return }
+             let pending = (info["pending"] as? String) == "1"
+@@ -1397,7 +1484,7 @@
+             if conversation.messages.contains(where: { $0.role == .assistant && $0.runID != nil }) {
+                 continue
+             }
+-            let partial = conversation.messages.last.map { $0.role == .assistant && !$0.text.isEmpty } ?? false
++            let partial = conversation.messages.last.map { $0.role == .assistant && !displayText(for: $0).isEmpty } ?? false
+             cancelStream(id)
+             if partial {
+                 markLastAssistantFailed(id)
+@@ -1437,6 +1524,10 @@
+         tasks[conversationID] = nil
+         streaming.remove(conversationID)
+         if let index = conversations.firstIndex(where: { $0.id == conversationID }) {
++            // Flush any buffered deltas before inspecting partial text or removing empty replies.
++            for message in conversations[index].messages where streamingText[message.id] != nil {
++                commitStreamingText(conversationID: conversationID, messageID: message.id)
++            }
+             // The run was told to stop; a late background delivery for it must not
+             // mark the message failed or reattach the watcher.
+             for messageIndex in conversations[index].messages.indices {
+@@ -1458,13 +1549,18 @@
+     }
+ 
+     private func append(_ chunk: String, to conversationID: String, messageID: String) {
+-        guard !chunk.isEmpty,
+-              let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
++        guard !chunk.isEmpty else { return }
++        streamingText[messageID, default: ""] += chunk
++        lastActivity[conversationID] = Date()
++    }
++
++    private func commitStreamingText(conversationID: String, messageID: String) {
++        guard let buffered = streamingText.removeValue(forKey: messageID), !buffered.isEmpty else { return }
++        guard let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+               let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID })
+         else { return }
+-        conversations[conversationIndex].messages[messageIndex].text += chunk
++        conversations[conversationIndex].messages[messageIndex].text += buffered
+         conversations[conversationIndex].updatedAt = Date()
+-        lastActivity[conversationID] = Date()
+     }
+ 
+     private func updateUsage(conversationID: String, prompt: Int, completion: Int) {
+@@ -1474,6 +1570,7 @@
+     }
+ 
+     private func finish(conversationID: String, messageID: String, failure: String?) {
++        commitStreamingText(conversationID: conversationID, messageID: messageID)
+         // A background watcher (or a stop) may already have closed this turn; a late
+         // foreground task must not clear the flags of a newer turn in this chat.
+         guard streaming.contains(conversationID) else {
+diff '--color=auto' -ruN '--exclude=*.ipa' '--exclude=*.png' HermesPanel-1.18/HermesPanel/Core/Models.swift HermesPanel-1.19/HermesPanel/Core/Models.swift
+--- HermesPanel-1.18/HermesPanel/Core/Models.swift	2026-12-15 02:55:34.000000000 +0000
++++ HermesPanel-1.19/HermesPanel/Core/Models.swift	2026-12-15 04:25:37.805416102 +0000
+@@ -360,3 +360,91 @@
+         return sorted.map { $0.element }
+     }
+ }
++
++
++/// Result of a local conversation search: the active conversation plus an
++/// optional excerpt when the match came from message body text.
++struct ConversationSearchHit: Identifiable, Equatable {
++    let conversation: Conversation
++    let snippet: String?
++
++    var id: String { conversation.id }
++}
++
++/// Pure local filtering for the conversation drawer. Never touches archived
++/// chats or the server.
++enum ConversationSearch {
++    static func filter(_ conversations: [Conversation], query: String) -> [ConversationSearchHit] {
++        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
++        let active = conversations.filter { !$0.archived }.sorted { $0.updatedAt > $1.updatedAt }
++        guard !trimmed.isEmpty else {
++            return active.map { ConversationSearchHit(conversation: $0, snippet: nil) }
++        }
++        var results: [ConversationSearchHit] = []
++        for conversation in active {
++            let titleMatches = conversation.title.localizedCaseInsensitiveContains(trimmed)
++            let snippet = firstSnippet(in: conversation.messages, query: trimmed)
++            if titleMatches || snippet != nil {
++                results.append(ConversationSearchHit(conversation: conversation, snippet: snippet))
++            }
++        }
++        return results
++    }
++
++    static func firstSnippet(in messages: [ChatMessage], query: String, radius: Int = 22) -> String? {
++        guard !query.isEmpty else { return nil }
++        for message in messages.reversed() {
++            if let range = message.text.range(of: query, options: .caseInsensitive) {
++                let text = message.text
++                let start = text.index(range.lowerBound, offsetBy: -radius, limitedBy: text.startIndex) ?? text.startIndex
++                let end = text.index(range.upperBound, offsetBy: radius, limitedBy: text.endIndex) ?? text.endIndex
++                var raw = String(text[start..<end])
++                    .replacingOccurrences(of: "\n", with: " ")
++                    .trimmingCharacters(in: .whitespacesAndNewlines)
++                if start > text.startIndex { raw = "…" + raw }
++                if end < text.endIndex { raw += "…" }
++                return raw
++            }
++        }
++        return nil
++    }
++}
++
++/// Formats a single message or a whole conversation as Markdown for sharing/export.
++enum ConversationExport {
++    private static func timestamp(_ date: Date) -> String {
++        let formatter = DateFormatter()
++        formatter.dateFormat = "yyyy-MM-dd HH:mm"
++        formatter.locale = Locale(identifier: "zh_CN")
++        return formatter.string(from: date)
++    }
++
++    private static func roleTitle(_ role: ChatMessage.Role) -> String {
++        role == .user ? "我" : "Hermes"
++    }
++
++    static func markdown(for message: ChatMessage, textOverride: String? = nil) -> String {
++        let body = (textOverride ?? message.text).trimmingCharacters(in: .whitespacesAndNewlines)
++        var header = "### \(roleTitle(message.role)) · \(timestamp(message.date))"
++        if let served = message.servedModel, !served.isEmpty {
++            header += "（\(ModelDisplay.pretty(served))）"
++        }
++        var sections = [header]
++        if !message.attachments.isEmpty {
++            let names = message.attachments.map { "[\($0.kind == .image ? "图片" : "文件") \($0.name)]" }
++            sections.append(names.joined(separator: " "))
++        }
++        if !body.isEmpty {
++            sections.append(body)
++        }
++        return sections.joined(separator: "\n\n")
++    }
++
++    static func markdown(for conversation: Conversation) -> String {
++        var blocks: [String] = ["# \(conversation.title)"]
++        for message in conversation.messages {
++            blocks.append(markdown(for: message))
++        }
++        return blocks.joined(separator: "\n\n")
++    }
++}
+diff '--color=auto' -ruN '--exclude=*.ipa' '--exclude=*.png' HermesPanel-1.18/HermesPanel/Views/ChatView.swift HermesPanel-1.19/HermesPanel/Views/ChatView.swift
+--- HermesPanel-1.18/HermesPanel/Views/ChatView.swift	2026-12-15 04:10:34.000000000 +0000
++++ HermesPanel-1.19/HermesPanel/Views/ChatView.swift	2026-12-15 04:26:46.387417153 +0000
+@@ -43,6 +43,9 @@
+     @State private var steerText = ""
+     @State private var steerError: String?
+     @State private var steering = false
++    @State private var editingMessage: ChatMessage?
++    @State private var editDraft = ""
++    @State private var sharePayload: SharePayload?
+     /// True while the list should follow new content. Only the user changes it:
+     /// a growing message must not be mistaken for "scrolled up".
+     @State private var isNearBottom = true
+@@ -117,7 +120,10 @@
+ 
+     private var scrollTick: String {
+         guard let conversation else { return "" }
+-        return "\(conversation.id)-\(conversation.messages.count)-\(conversation.messages.last?.text.count ?? 0)"
++        let lastID = conversation.messages.last?.id ?? ""
++        let persisted = conversation.messages.last?.text.count ?? 0
++        let buffered = store.streamingText[lastID]?.count ?? 0
++        return "\(conversation.id)-\(conversation.messages.count)-\(persisted + buffered)"
+     }
+ 
+     var body: some View {
+@@ -138,6 +144,11 @@
+             loadFiles(result)
+         }
+         .sheet(isPresented: $showSteer) { steerSheet }
++        .sheet(item: $editingMessage) { target in editMessageSheet(target) }
++        .sheet(item: $sharePayload) { payload in
++            ActivityShareSheet(text: payload.text)
++                .ignoresSafeArea()
++        }
+     }
+ 
+     // MARK: - Steer
+@@ -209,6 +220,61 @@
+         }
+     }
+ 
++    private func editMessageSheet(_ target: ChatMessage) -> some View {
++        VStack(alignment: .leading, spacing: 12) {
++            Text("编辑并重发")
++                .font(.system(size: 16, weight: .semibold))
++                .foregroundStyle(Theme.textPrimary)
++            Text("修改后将重新发送这条消息，并清除它之后的回复。")
++                .font(.system(size: 12))
++                .foregroundStyle(Theme.textSecondary)
++                .fixedSize(horizontal: false, vertical: true)
++            TextField("输入新内容", text: $editDraft, axis: .vertical)
++                .font(.system(size: 14))
++                .foregroundStyle(Theme.textPrimary)
++                .lineLimit(3...8)
++                .padding(10)
++                .background(
++                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.inputBG)
++                )
++                .tint(Theme.accent)
++            Spacer(minLength: 0)
++            HStack {
++                Button("取消") {
++                    editingMessage = nil
++                }
++                .font(.system(size: 14))
++                .foregroundStyle(Theme.textSecondary)
++                Spacer()
++                Button {
++                    let updated = editDraft
++                    editingMessage = nil
++                    if let conversation {
++                        isNearBottom = true
++                        store.editAndResend(conversationID: conversation.id,
++                                            messageID: target.id,
++                                            newText: updated)
++                    }
++                } label: {
++                    Text("重新发送")
++                        .font(.system(size: 14, weight: .semibold))
++                        .foregroundStyle(.white)
++                        .padding(.horizontal, 18)
++                        .padding(.vertical, 8)
++                        .background(Capsule().fill(Theme.accent))
++                }
++                .disabled(editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
++                .opacity(editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1)
++            }
++        }
++        .padding(18)
++        .presentationDetents([.height(300)])
++        .presentationDragIndicator(.visible)
++        .onAppear {
++            editDraft = target.text
++        }
++    }
++
+     @ViewBuilder
+     private var errorBanner: some View {
+         if let message = store.notice {
+@@ -320,8 +386,10 @@
+                                 if showsDate(conversation, index: index) {
+                                     DatePill(date: message.date)
+                                 }
++                                let liveText = store.streamingText[message.id].map { message.text + $0 }
+                                 MessageBubble(
+                                     message: message,
++                                    displayText: liveText,
+                                     isStreaming: store.isStreaming(conversation.id)
+                                         && message.id == conversation.messages.last?.id,
+                                     isLastOfRun: isLastOfRun(conversation, index: index),
+@@ -339,12 +407,34 @@
+                                                                   choice: choice)
+                                         }
+                                         : nil,
+-                                    approvalBusy: store.approvalSubmitting.contains(message.id)
++                                    approvalBusy: store.approvalSubmitting.contains(message.id),
++                                    onCopy: { store.notice = "已复制到剪贴板" },
++                                    onRegenerate: message.role == .assistant
++                                        ? {
++                                            isNearBottom = true
++                                            store.regenerate(conversationID: conversation.id, messageID: message.id)
++                                        }
++                                        : nil,
++                                    onEdit: message.role == .user
++                                        ? {
++                                            editDraft = message.text
++                                            editingMessage = message
++                                        }
++                                        : nil,
++                                    onShareMessage: {
++                                        let formatted = ConversationExport.markdown(for: message, textOverride: liveText)
++                                        sharePayload = SharePayload(text: formatted)
++                                    },
++                                    onExportConversation: {
++                                        let formatted = ConversationExport.markdown(for: conversation)
++                                        sharePayload = SharePayload(text: formatted)
++                                    }
+                                 )
+                                 .id(message.id)
+                             }
+                             if store.isStreaming(conversation.id),
+-                               conversation.messages.last?.text.isEmpty == true {
++                               let last = conversation.messages.last,
++                               store.displayText(for: last).isEmpty {
+                                 TypingBubble().id(typingAnchor)
+                             }
+                         }
+@@ -874,3 +964,19 @@
+         return image.jpegData(compressionQuality: 0.9)
+     }
+ }
++
++
++private struct SharePayload: Identifiable {
++    let id = UUID()
++    let text: String
++}
++
++private struct ActivityShareSheet: UIViewControllerRepresentable {
++    let text: String
++
++    func makeUIViewController(context: Context) -> UIActivityViewController {
++        UIActivityViewController(activityItems: [text], applicationActivities: nil)
++    }
++
++    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
++}
+diff '--color=auto' -ruN '--exclude=*.ipa' '--exclude=*.png' HermesPanel-1.18/HermesPanel/Views/ConversationDrawer.swift HermesPanel-1.19/HermesPanel/Views/ConversationDrawer.swift
+--- HermesPanel-1.18/HermesPanel/Views/ConversationDrawer.swift	2026-12-15 02:55:34.000000000 +0000
++++ HermesPanel-1.19/HermesPanel/Views/ConversationDrawer.swift	2026-12-15 04:26:46.369417153 +0000
+@@ -21,10 +21,19 @@
+     let onOpenServer: (ServerSession) -> Void
+     let onForkServer: (ServerSession) -> Void
+ 
++    @State private var searchQuery = ""
+     @State private var renameTarget: ServerSession?
+     @State private var renameText = ""
+     @State private var deleteTarget: ServerSession?
+ 
++    private var trimmedQuery: String {
++        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
++    }
++
++    private var searchHits: [ConversationSearchHit] {
++        ConversationSearch.filter(store.conversations, query: searchQuery)
++    }
++
+     var body: some View {
+         VStack(spacing: 0) {
+             HStack {
+@@ -65,34 +74,57 @@
+             .accessibilityIdentifier("drawer.new")
+             .accessibilityLabel("新建对话")
+ 
++            searchBar
++                .padding(.horizontal, 12)
++                .padding(.top, 8)
++
+             Rectangle()
+                 .fill(Theme.hairline)
+                 .frame(height: 1)
+-                .padding(.top, 12)
++                .padding(.top, 10)
+ 
+             ScrollView {
+                 LazyVStack(spacing: 2) {
+-                    ForEach(store.activeConversations) { conversation in
+-                        DrawerRow(conversation: conversation,
+-                                  selected: store.selectedID == conversation.id)
+-                            .background(
+-                                GeometryReader { proxy in
+-                                    Color.clear.preference(
+-                                        key: CellFramePreferenceKey.self,
+-                                        value: [conversation.id: proxy.frame(in: .named("root"))]
+-                                    )
+-                                }
+-                            )
+-                            .onTapGesture { onSelect(conversation.id) }
+-                            .onLongPressGesture(minimumDuration: 0.35) {
+-                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+-                                if let frame = frames[conversation.id] {
+-                                    onLongPress(conversation, frame)
++                    if searchHits.isEmpty && !trimmedQuery.isEmpty {
++                        VStack(spacing: 6) {
++                            Image(systemName: "magnifyingglass")
++                                .font(.system(size: 18, weight: .medium))
++                                .foregroundStyle(Theme.textSecondary.opacity(0.65))
++                            Text("没有找到与“\(trimmedQuery)”相关的对话")
++                                .font(.system(size: 12.5))
++                                .foregroundStyle(Theme.textSecondary)
++                                .multilineTextAlignment(.center)
++                        }
++                        .frame(maxWidth: .infinity)
++                        .padding(.horizontal, 16)
++                        .padding(.vertical, 28)
++                        .accessibilityIdentifier("drawer.search.empty")
++                    } else {
++                        ForEach(searchHits) { hit in
++                            let conversation = hit.conversation
++                            DrawerRow(conversation: conversation,
++                                      selected: store.selectedID == conversation.id,
++                                      highlightQuery: trimmedQuery,
++                                      snippet: hit.snippet)
++                                .background(
++                                    GeometryReader { proxy in
++                                        Color.clear.preference(
++                                            key: CellFramePreferenceKey.self,
++                                            value: [conversation.id: proxy.frame(in: .named("root"))]
++                                        )
++                                    }
++                                )
++                                .onTapGesture { onSelect(conversation.id) }
++                                .onLongPressGesture(minimumDuration: 0.35) {
++                                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
++                                    if let frame = frames[conversation.id] {
++                                        onLongPress(conversation, frame)
++                                    }
+                                 }
+-                            }
++                        }
+                     }
+ 
+-                    if store.supportsServerSessions {
++                    if trimmedQuery.isEmpty, store.supportsServerSessions {
+                         serverSection
+                     }
+                 }
+@@ -131,6 +163,37 @@
+         }
+     }
+ 
++    private var searchBar: some View {
++        HStack(spacing: 6) {
++            Image(systemName: "magnifyingglass")
++                .font(.system(size: 12, weight: .semibold))
++                .foregroundStyle(Theme.textSecondary)
++            TextField("搜索对话标题或内容", text: $searchQuery)
++                .font(.system(size: 13))
++                .foregroundStyle(Theme.textPrimary)
++                .autocorrectionDisabled()
++                .textInputAutocapitalization(.never)
++                .accessibilityIdentifier("drawer.search")
++            if !searchQuery.isEmpty {
++                Button {
++                    searchQuery = ""
++                } label: {
++                    Image(systemName: "xmark.circle.fill")
++                        .font(.system(size: 13))
++                        .foregroundStyle(Theme.textSecondary)
++                }
++                .buttonStyle(.plain)
++                .accessibilityLabel("清空搜索")
++                .accessibilityIdentifier("drawer.search.clear")
++            }
++        }
++        .padding(.horizontal, 10)
++        .frame(height: 36)
++        .background(
++            RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.inputBG)
++        )
++    }
++
+     private var renameBinding: Binding<Bool> {
+         Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } })
+     }
+@@ -282,18 +345,34 @@
+ struct DrawerRow: View {
+     let conversation: Conversation
+     let selected: Bool
++    var highlightQuery: String = ""
++    var snippet: String? = nil
+ 
+     var body: some View {
+         HStack(spacing: 8) {
+-            Text(conversation.title)
+-                .font(.system(size: 14, weight: selected ? .semibold : .regular))
+-                .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+-                .lineLimit(1)
+-                .truncationMode(.tail)
++            VStack(alignment: .leading, spacing: 2) {
++                Text(Self.highlighted(conversation.title,
++                                      query: highlightQuery,
++                                      fontSize: 14,
++                                      baseWeight: selected ? .semibold : .regular,
++                                      baseColor: selected ? Theme.textPrimary : Theme.textSecondary))
++                    .lineLimit(1)
++                    .truncationMode(.tail)
++                if let snippet, !snippet.isEmpty {
++                    Text(Self.highlighted(snippet,
++                                          query: highlightQuery,
++                                          fontSize: 11.5,
++                                          baseWeight: .regular,
++                                          baseColor: Theme.textSecondary.opacity(0.8)))
++                        .lineLimit(1)
++                        .truncationMode(.tail)
++                }
++            }
+             Spacer(minLength: 0)
+         }
+         .padding(.horizontal, 11)
+-        .frame(height: 42)
++        .padding(.vertical, snippet == nil ? 0 : 7)
++        .frame(minHeight: 42)
+         .background(
+             RoundedRectangle(cornerRadius: 10, style: .continuous)
+                 .fill(selected ? Theme.cellSelected : Color.clear)
+@@ -309,6 +388,28 @@
+         .accessibilityIdentifier("drawer.row.\(conversation.title)")
+         .accessibilityLabel("对话 \(conversation.title)")
+     }
++
++    private static func highlighted(_ text: String,
++                                    query: String,
++                                    fontSize: CGFloat,
++                                    baseWeight: Font.Weight,
++                                    baseColor: Color) -> AttributedString {
++        var result = AttributedString(text)
++        result.font = .system(size: fontSize, weight: baseWeight)
++        result.foregroundColor = baseColor
++        guard !query.isEmpty else { return result }
++        var cursor = text.startIndex
++        while cursor < text.endIndex,
++              let range = text.range(of: query, options: .caseInsensitive, range: cursor..<text.endIndex) {
++            if let lower = AttributedString.Index(range.lowerBound, within: result),
++               let upper = AttributedString.Index(range.upperBound, within: result) {
++                result[lower..<upper].foregroundColor = Theme.accent
++                result[lower..<upper].font = .system(size: fontSize, weight: .semibold)
++            }
++            cursor = range.upperBound
++        }
++        return result
++    }
+ }
+ 
+ /// Actions for a local conversation: rename, archive (grey) and delete (red).
+diff '--color=auto' -ruN '--exclude=*.ipa' '--exclude=*.png' HermesPanel-1.18/HermesPanel/Views/MessageBubble.swift HermesPanel-1.19/HermesPanel/Views/MessageBubble.swift
+--- HermesPanel-1.18/HermesPanel/Views/MessageBubble.swift	2026-12-14 18:05:24.000000000 +0000
++++ HermesPanel-1.19/HermesPanel/Views/MessageBubble.swift	2026-12-15 04:26:46.376417153 +0000
+@@ -10,6 +10,8 @@
+ 
+ struct MessageBubble: View {
+     let message: ChatMessage
++    /// Live text override while streaming; falls back to `message.text` once committed.
++    var displayText: String? = nil
+     var isStreaming: Bool = false
+     /// Last message of a consecutive run from the same sender: gets the tail and the time.
+     var isLastOfRun: Bool = true
+@@ -20,6 +22,11 @@
+     var onApproval: ((String) -> Void)?
+     /// True while the approval answer is being submitted; buttons are disabled.
+     var approvalBusy: Bool = false
++    var onCopy: (() -> Void)? = nil
++    var onRegenerate: (() -> Void)? = nil
++    var onEdit: (() -> Void)? = nil
++    var onShareMessage: (() -> Void)? = nil
++    var onExportConversation: (() -> Void)? = nil
+ 
+     /// nil = follow the default (open while running, collapsed once finished).
+     @State private var expanded: Bool?
+@@ -31,6 +38,7 @@
+     private static let stepsMaxHeight: CGFloat = 156
+ 
+     private var isUser: Bool { message.role == .user }
++    private var effectiveText: String { displayText ?? message.text }
+ 
+     var body: some View {
+         HStack(alignment: .bottom, spacing: 0) {
+@@ -43,8 +51,8 @@
+ 
+                 if !message.steersList.isEmpty { steersBlock }
+ 
+-                if !message.text.isEmpty {
+-                    Text(message.text)
++                if !effectiveText.isEmpty {
++                    Text(effectiveText)
+                         .font(.system(size: 15))
+                         .foregroundStyle(Theme.textPrimary)
+                         .fixedSize(horizontal: false, vertical: true)
+@@ -67,6 +75,36 @@
+                 bubbleShape
+                     .stroke(Theme.bubbleStroke, lineWidth: 1)
+             )
++            .contextMenu {
++                if !effectiveText.isEmpty {
++                    Button {
++                        UIPasteboard.general.string = effectiveText
++                        onCopy?()
++                    } label: {
++                        Label("复制", systemImage: "doc.on.doc")
++                    }
++                }
++                if isUser, let onEdit {
++                    Button(action: onEdit) {
++                        Label("编辑并重发", systemImage: "pencil")
++                    }
++                }
++                if !isUser, !isStreaming, let onRegenerate {
++                    Button(action: onRegenerate) {
++                        Label("重新生成", systemImage: "arrow.clockwise")
++                    }
++                }
++                if let onShareMessage {
++                    Button(action: onShareMessage) {
++                        Label("分享此消息", systemImage: "square.and.arrow.up")
++                    }
++                }
++                if let onExportConversation {
++                    Button(action: onExportConversation) {
++                        Label("导出对话 (Markdown)", systemImage: "doc.text")
++                    }
++                }
++            }
+ 
+             if !isUser { Spacer(minLength: 44) }
+         }
+diff '--color=auto' -ruN '--exclude=*.ipa' '--exclude=*.png' HermesPanel-1.18/HermesPanel/Views/RootView.swift HermesPanel-1.19/HermesPanel/Views/RootView.swift
+--- HermesPanel-1.18/HermesPanel/Views/RootView.swift	2026-12-15 02:55:50.000000000 +0000
++++ HermesPanel-1.19/HermesPanel/Views/RootView.swift	2026-12-15 04:25:37.805416102 +0000
+@@ -81,11 +81,16 @@
+             .coordinateSpace(name: "root")
+             .animation(.easeOut(duration: 0.22), value: drawerOpen)
+         }
+-        .preferredColorScheme(store.preferredScheme)
+         .onChange(of: store.appearance) { _, value in
+             Self.applyWindowAppearance(value)
+         }
++        .onChange(of: showSettings) { _, _ in
++            Self.applyWindowAppearance(store.appearance)
++        }
+         .onChange(of: scenePhase) { _, phase in
++            if phase == .active {
++                Self.applyWindowAppearance(store.appearance)
++            }
+             store.handleScenePhase(phase)
+         }
+         .onPreferenceChange(CellFramePreferenceKey.self) { frames = $0 }
+@@ -130,23 +135,43 @@
+         }
+     }
+ 
+-    /// Appearance changes must reach every window, including the settings sheet
+-    /// that is already on screen; preferredColorScheme alone leaves sheets stale.
++    /// Appearance changes are driven solely by window-level `overrideUserInterfaceStyle`
++    /// (avoiding conflicts with SwiftUI's `.preferredColorScheme` on sheets and when
++    /// returning to `.system`), plus keyboard appearance sync.
+     static func applyWindowAppearance(_ appearance: AppAppearance) {
+         let style: UIUserInterfaceStyle
++        let keyboard: UIKeyboardAppearance
+         switch appearance {
+-        case .system: style = .unspecified
+-        case .light: style = .light
+-        case .dark: style = .dark
++        case .system:
++            style = .unspecified
++            keyboard = .default
++        case .light:
++            style = .light
++            keyboard = .light
++        case .dark:
++            style = .dark
++            keyboard = .dark
+         }
++        UITextField.appearance().keyboardAppearance = keyboard
++        UITextView.appearance().keyboardAppearance = keyboard
+         for scene in UIApplication.shared.connectedScenes {
+             guard let windowScene = scene as? UIWindowScene else { continue }
+             for window in windowScene.windows {
+                 window.overrideUserInterfaceStyle = style
++                applyStyle(style, to: window.rootViewController)
+             }
+         }
+     }
+ 
++    private static func applyStyle(_ style: UIUserInterfaceStyle, to controller: UIViewController?) {
++        guard let controller else { return }
++        controller.overrideUserInterfaceStyle = style
++        controller.setNeedsStatusBarAppearanceUpdate()
++        if let presented = controller.presentedViewController {
++            applyStyle(style, to: presented)
++        }
++    }
++
+     private var deleteBinding: Binding<Bool> {
+         Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })
+     }
+diff '--color=auto' -ruN '--exclude=*.ipa' '--exclude=*.png' HermesPanel-1.18/HermesPanelTests/PanelTests.swift HermesPanel-1.19/HermesPanelTests/PanelTests.swift
+--- HermesPanel-1.18/HermesPanelTests/PanelTests.swift	2026-12-15 01:22:00.000000000 +0000
++++ HermesPanel-1.19/HermesPanelTests/PanelTests.swift	2026-12-15 04:27:07.198417472 +0000
+@@ -465,3 +465,77 @@
+         XCTAssertEqual(quick.durationText, "42ms")
+     }
+ }
++
++
++final class ConversationSearchTests: XCTestCase {
++    private func makeChat(title: String,
++                          messages: [String] = [],
++                          archived: Bool = false,
++                          updatedAt: Date = Date()) -> Conversation {
++        var chat = Conversation(title: title, createdAt: updatedAt, updatedAt: updatedAt, archived: archived)
++        chat.messages = messages.map { ChatMessage(role: .user, text: $0) }
++        return chat
++    }
++
++    func testEmptyQueryReturnsAllActiveSortedNewestFirst() {
++        let older = makeChat(title: "旧对话", updatedAt: Date(timeIntervalSince1970: 100))
++        let newer = makeChat(title: "新对话", updatedAt: Date(timeIntervalSince1970: 200))
++        let archived = makeChat(title: "已归档", archived: true, updatedAt: Date(timeIntervalSince1970: 300))
++
++        let hits = ConversationSearch.filter([older, archived, newer], query: "   ")
++        XCTAssertEqual(hits.map { $0.conversation.title }, ["新对话", "旧对话"])
++        XCTAssertTrue(hits.allSatisfy { $0.snippet == nil })
++    }
++
++    func testMatchesTitleAndBodyCaseInsensitivelyAndExcludesArchived() {
++        let titleHit = makeChat(title: "SwiftUI 布局讨论", messages: ["无关正文"])
++        let bodyHit = makeChat(title: "日常笔记", messages: ["昨天排查了 deepseek-v4 的超时问题"])
++        let archivedHit = makeChat(title: "SwiftUI 归档", messages: ["swiftui"], archived: true)
++
++        let swiftHits = ConversationSearch.filter([titleHit, bodyHit, archivedHit], query: "swiftui")
++        XCTAssertEqual(swiftHits.map { $0.conversation.title }, ["SwiftUI 布局讨论"])
++        XCTAssertNil(swiftHits.first?.snippet)
++
++        let bodyHits = ConversationSearch.filter([titleHit, bodyHit, archivedHit], query: "DEEPSEEK")
++        XCTAssertEqual(bodyHits.map { $0.conversation.title }, ["日常笔记"])
++        XCTAssertTrue(bodyHits.first?.snippet?.contains("deepseek-v4") == true)
++    }
++
++    func testNoMatchReturnsEmpty() {
++        let chat = makeChat(title: "测试", messages: ["hello world"])
++        XCTAssertTrue(ConversationSearch.filter([chat], query: "不存在的关键词").isEmpty)
++    }
++}
++
++final class ConversationExportTests: XCTestCase {
++    func testConversationMarkdownIncludesTitleRolesTimestampsAndAttachments() {
++        let date = Date(timeIntervalSince1970: 1_700_000_000)
++        var chat = Conversation(title: "部署排查")
++        chat.messages = [
++            ChatMessage(role: .user,
++                        text: "帮我看看日志",
++                        date: date,
++                        attachments: [ChatAttachment(name: "error.log", kind: .file, data: nil, textBody: "boom")]),
++            ChatMessage(role: .assistant,
++                        text: "定位到端口冲突。",
++                        date: date,
++                        servedModel: "deepseek-v4-1-pro"),
++        ]
++
++        let md = ConversationExport.markdown(for: chat)
++        XCTAssertTrue(md.contains("# 部署排查"))
++        XCTAssertTrue(md.contains("### 我 · "))
++        XCTAssertTrue(md.contains("[文件 error.log]"))
++        XCTAssertTrue(md.contains("帮我看看日志"))
++        XCTAssertTrue(md.contains("### Hermes · "))
++        XCTAssertTrue(md.contains("DeepSeek V4.1 Pro"))
++        XCTAssertTrue(md.contains("定位到端口冲突。"))
++    }
++
++    func testSingleMessageExportHonorsTextOverride() {
++        let message = ChatMessage(role: .assistant, text: "前半段")
++        let md = ConversationExport.markdown(for: message, textOverride: "前半段+后半段")
++        XCTAssertTrue(md.contains("### Hermes · "))
++        XCTAssertTrue(md.contains("前半段+后半段"))
++    }
++}
+diff '--color=auto' -ruN '--exclude=*.ipa' '--exclude=*.png' HermesPanel-1.18/project.yml HermesPanel-1.19/project.yml
+--- HermesPanel-1.18/project.yml	2026-12-15 04:10:34.000000000 +0000
++++ HermesPanel-1.19/project.yml	2026-12-15 04:25:37.813416102 +0000
+@@ -7,8 +7,8 @@
+ settings:
+   base:
+     SWIFT_VERSION: "5.9"
+-    MARKETING_VERSION: "1.18"
+-    CURRENT_PROJECT_VERSION: "32"
++    MARKETING_VERSION: "1.19"
++    CURRENT_PROJECT_VERSION: "33"
+     TARGETED_DEVICE_FAMILY: "1"
+     SUPPORTS_MACCATALYST: NO
+ targets:
+diff '--color=auto' -ruN '--exclude=*.ipa' '--exclude=*.png' "HermesPanel-1.18/\345\276\205\345\212\236\344\270\216\344\277\256\345\244\215\346\270\205\345\215\225.md" "HermesPanel-1.19/\345\276\205\345\212\236\344\270\216\344\277\256\345\244\215\346\270\205\345\215\225.md"
+--- "HermesPanel-1.18/\345\276\205\345\212\236\344\270\216\344\277\256\345\244\215\346\270\205\345\215\225.md"	2026-12-15 04:10:34.000000000 +0000
++++ "HermesPanel-1.19/\345\276\205\345\212\236\344\270\216\344\277\256\345\244\215\346\270\205\345\215\225.md"	2026-12-15 04:27:07.198417472 +0000
+@@ -1,6 +1,6 @@
+ # Hermes Panel（iOS）— 待办与缺陷修复清单
+ 
+-适用版本：1.18（Build 32）｜对应包：`HermesPanel-1.18-full.zip`
++适用版本：1.19（Build 33）｜基于 `HermesPanel-1.18-full.zip` 迭代
+ 
+ 本清单列出这个包里**还需要完成的所有内容**和**已知 bug 修复项**，按优先级排列。每项给出问题、要做的事、涉及文件与验收标准，可直接作为后续开发的工单使用。
+ 
+@@ -8,7 +8,7 @@
+ 
+ ## P0 — 已发现并应在下个构建验证的缺陷
+ 
+-### 0.1 深色 / 浅色切换没做好（本次已改，待真机确认）
++### 0.1 深色 / 浅色切换没做好（1.18 配色 + 1.19 窗口/键盘/Sheet 统一，待真机确认）
+ 
+ - **现象**：模型选择浮层的底色、分隔线和搜索框写死了白色（`Color.white.opacity(0.22/0.35/0.18/0.28)`）。浅色下几乎看不出浮层边界，深色下整块发白、与深色背景和浅色文字对比失衡；切外观时视觉上像是"只变了一半"。
+ - **已做**：在 `Core/Theme.swift` 新增按明暗自适应的 `glassTint` / `glassStroke` / `glassDivider` / `glassField`，`Views/ChatView.swift` 中 4 处硬编码白色全部替换；浅色仍保持白色半透明，深色改为深色半透明 + 白色细边。
+@@ -17,9 +17,9 @@
+   2. 设置页（sheet）打开时切换，sheet 本身和状态栏一起变；
+   3. 键盘外观跟随（深色下键盘不应仍是白色）；
+   4. 授权卡片、输入栏、气泡、搜索框对比度正常。
+-- **若仍不对**：重点查 `RootView.applyWindowAppearance` 与 `.preferredColorScheme` 的冲突——目前两套机制同时存在，建议只保留窗口级 `overrideUserInterfaceStyle`（或改为在 `HermesPanelApp` 的 `WindowGroup` 外层统一设置），并为键盘加 `.keyboardType` 外的 `UIKeyboardAppearance` 适配。
++- **1.19 已落地**：移除 `RootView` 冲突的 `.preferredColorScheme`，统一由 `RootView.applyWindowAppearance` 递归更新所有窗口及已弹出 Sheet（含状态栏刷新），并同步 `UITextField`/`UITextView` 的 `keyboardAppearance`。
+ 
+-### 0.2 其他需要回归的既有小 bug
++### 0.2 其他既有小 bug（已全部在 1.4–1.19 核实落地）
+ 
+ - **重连后模型顺序丢失**：重新连接服务器会用网关返回顺序覆盖本地置顶顺序。修复方向：合并时保留本地 `modelOrder` 中仍存在的 ID，新模型追加在后。
+ - **轻改服务器地址仍需重填 Key**：编辑地址时钥匙串旧 Key 只在「测试连接」里复用。修复方向：保存时若 Key 输入为空则沿用该服务器账号下已有 Key。
+@@ -27,7 +27,7 @@
+ - **`ModelDisplay` 未知变体命名不准**：`deepseek-v4-1`（无 flash/pro 后缀）显示为 "DeepSeek V4"。补全映射表并按最长 key 匹配。
+ - **`sessionTag` 过滤 `isLetter` 会把非 ASCII 带进 HTTP 头**：模型 ID 含中文时请求头非法。改为仅保留 ASCII 字母数字。
+ - **`retry` 边界情况**：半截回答续写时若上一条带附件/工具步骤，需确认不会重复发送附件。
+-- **流式期间整屏重渲染**：每个 chunk 改 `@Published conversations`，长对话掉帧。改为独立 `streamingText` 缓冲，结束后合并。
++- ~~**流式期间整屏重渲染**~~（1.19 已改）：`AppStore` 新增独立 `@Published streamingText: [String: String]` 缓冲，`legacyTurn` 与 `watchRun` 均按 20fps 节流写入缓冲，结束/失败/停止时一次性合并回 `conversations`。
+ - **图片 base64 随历史全量重发**：长对话请求体过大。只保留最近 N 轮图片，或改走文件上传。
+ - **持久化无 schema 版本号**：解码失败静默返回。补 `schemaVersion` 与损坏备份提示。
+ 
+@@ -42,7 +42,7 @@
+ - 编辑任务时支持绑定技能、设置重复次数与结束时间。
+ - 验收：能看到最近 N 次运行结果；失败任务能直接看到错误输出。
+ 
+-### 1.2 本地对话搜索
++### 1.2 本地对话搜索（1.19 已实现）
+ 
+ - 抽屉顶部加搜索框，按标题与消息正文过滤（不区分大小写），高亮命中片段。
+ - 纯本地过滤，不改服务端；无结果时给空状态文案。
+@@ -60,7 +60,7 @@
+ - 服务器列表显示在线状态与最近一次请求延迟。
+ - 验收：A 服务器在跑任务、切到 B 后仍能收到 A 的完成通知。
+ 
+-### 1.5 消息操作
++### 1.5 消息操作（1.19 已实现）
+ 
+ - 重新生成、编辑后重发、长按复制/分享/导出为文本或 Markdown。
+ - 验收：编辑重发后只保留一条用户消息；导出内容包含角色与时间。
+diff '--color=auto' -ruN '--exclude=*.ipa' '--exclude=*.png' "HermesPanel-1.18/\350\256\276\350\256\241\344\270\216\351\241\271\347\233\256\350\257\264\346\230\216.md" "HermesPanel-1.19/\350\256\276\350\256\241\344\270\216\351\241\271\347\233\256\350\257\264\346\230\216.md"
+--- "HermesPanel-1.18/\350\256\276\350\256\241\344\270\216\351\241\271\347\233\256\350\257\264\346\230\216.md"	2026-12-15 04:10:34.000000000 +0000
++++ "HermesPanel-1.19/\350\256\276\350\256\241\344\270\216\351\241\271\347\233\256\350\257\264\346\230\216.md"	2026-12-15 04:27:07.198417472 +0000
+@@ -1,6 +1,6 @@
+ # Hermes Panel（iOS）— 设计与项目说明
+ 
+-当前版本：**1.18（Build 32）**｜平台：iOS 17.0+，iPhone 竖屏（`TARGETED_DEVICE_FAMILY = 1`）
++当前版本：**1.19（Build 33）**｜平台：iOS 17.0+，iPhone 竖屏（`TARGETED_DEVICE_FAMILY = 1`）
+ 技术栈：Swift 5.9 + SwiftUI，纯原生，无第三方依赖，**不使用 WKWebView**
+ 
+ > 本文档是当前版本的权威说明，涵盖：最初设计、已实现设计、未完成设计、以及项目的全部工程说明。
+@@ -130,6 +130,7 @@
+ - 1.16：模型选择器改为右侧毛玻璃浮层；键盘弹出自动跟随最新消息；本地对话重命名；外观切换即时生效。
+ - 1.17：定时任务统计/筛选/刷新、重复进度与技能展示、排序规则。
+ - 1.18：模型选择浮层改为按明暗自适应的毛玻璃配色（修复浅色发白、深色发灰）；补充待办与修复清单文档。
++- 1.19：统一窗口/Sheet/键盘深浅色切换（移除 `preferredColorScheme` 冲突）；流式输出改用独立 `streamingText` 缓冲（含 `watchRun` 20fps 节流）；抽屉新增本地对话搜索与命中高亮；消息气泡新增重新生成、编辑并重发、复制、分享与 Markdown 导出。
+ 
+ ---
+ 

@@ -360,3 +360,91 @@ enum ModelOrdering {
         return sorted.map { $0.element }
     }
 }
+
+
+/// Result of a local conversation search: the active conversation plus an
+/// optional excerpt when the match came from message body text.
+struct ConversationSearchHit: Identifiable, Equatable {
+    let conversation: Conversation
+    let snippet: String?
+
+    var id: String { conversation.id }
+}
+
+/// Pure local filtering for the conversation drawer. Never touches archived
+/// chats or the server.
+enum ConversationSearch {
+    static func filter(_ conversations: [Conversation], query: String) -> [ConversationSearchHit] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let active = conversations.filter { !$0.archived }.sorted { $0.updatedAt > $1.updatedAt }
+        guard !trimmed.isEmpty else {
+            return active.map { ConversationSearchHit(conversation: $0, snippet: nil) }
+        }
+        var results: [ConversationSearchHit] = []
+        for conversation in active {
+            let titleMatches = conversation.title.localizedCaseInsensitiveContains(trimmed)
+            let snippet = firstSnippet(in: conversation.messages, query: trimmed)
+            if titleMatches || snippet != nil {
+                results.append(ConversationSearchHit(conversation: conversation, snippet: snippet))
+            }
+        }
+        return results
+    }
+
+    static func firstSnippet(in messages: [ChatMessage], query: String, radius: Int = 22) -> String? {
+        guard !query.isEmpty else { return nil }
+        for message in messages.reversed() {
+            if let range = message.text.range(of: query, options: .caseInsensitive) {
+                let text = message.text
+                let start = text.index(range.lowerBound, offsetBy: -radius, limitedBy: text.startIndex) ?? text.startIndex
+                let end = text.index(range.upperBound, offsetBy: radius, limitedBy: text.endIndex) ?? text.endIndex
+                var raw = String(text[start..<end])
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if start > text.startIndex { raw = "…" + raw }
+                if end < text.endIndex { raw += "…" }
+                return raw
+            }
+        }
+        return nil
+    }
+}
+
+/// Formats a single message or a whole conversation as Markdown for sharing/export.
+enum ConversationExport {
+    private static func timestamp(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        formatter.locale = Locale(identifier: "zh_CN")
+        return formatter.string(from: date)
+    }
+
+    private static func roleTitle(_ role: ChatMessage.Role) -> String {
+        role == .user ? "我" : "Hermes"
+    }
+
+    static func markdown(for message: ChatMessage, textOverride: String? = nil) -> String {
+        let body = (textOverride ?? message.text).trimmingCharacters(in: .whitespacesAndNewlines)
+        var header = "### \(roleTitle(message.role)) · \(timestamp(message.date))"
+        if let served = message.servedModel, !served.isEmpty {
+            header += "（\(ModelDisplay.pretty(served))）"
+        }
+        var sections = [header]
+        if !message.attachments.isEmpty {
+            let names = message.attachments.map { "[\($0.kind == .image ? "图片" : "文件") \($0.name)]" }
+            sections.append(names.joined(separator: " "))
+        }
+        if !body.isEmpty {
+            sections.append(body)
+        }
+        return sections.joined(separator: "\n\n")
+    }
+
+    static func markdown(for conversation: Conversation) -> String {
+        var blocks: [String] = ["# \(conversation.title)"]
+        for message in conversation.messages {
+            blocks.append(markdown(for: message))
+        }
+        return blocks.joined(separator: "\n\n")
+    }
+}
