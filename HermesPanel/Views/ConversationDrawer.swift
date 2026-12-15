@@ -311,17 +311,18 @@ struct DrawerRow: View {
     }
 }
 
-/// Two actions only, per the approved design: delete (red) and archive (grey).
+/// Actions for a local conversation: rename, archive (grey) and delete (red).
 struct ConversationMenuCard: View {
+    let onRename: () -> Void
     let onDelete: () -> Void
     let onArchive: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
-            row(title: "删除",
-                icon: "trash",
-                color: Theme.danger,
-                action: onDelete)
+            row(title: "重命名",
+                icon: "pencil",
+                color: Theme.textPrimary,
+                action: onRename)
 
             divider
 
@@ -329,6 +330,13 @@ struct ConversationMenuCard: View {
                 icon: "archivebox",
                 color: Theme.textSecondary,
                 action: onArchive)
+
+            divider
+
+            row(title: "删除",
+                icon: "trash",
+                color: Theme.danger,
+                action: onDelete)
         }
         .frame(width: 150)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))

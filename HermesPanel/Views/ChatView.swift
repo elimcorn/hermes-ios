@@ -26,6 +26,8 @@ struct ChatView: View {
     /// Height of the whole screen's safe area, used to size the model picker
     /// instead of a hard-coded 300pt that squeezes small phones.
     let viewportHeight: CGFloat
+    /// Width of the chat viewport; the model picker is ~58% of it, anchored right.
+    var viewportWidth: CGFloat = 390
     /// Hidden on iPad where the conversation list is pinned beside the chat.
     var showsDrawerButton = true
 
@@ -89,23 +91,28 @@ struct ChatView: View {
     }
 
     private var pickerMaxHeight: CGFloat {
-        min(260, max(120, viewportHeight * 0.32))
+        min(240, max(110, viewportHeight * 0.30))
     }
 
-    private let pickerRowHeight: CGFloat = 34
+    /// The picker hugs the right edge and takes roughly 58% of the screen width.
+    private var pickerWidth: CGFloat {
+        max(190, min(300, viewportWidth * 0.58))
+    }
+
+    private let pickerRowHeight: CGFloat = 26
 
     /// Fit the card to the rows it actually has: a greedy ScrollView with only a
     /// max height used to stretch a 2-model list into a ~300 pt empty box.
     private var pickerContentHeight: CGFloat {
-        let rows = filteredModels.isEmpty ? 48 : CGFloat(filteredModels.count) * pickerRowHeight + 6
+        let rows = filteredModels.isEmpty ? 40 : CGFloat(filteredModels.count) * pickerRowHeight + 4
         return min(rows, pickerMaxHeight)
     }
 
     /// Full height of the floating picker, used to lift it above the input bar
     /// without taking any layout space away from the transcript.
     private var pickerTotalHeight: CGFloat {
-        let search: CGFloat = store.models.count > 8 ? 40 : 0
-        return 34 + search + 1 + pickerContentHeight
+        let search: CGFloat = store.models.count > 8 ? 36 : 0
+        return 28 + search + 1 + pickerContentHeight
     }
 
     private var scrollTick: String {
@@ -385,6 +392,22 @@ struct ChatView: View {
                     }
                 }
                 .onAppear { proxy.scrollTo(bottomAnchor, anchor: .bottom) }
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+                    // The keyboard shrinks the viewport: keep the newest message
+                    // visible above the input bar, unless the user is reading history.
+                    guard isNearBottom else { return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            proxy.scrollTo(bottomAnchor, anchor: .bottom)
+                        }
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
+                        guard isNearBottom else { return }
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            proxy.scrollTo(bottomAnchor, anchor: .bottom)
+                        }
+                    }
+                }
                 .overlay(alignment: .bottomTrailing) {
                     if !isNearBottom && !showModelPicker {
                         Button {
@@ -554,10 +577,11 @@ struct ChatView: View {
         .padding(.top, 8)
         .padding(.bottom, 8)
         .background(Theme.barBG)
-        .overlay(alignment: .top) {
+        .overlay(alignment: .topTrailing) {
             if showModelPicker {
                 modelPicker
-                    .padding(.horizontal, 10)
+                    .frame(width: pickerWidth)
+                    .padding(.trailing, 10)
                     .padding(.bottom, 6)
                     .offset(y: -(pickerTotalHeight + 6))
                     .transition(.opacity)
@@ -601,75 +625,75 @@ struct ChatView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Text("选择模型")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(Theme.textSecondary)
                 Spacer(minLength: 0)
                 Button {
                     closeModelPicker()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
+                        .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(Theme.textSecondary)
-                        .frame(width: 26, height: 26)
+                        .frame(width: 22, height: 22)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭模型列表")
             }
-            .padding(.leading, 14)
-            .padding(.trailing, 8)
-            .frame(height: 34)
+            .padding(.leading, 12)
+            .padding(.trailing, 6)
+            .frame(height: 28)
 
             if store.models.count > 8 {
                 searchField
             }
 
-            Rectangle().fill(Theme.hairline).frame(height: 1)
+            Rectangle().fill(Color.white.opacity(0.18)).frame(height: 1)
 
             ScrollView {
                 LazyVStack(spacing: 0) {
                     if filteredModels.isEmpty {
                         Text(store.models.isEmpty ? "还没有可用模型" : "没有匹配的模型")
-                            .font(.system(size: 12))
+                            .font(.system(size: 11))
                             .foregroundStyle(Theme.textSecondary)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 20)
+                            .padding(.vertical, 16)
                     } else {
                         ForEach(filteredModels) { entry in
                             modelRow(entry)
                         }
                     }
                 }
-                .padding(.vertical, 3)
+                .padding(.vertical, 2)
             }
             .frame(height: pickerContentHeight)
         }
-        .frame(maxWidth: 420)
+        // Frosted glass: white at 22% over a thin blur, hairline white edge, soft shadow.
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(.ultraThinMaterial)
-        )
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Theme.card.opacity(0.55))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(Color.white.opacity(0.22))
+                )
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Theme.stroke.opacity(0.10), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(Color.white.opacity(0.35), lineWidth: 1)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .shadow(color: .black.opacity(0.4), radius: 16, y: 6)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .shadow(color: .black.opacity(0.16), radius: 12, y: 4)
         .contentShape(Rectangle())
         .accessibilityIdentifier("model.picker")
     }
 
     private var searchField: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(Theme.textSecondary)
             TextField("搜索模型", text: $modelQuery)
-                .font(.system(size: 12))
+                .font(.system(size: 11))
                 .foregroundStyle(Theme.textPrimary)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
@@ -678,20 +702,23 @@ struct ChatView: View {
                     modelQuery = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 11))
+                        .font(.system(size: 10))
                         .foregroundStyle(Theme.textSecondary)
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 32)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.inputBG))
-        .padding(.horizontal, 10)
-        .padding(.bottom, 8)
+        .padding(.horizontal, 8)
+        .frame(height: 28)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(Color.white.opacity(0.28))
+        )
+        .padding(.horizontal, 8)
+        .padding(.bottom, 6)
     }
 
-    /// One line per model, left-aligned like a normal list, tick on the right.
+    /// One line per model: name, then a small grey provider tag, tick on the right.
     private func modelRow(_ entry: ModelEntry) -> some View {
         Button {
             if let conversation {
@@ -699,33 +726,39 @@ struct ChatView: View {
             }
             closeModelPicker()
         } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: 5) {
                 if store.isUnavailable(entry) {
                     Circle()
                         .fill(Theme.danger)
                         .frame(width: 5, height: 5)
                 }
-                Text(entry.label)
-                    .font(.system(size: 13))
+                Text(entry.displayName)
+                    .font(.system(size: 12))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                Text(entry.provider)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+                    .layoutPriority(1)
                 if entry.reasoning == true {
                     Text("思考")
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(.system(size: 8.5, weight: .medium))
                         .foregroundStyle(Theme.accent)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
                         .background(Capsule().fill(Theme.accent.opacity(0.14)))
+                        .layoutPriority(1)
                 }
-                Spacer(minLength: 8)
+                Spacer(minLength: 4)
                 Image(systemName: "checkmark")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(Theme.accent)
-                    .frame(width: 14)
+                    .frame(width: 12)
                     .opacity(entry.id == activeModel?.id ? 1 : 0)
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 10)
             .frame(height: pickerRowHeight)
             .contentShape(Rectangle())
         }

@@ -262,6 +262,21 @@ final class AppStore: ObservableObject {
         persist()
     }
 
+    /// Local rename. Conversations bound to a server session also push the title
+    /// to the gateway so the next session refresh does not revert it.
+    func rename(_ conversation: Conversation, title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let index = conversations.firstIndex(where: { $0.id == conversation.id }) else { return }
+        conversations[index].title = trimmed
+        conversations[index].titleLocked = true
+        conversations[index].updatedAt = Date()
+        persist()
+        if let sessionID = conversations[index].serverSessionID {
+            Task { await renameServerSession(sessionID: sessionID, title: trimmed) }
+        }
+    }
+
     func archive(_ conversation: Conversation) {
         guard let index = conversations.firstIndex(where: { $0.id == conversation.id }) else { return }
         conversations[index].archived = true
@@ -418,7 +433,7 @@ final class AppStore: ObservableObject {
         lastError = nil
         let userMessage = ChatMessage(role: .user, text: trimmed, attachments: attachments)
         conversations[index].messages.append(userMessage)
-        if conversations[index].title == "新对话", !trimmed.isEmpty {
+        if conversations[index].title == "新对话", conversations[index].titleLocked != true, !trimmed.isEmpty {
             conversations[index].title = String(trimmed.prefix(14))
         }
         conversations[index].updatedAt = Date()

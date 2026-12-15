@@ -204,6 +204,9 @@ struct Conversation: Identifiable, Codable, Hashable {
     /// Set once this conversation is bound to a server session (`/api/sessions`),
     /// so the same history is visible to Telegram, CLI and the desktop app.
     var serverSessionID: String? = nil
+    /// True after the user renamed the conversation, so the first message no
+    /// longer overwrites the chosen title.
+    var titleLocked: Bool? = nil
 
     var usedTokens: Int { promptTokens + completionTokens }
 

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct RootView: View {
     @EnvironmentObject private var store: AppStore
@@ -12,6 +13,8 @@ struct RootView: View {
     @State private var menu: MenuTarget?
     @State private var frames: [String: CGRect] = [:]
     @State private var pendingDelete: Conversation?
+    @State private var renameTarget: Conversation?
+    @State private var renameText = ""
 
     struct MenuTarget: Equatable {
         let conversationID: String
@@ -51,6 +54,7 @@ struct RootView: View {
                         ChatView(drawerOpen: $drawerOpen,
                                  showSettings: $showSettings,
                                  viewportHeight: geo.size.height,
+                                 viewportWidth: geo.size.width,
                                  showsDrawerButton: false)
                     }
 
@@ -61,7 +65,8 @@ struct RootView: View {
                 } else {
                     ChatView(drawerOpen: $drawerOpen,
                              showSettings: $showSettings,
-                             viewportHeight: geo.size.height)
+                             viewportHeight: geo.size.height,
+                             viewportWidth: geo.size.width)
 
                     if drawerOpen {
                         drawerLayer(size: geo.size)
@@ -77,11 +82,15 @@ struct RootView: View {
             .animation(.easeOut(duration: 0.22), value: drawerOpen)
         }
         .preferredColorScheme(store.preferredScheme)
+        .onChange(of: store.appearance) { _, value in
+            Self.applyWindowAppearance(value)
+        }
         .onChange(of: scenePhase) { _, phase in
             store.handleScenePhase(phase)
         }
         .onPreferenceChange(CellFramePreferenceKey.self) { frames = $0 }
         .onAppear {
+            Self.applyWindowAppearance(store.appearance)
             let arguments = ProcessInfo.processInfo.arguments
             if arguments.contains("-uiDemoSettings") { showSettings = true }
             if arguments.contains("-uiDemoDrawer") { drawerOpen = true }
@@ -100,6 +109,16 @@ struct RootView: View {
             SettingsView()
                 .environmentObject(store)
         }
+        .alert("重命名对话", isPresented: renameBinding) {
+            TextField("对话标题", text: $renameText)
+            Button("保存") {
+                guard let target = renameTarget else { return }
+                let title = renameText
+                renameTarget = nil
+                store.rename(target, title: title)
+            }
+            Button("取消", role: .cancel) { renameTarget = nil }
+        }
         .alert("删除这个对话？", isPresented: deleteBinding) {
             Button("删除", role: .destructive) {
                 if let conversation = pendingDelete { store.delete(conversation) }
@@ -111,8 +130,29 @@ struct RootView: View {
         }
     }
 
+    /// Appearance changes must reach every window, including the settings sheet
+    /// that is already on screen; preferredColorScheme alone leaves sheets stale.
+    static func applyWindowAppearance(_ appearance: AppAppearance) {
+        let style: UIUserInterfaceStyle
+        switch appearance {
+        case .system: style = .unspecified
+        case .light: style = .light
+        case .dark: style = .dark
+        }
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                window.overrideUserInterfaceStyle = style
+            }
+        }
+    }
+
     private var deleteBinding: Binding<Bool> {
         Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })
+    }
+
+    private var renameBinding: Binding<Bool> {
+        Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } })
     }
 
     // MARK: - Drawer
@@ -158,7 +198,7 @@ struct RootView: View {
 
     private func menuLayer(menu: MenuTarget, conversation: Conversation, size: CGSize) -> some View {
         let cardWidth: CGFloat = 150
-        let cardHeight: CGFloat = 92
+        let cardHeight: CGFloat = 136
         let drawerWidth = min(Theme.drawerWidth, size.width * 0.82)
         // Sit beside the drawer when there is room, otherwise overlap the list so
         // the card is never clipped by the screen edge.
@@ -174,6 +214,11 @@ struct RootView: View {
                 .onTapGesture { self.menu = nil }
 
             ConversationMenuCard(
+                onRename: {
+                    renameTarget = conversation
+                    renameText = conversation.title
+                    self.menu = nil
+                },
                 onDelete: {
                     pendingDelete = conversation
                     self.menu = nil
