@@ -36,6 +36,10 @@ struct RootView: View {
                                                Keyboard.dismiss()
                                                store.select(id)
                                            },
+                                           onSelectSearchHit: { hit in
+                                               Keyboard.dismiss()
+                                               store.openSearchHit(hit)
+                                           },
                                            onNew: {
                                                Keyboard.dismiss()
                                                store.startNewConversation()
@@ -202,6 +206,11 @@ struct RootView: View {
                                    store.select(id)
                                    drawerOpen = false
                                },
+                               onSelectSearchHit: { hit in
+                                   Keyboard.dismiss()
+                                   store.openSearchHit(hit)
+                                   drawerOpen = false
+                               },
                                onNew: {
                                    Keyboard.dismiss()
                                    store.startNewConversation()
@@ -228,7 +237,7 @@ struct RootView: View {
 
     private func menuLayer(menu: MenuTarget, conversation: Conversation, size: CGSize) -> some View {
         let cardWidth: CGFloat = 150
-        let cardHeight: CGFloat = 136
+        let cardHeight: CGFloat = 180
         let drawerWidth = min(Theme.drawerWidth, size.width * 0.82)
         // Sit beside the drawer when there is room, otherwise overlap the list so
         // the card is never clipped by the screen edge.
@@ -244,6 +253,11 @@ struct RootView: View {
                 .onTapGesture { self.menu = nil }
 
             ConversationMenuCard(
+                isPinned: conversation.isPinned,
+                onTogglePin: {
+                    store.togglePin(conversation)
+                    self.menu = nil
+                },
                 onRename: {
                     renameTarget = conversation
                     renameText = conversation.title

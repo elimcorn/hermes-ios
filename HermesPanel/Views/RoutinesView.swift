@@ -12,6 +12,7 @@ struct JobDraft: Identifiable {
     var skills: [String]
     var repeatTimesText: String
     var timezone: String
+    var endAtDate: Date?
 
     init(job: CronJob?) {
         if let job {
@@ -24,6 +25,7 @@ struct JobDraft: Identifiable {
             skills = job.skills ?? []
             repeatTimesText = job.repeatRule?.times.map(String.init) ?? ""
             timezone = (job.timezone?.isEmpty == false) ? (job.timezone ?? "Asia/Shanghai") : "Asia/Shanghai"
+            endAtDate = job.endAtDate
         } else {
             id = "new-\(UUID().uuidString)"
             jobID = nil
@@ -34,6 +36,7 @@ struct JobDraft: Identifiable {
             skills = []
             repeatTimesText = ""
             timezone = "Asia/Shanghai"
+            endAtDate = nil
         }
     }
 }
@@ -418,6 +421,8 @@ struct JobEditorView: View {
     @State private var selectedSkills: Set<String>
     @State private var repeatTimesText: String
     @State private var timezone: String
+    @State private var hasEndAt: Bool
+    @State private var endAtDate: Date
     @State private var saving = false
     @State private var localError: String?
 
@@ -451,6 +456,8 @@ struct JobEditorView: View {
         _selectedSkills = State(initialValue: Set(draft.skills))
         _repeatTimesText = State(initialValue: draft.repeatTimesText)
         _timezone = State(initialValue: draft.timezone)
+        _hasEndAt = State(initialValue: draft.endAtDate != nil)
+        _endAtDate = State(initialValue: draft.endAtDate ?? Date().addingTimeInterval(7 * 86_400))
     }
 
     private var availableSkillNames: [String] {
@@ -567,6 +574,22 @@ struct JobEditorView: View {
                               text: $repeatTimesText,
                               keyboard: .numberPad)
 
+                    VStack(alignment: .leading, spacing: 8) {
+                        Toggle(isOn: $hasEndAt) {
+                            Text("设置结束时间（可选）")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(Theme.textPrimary)
+                        }
+                        .tint(Theme.accent)
+                        if hasEndAt {
+                            DatePicker("结束时间", selection: $endAtDate, in: Date()..., displayedComponents: [.date, .hourAndMinute])
+                                .font(.system(size: 13))
+                                .foregroundStyle(Theme.textPrimary)
+                        }
+                    }
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
+
                     VStack(alignment: .leading, spacing: 7) {
                         DarkField(title: "时区",
                                   placeholder: "Asia/Shanghai",
@@ -676,6 +699,7 @@ struct JobEditorView: View {
         saving = true
         let orderedSkills = selectedSkills.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         Task {
+            let endAtISO: String? = hasEndAt ? ISO8601DateFormatter().string(from: endAtDate) : nil
             let ok = await store.saveJob(id: draft.jobID,
                                          name: trimmedName,
                                          schedule: trimmedSchedule,
@@ -683,7 +707,8 @@ struct JobEditorView: View {
                                          deliver: deliver,
                                          skills: orderedSkills,
                                          repeatTimes: parsedRepeat.value,
-                                         timezone: timezone)
+                                         timezone: timezone,
+                                         endAt: endAtISO)
             saving = false
             if ok { dismiss() }
         }

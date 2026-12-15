@@ -270,7 +270,11 @@ struct Conversation: Identifiable, Codable, Hashable {
     /// True after the user renamed the conversation, so the first message no
     /// longer overwrites the chosen title.
     var titleLocked: Bool? = nil
+    /// R-06: Pinned conversation flag and stable ordering (smaller = higher).
+    var pinned: Bool? = nil
+    var pinnedOrder: Int? = nil
 
+    var isPinned: Bool { pinned == true }
     var usedTokens: Int { promptTokens + completionTokens }
 
     /// Two-character fallback used by older builds and accessibility labels.
@@ -425,36 +429,94 @@ enum ModelOrdering {
 }
 
 
-/// Result of a local conversation search: the active conversation plus an
-/// optional excerpt when the match came from message body text.
+/// Result of a local conversation search: the conversation plus optional body
+/// excerpt, matched message ID (for R-07 jump-to-message), and server metadata.
 struct ConversationSearchHit: Identifiable, Equatable {
     let conversation: Conversation
     let snippet: String?
+    let messageID: String?
+    let backendID: String?
+    let backendName: String?
 
-    var id: String { conversation.id }
+    init(conversation: Conversation,
+         snippet: String?,
+         messageID: String? = nil,
+         backendID: String? = nil,
+         backendName: String? = nil) {
+        self.conversation = conversation
+        self.snippet = snippet
+        self.messageID = messageID
+        self.backendID = backendID
+        self.backendName = backendName
+    }
+
+    var id: String { "\(backendID ?? ""):\(conversation.id)" }
+    var isArchived: Bool { conversation.archived }
 }
 
-/// Pure local filtering for the conversation drawer. Never touches archived
-/// chats or the server.
+/// Pure local filtering for the conversation drawer (R-07).
 enum ConversationSearch {
-    static func filter(_ conversations: [Conversation], query: String) -> [ConversationSearchHit] {
+    enum Scope: String, CaseIterable, Identifiable {
+        case titleAndBody = "titleAndBody"
+        case title = "title"
+
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .titleAndBody: return "标题+正文"
+            case .title: return "仅标题"
+            }
+        }
+    }
+
+    static func filter(_ conversations: [Conversation],
+                       query: String,
+                       scope: Scope = .titleAndBody,
+                       includeArchived: Bool = false,
+                       backendID: String? = nil,
+                       backendName: String? = nil) -> [ConversationSearchHit] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let active = conversations.filter { !$0.archived }.sorted { $0.updatedAt > $1.updatedAt }
+        let pool = conversations
+            .filter { includeArchived || !$0.archived }
+            .sorted { lhs, rhs in
+                if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+                if lhs.isPinned && rhs.isPinned {
+                    let lo = lhs.pinnedOrder ?? Int.max
+                    let ro = rhs.pinnedOrder ?? Int.max
+                    if lo != ro { return lo < ro }
+                }
+                return lhs.updatedAt > rhs.updatedAt
+            }
         guard !trimmed.isEmpty else {
-            return active.map { ConversationSearchHit(conversation: $0, snippet: nil) }
+            return pool.map {
+                ConversationSearchHit(conversation: $0, snippet: nil, messageID: nil,
+                                      backendID: backendID, backendName: backendName)
+            }
         }
         var results: [ConversationSearchHit] = []
-        for conversation in active {
+        for conversation in pool {
             let titleMatches = conversation.title.localizedCaseInsensitiveContains(trimmed)
-            let snippet = firstSnippet(in: conversation.messages, query: trimmed)
-            if titleMatches || snippet != nil {
-                results.append(ConversationSearchHit(conversation: conversation, snippet: snippet))
+            let bodyMatch: (messageID: String, snippet: String)? = (scope == .titleAndBody)
+                ? firstMatch(in: conversation.messages, query: trimmed)
+                : nil
+            if titleMatches || bodyMatch != nil {
+                results.append(ConversationSearchHit(
+                    conversation: conversation,
+                    snippet: bodyMatch?.snippet,
+                    messageID: bodyMatch?.messageID,
+                    backendID: backendID,
+                    backendName: backendName
+                ))
             }
         }
         return results
     }
 
     static func firstSnippet(in messages: [ChatMessage], query: String, radius: Int = 22) -> String? {
+        firstMatch(in: messages, query: query, radius: radius)?.snippet
+    }
+
+    static func firstMatch(in messages: [ChatMessage], query: String, radius: Int = 22) -> (messageID: String, snippet: String)? {
         guard !query.isEmpty else { return nil }
         for message in messages.reversed() {
             if let range = message.text.range(of: query, options: .caseInsensitive) {
@@ -466,7 +528,7 @@ enum ConversationSearch {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if start > text.startIndex { raw = "…" + raw }
                 if end < text.endIndex { raw += "…" }
-                return raw
+                return (message.id, raw)
             }
         }
         return nil

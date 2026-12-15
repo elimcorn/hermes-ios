@@ -4,10 +4,14 @@ import UIKit
 struct MarkdownMessageView: View {
     let text: String
     let isStreaming: Bool
+    var baseURL: String = ""
+    var authToken: String? = nil
+
     @State private var blocks: [MarkdownBlock] = []
     @State private var lastParse = Date.distantPast
     @State private var pendingText = ""
     @State private var parseTask: Task<Void, Never>?
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(blocks) { block in
@@ -18,6 +22,14 @@ struct MarkdownMessageView: View {
                     }
                 case .code(let language):
                     MarkdownCodeBlock(text: block.text, language: language)
+                case let .image(source, alt):
+                    InlineImageCard(source: source, alt: alt, baseURL: baseURL, authToken: authToken)
+                case let .video(source, title):
+                    InlineVideoCard(source: source, title: title, baseURL: baseURL, authToken: authToken)
+                case let .audio(source, title):
+                    InlineAudioCard(source: source, title: title, baseURL: baseURL, authToken: authToken)
+                case let .mediaPlaceholder(filename, reason):
+                    MediaPlaceholderCard(filename: filename, reason: reason)
                 }
             }
         }
@@ -36,6 +48,7 @@ struct MarkdownMessageView: View {
         }
         .onDisappear { parseTask?.cancel(); parseTask = nil }
     }
+
     @ViewBuilder private func prose(_ line: String) -> some View {
         let heading = line.prefix(while: { $0 == "#" }).count
         if heading > 0, heading <= 6, line.dropFirst(heading).hasPrefix(" ") {
@@ -50,8 +63,11 @@ struct MarkdownMessageView: View {
                 .foregroundStyle(Theme.textSecondary)
                 .padding(.leading, 8)
                 .overlay(alignment: .leading) { Rectangle().fill(Theme.accent).frame(width: 2) }
-        } else { Text(inline(line)).frame(maxWidth: .infinity, alignment: .leading) }
+        } else {
+            Text(inline(line)).frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
+
     private func inline(_ text: String) -> AttributedString {
         (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
     }

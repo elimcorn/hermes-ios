@@ -371,12 +371,23 @@ final class HermesClient {
                   let features = object["features"] as? [String: Any] else {
                 return (GatewayCapabilities(probeError: "网关未提供能力字段，请升级网关"), false)
             }
+            let mediaEndpoint = (object["media_endpoint"] as? String) ?? (features["media_endpoint"] as? String)
+            let inlineMedia = (object["inline_media"] as? [String]) ?? (features["inline_media"] as? [String]) ?? []
+            var mediaMaxBytes: [String: Int64] = [:]
+            if let rawMax = (object["media_max_bytes"] as? [String: Any]) ?? (features["media_max_bytes"] as? [String: Any]) {
+                for (k, v) in rawMax {
+                    if let n = v as? NSNumber { mediaMaxBytes[k] = n.int64Value }
+                }
+            }
             let caps = GatewayCapabilities(
                 sessionResources: (features["session_resources"] as? Bool) == true,
                 jobsRuns: (features["jobs_runs"] as? Bool) == true,
                 skillsWrite: (features["skills_write"] as? Bool) == true,
                 toolsetsWrite: (features["toolsets_write"] as? Bool) == true,
                 runsMultimodal: (features["runs_multimodal"] as? Bool) == true,
+                mediaEndpoint: mediaEndpoint,
+                inlineMedia: inlineMedia,
+                mediaMaxBytes: mediaMaxBytes,
                 version: (object["version"] as? String) ?? (object["gateway_version"] as? String),
                 missingFields: Set(["jobs_runs", "skills_write", "toolsets_write", "runs_multimodal"].filter { !(features[$0] is Bool) })
             )
@@ -432,12 +443,24 @@ final class HermesClient {
         }
         request.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
         request.timeoutInterval = 60
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw HermesError.transport("服务器没有响应") }
-        guard (200...299).contains(http.statusCode) else {
-            throw HermesError.server(status: http.statusCode, message: Self.errorMessage(data))
+        let start = Date()
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                Diagnostics.shared.record(.transport, duration: Date().timeIntervalSince(start))
+                throw HermesError.transport("服务器没有响应")
+            }
+            guard (200...299).contains(http.statusCode) else {
+                Diagnostics.shared.record(.http, status: http.statusCode, duration: Date().timeIntervalSince(start))
+                throw HermesError.server(status: http.statusCode, message: Self.errorMessage(data))
+            }
+            return try decode(RunHandle.self, from: data)
+        } catch let err as HermesError {
+            throw err
+        } catch {
+            Diagnostics.shared.record(.transport, duration: Date().timeIntervalSince(start))
+            throw error
         }
-        return try decode(RunHandle.self, from: data)
     }
 
     func runStatus(base: String, token: String, runID: String) async throws -> RunStatus {
@@ -603,12 +626,24 @@ final class HermesClient {
     private func sessionSend(_ request: URLRequest) async throws -> Data {
         var request = request
         if request.timeoutInterval <= 0 { request.timeoutInterval = 20 }
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw HermesError.transport("服务器没有响应") }
-        guard (200...299).contains(http.statusCode) else {
-            throw HermesError.server(status: http.statusCode, message: Self.errorMessage(data))
+        let start = Date()
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                Diagnostics.shared.record(.transport, duration: Date().timeIntervalSince(start))
+                throw HermesError.transport("服务器没有响应")
+            }
+            guard (200...299).contains(http.statusCode) else {
+                Diagnostics.shared.record(.http, status: http.statusCode, duration: Date().timeIntervalSince(start))
+                throw HermesError.server(status: http.statusCode, message: Self.errorMessage(data))
+            }
+            return data
+        } catch let err as HermesError {
+            throw err
+        } catch {
+            Diagnostics.shared.record(.transport, duration: Date().timeIntervalSince(start))
+            throw error
         }
-        return data
     }
 
     private static func sessionPath(_ sessionID: String) -> String {
@@ -718,7 +753,8 @@ final class HermesClient {
                    prompt: String, deliver: String,
                    skills: [String] = [],
                    repeatTimes: Int? = nil,
-                   timezone: String = "Asia/Shanghai") async throws -> CronJob {
+                   timezone: String = "Asia/Shanghai",
+                   endAt: String? = nil) async throws -> CronJob {
         guard let url = Self.endpointURL(base: base, path: "/api/jobs") else { throw HermesError.badURL }
         var payload: [String: Any] = [
             "name": name,
@@ -732,6 +768,9 @@ final class HermesClient {
         }
         if let repeatTimes, repeatTimes > 0 {
             payload["repeat"] = repeatTimes
+        }
+        if let endAt, !endAt.isEmpty {
+            payload["end_at"] = endAt
         }
         let body = try JSONSerialization.data(withJSONObject: payload)
         let data = try await sessionSend(request(url: url, token: token, method: "POST", body: body))

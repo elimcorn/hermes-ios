@@ -34,6 +34,24 @@ final class AppStore: ObservableObject {
     @Published private(set) var backendHealth: [String: BackendHealth] = [:]
     @Published private(set) var probingBackends = false
 
+    /// R-06: 5-second undo banner after single or batch conversation deletion.
+    struct UndoDeleteBanner: Equatable {
+        let message: String
+        let count: Int
+    }
+    @Published private(set) var undoBanner: UndoDeleteBanner?
+    private var undoBuffer: [Conversation] = []
+    private var undoPreviousSelectedID: String?
+    private var undoClearTask: Task<Void, Never>?
+
+    /// R-07: Message highlight & scroll trigger when jumping from full-text search.
+    @Published var highlightedMessageID: String?
+    @Published private(set) var scrollToMessageNonce: Int = 0
+    private var highlightClearTask: Task<Void, Never>?
+
+    /// R-08: Unsent composer drafts keyed by conversation ID.
+    @Published private(set) var drafts: [String: SavedDraft] = [:]
+
     var preferredScheme: ColorScheme? {
         switch appearance {
         case .system: return nil
@@ -161,16 +179,41 @@ final class AppStore: ObservableObject {
     }
 
     var activeConversations: [Conversation] {
-        conversations.filter { !$0.archived }.sorted { $0.updatedAt > $1.updatedAt }
+        conversations.filter { !$0.archived }.sorted { lhs, rhs in
+            if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+            if lhs.isPinned && rhs.isPinned {
+                let lo = lhs.pinnedOrder ?? Int.max
+                let ro = rhs.pinnedOrder ?? Int.max
+                if lo != ro { return lo < ro }
+            }
+            return lhs.updatedAt > rhs.updatedAt
+        }
+    }
+
+    var pinnedConversations: [Conversation] {
+        activeConversations.filter { $0.isPinned }
+    }
+
+    var unpinnedConversations: [Conversation] {
+        activeConversations.filter { !$0.isPinned }
     }
 
     var archivedConversations: [Conversation] {
         conversations.filter { $0.archived }.sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    /// The model new conversations start with; falls back to the first entry when
-    /// the saved default was deleted.
+    /// Active server Bearer token for authenticated `/v1/media/...` requests (R-04).
+    var activeAuthToken: String? {
+        Keychain.value(account: serverTokenAccount)
+    }
+
+    /// The model new conversations start with: server-level default (R-09) ->
+    /// global default -> first available model.
     var effectiveDefaultModel: ModelEntry? {
+        if let serverModelID = activeBackend?.defaultModelID,
+           let match = models.first(where: { $0.id == serverModelID }) {
+            return match
+        }
         if let id = defaultModelID, let match = models.first(where: { $0.id == id }) {
             return match
         }
@@ -311,17 +354,204 @@ final class AppStore: ObservableObject {
     }
 
     func delete(_ conversation: Conversation) {
-        tasks[conversation.id]?.cancel()
-        tasks[conversation.id] = nil
-        streaming.remove(conversation.id)
-        for message in conversation.messages {
-            streamingText.removeValue(forKey: message.id)
+        batchDelete([conversation.id])
+    }
+
+    /// R-06: Toggle pinned state on a conversation.
+    func togglePin(_ conversation: Conversation) {
+        guard let index = conversations.firstIndex(where: { $0.id == conversation.id }) else { return }
+        if conversations[index].isPinned {
+            conversations[index].pinned = false
+            conversations[index].pinnedOrder = nil
+        } else {
+            let minOrder = conversations.compactMap(\.pinnedOrder).min() ?? 0
+            conversations[index].pinned = true
+            conversations[index].pinnedOrder = minOrder - 1
         }
-        conversations.removeAll { $0.id == conversation.id }
-        if selectedID == conversation.id {
+        persist()
+    }
+
+    /// R-06: Batch archive selected conversations.
+    func batchArchive(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        var syncedSessions: [String] = []
+        for idx in conversations.indices where ids.contains(conversations[idx].id) {
+            conversations[idx].archived = true
+            conversations[idx].pinned = false
+            conversations[idx].pinnedOrder = nil
+            if let sid = conversations[idx].serverSessionID { syncedSessions.append(sid) }
+        }
+        if let sel = selectedID, ids.contains(sel) {
+            selectedID = activeConversations.first?.id
+        }
+        persist()
+        for sid in syncedSessions { syncServerArchive(sessionID: sid, archived: true) }
+    }
+
+    /// R-06: Batch delete with a 5-second undo buffer.
+    func batchDelete(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        let removed = conversations.filter { ids.contains($0.id) }
+        guard !removed.isEmpty else { return }
+        undoPreviousSelectedID = selectedID
+        undoBuffer = removed
+        for conv in removed {
+            tasks[conv.id]?.cancel()
+            tasks[conv.id] = nil
+            streaming.remove(conv.id)
+            for message in conv.messages {
+                streamingText.removeValue(forKey: message.id)
+            }
+        }
+        conversations.removeAll { ids.contains($0.id) }
+        if let sel = selectedID, ids.contains(sel) {
             selectedID = activeConversations.first?.id ?? conversations.first?.id
         }
         persist()
+        undoBanner = UndoDeleteBanner(
+            message: removed.count == 1 ? "已删除「\(removed[0].title)」" : "已删除 \(removed.count) 个对话",
+            count: removed.count
+        )
+        undoClearTask?.cancel()
+        undoClearTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                self?.undoBanner = nil
+                self?.undoBuffer = []
+                self?.undoPreviousSelectedID = nil
+            }
+        }
+    }
+
+    /// R-06: Restore the last deleted conversation(s) within the 5-second window.
+    func undoLastDelete() {
+        guard !undoBuffer.isEmpty else { return }
+        undoClearTask?.cancel()
+        let existingIDs = Set(conversations.map(\.id))
+        let toRestore = undoBuffer.filter { !existingIDs.contains($0.id) }
+        conversations.insert(contentsOf: toRestore, at: 0)
+        if let prev = undoPreviousSelectedID, conversations.contains(where: { $0.id == prev }) {
+            selectedID = prev
+        }
+        undoBuffer = []
+        undoPreviousSelectedID = nil
+        undoBanner = nil
+        persist()
+    }
+
+    func dismissUndoBanner() {
+        undoClearTask?.cancel()
+        undoBuffer = []
+        undoPreviousSelectedID = nil
+        undoBanner = nil
+    }
+
+    // MARK: - R-07 Cross-server full-text search & message jump
+
+    struct ServerSearchGroup: Identifiable, Equatable {
+        let backendID: String
+        let backendName: String
+        let hits: [ConversationSearchHit]
+        var id: String { backendID }
+    }
+
+    func searchAcrossBackends(query: String,
+                              scope: ConversationSearch.Scope,
+                              includeArchived: Bool) -> [ServerSearchGroup] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        var groups: [ServerSearchGroup] = []
+        let orderedBackends: [Backend] = {
+            if backends.isEmpty {
+                return [Backend(id: activeBackendID, name: backendDisplayName(for: activeBackendID), url: serverURL)]
+            }
+            let active = backends.filter { $0.id == activeBackendID }
+            let others = backends.filter { $0.id != activeBackendID }
+            return active + others
+        }()
+
+        for backend in orderedBackends {
+            let convs: [Conversation]
+            if backend.id == activeBackendID {
+                convs = conversations
+            } else if !trimmed.isEmpty, let state = try? Persistence.load(backendID: backend.id) {
+                convs = state.conversations
+            } else {
+                continue
+            }
+            let name = backend.name.isEmpty ? BackendStore.defaultName(for: backend.url) : backend.name
+            let hits = ConversationSearch.filter(convs,
+                                                 query: trimmed,
+                                                 scope: scope,
+                                                 includeArchived: includeArchived,
+                                                 backendID: backend.id,
+                                                 backendName: name)
+            if !hits.isEmpty {
+                groups.append(ServerSearchGroup(backendID: backend.id, backendName: name, hits: hits))
+            }
+        }
+        return groups
+    }
+
+    func openSearchHit(_ hit: ConversationSearchHit) {
+        if let bid = hit.backendID, !bid.isEmpty, bid != activeBackendID {
+            switchBackend(bid)
+        }
+        if let idx = conversations.firstIndex(where: { $0.id == hit.conversation.id }) {
+            selectedID = conversations[idx].id
+        } else {
+            selectedID = hit.conversation.id
+        }
+        if let messageID = hit.messageID, !messageID.isEmpty {
+            highlightedMessageID = messageID
+            scrollToMessageNonce &+= 1
+            highlightClearTask?.cancel()
+            highlightClearTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    if self?.highlightedMessageID == messageID {
+                        self?.highlightedMessageID = nil
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - R-08 Per-conversation drafts
+
+    func draft(for conversationID: String?) -> SavedDraft? {
+        guard let conversationID, !conversationID.isEmpty else { return nil }
+        return drafts[conversationID]
+    }
+
+    func setDraft(text: String, quote: String? = nil, for conversationID: String?) {
+        guard let conversationID, !conversationID.isEmpty else { return }
+        let candidate = SavedDraft(text: text, quote: quote, updatedAt: Date())
+        if candidate.isEmpty {
+            if drafts.removeValue(forKey: conversationID) != nil {
+                persist()
+            }
+        } else {
+            if drafts[conversationID]?.text != candidate.text || drafts[conversationID]?.quote != candidate.quote {
+                drafts[conversationID] = candidate
+                persist()
+            }
+        }
+    }
+
+    func clearDraft(for conversationID: String?) {
+        guard let conversationID, !conversationID.isEmpty else { return }
+        if drafts.removeValue(forKey: conversationID) != nil {
+            persist()
+        }
+    }
+
+    func clearAllDrafts() {
+        guard !drafts.isEmpty else { return }
+        drafts.removeAll()
+        persist()
+        notice = "已清空全部未发送草稿"
     }
 
     /// Local rename. Conversations bound to a server session also push the title
@@ -1468,7 +1698,11 @@ final class AppStore: ObservableObject {
             "message_id": messageID
         ]
         if let runID, !runID.isEmpty { userInfo["run_id"] = runID }
-        LocalNotifications.post(title: title, body: body, identifier: key, userInfo: userInfo)
+        if approval {
+            LocalNotifications.post(title: title, body: body, identifier: key, userInfo: userInfo, bypassCompletionToggle: true)
+        } else {
+            LocalNotifications.postCompletion(conversationID: conversationID, serverName: resolvedName, body: body, userInfo: userInfo)
+        }
     }
 
     /// Routes a tapped local notification to the matching server and conversation,
@@ -2476,7 +2710,21 @@ final class AppStore: ObservableObject {
         jobsLoading = true
         defer { jobsLoading = false }
         do {
+            let previousByID = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0) })
             let loaded = try await client.listJobs(base: serverURL, token: token)
+            if jobsLoaded {
+                let serverName = backendDisplayName(for: activeBackendID)
+                for job in loaded where job.isLastFailure {
+                    let prev = previousByID[job.id]
+                    let newlyFailed = (prev == nil) || (prev?.isLastFailure == false) || (prev?.lastRunAt != job.lastRunAt)
+                    if newlyFailed {
+                        LocalNotifications.postJobFailure(jobID: job.id,
+                                                          jobName: job.title,
+                                                          serverName: serverName,
+                                                          errorText: job.lastError)
+                    }
+                }
+            }
             jobs = CronJob.sortedForList(loaded)
             jobsError = nil
             jobsLoaded = true
@@ -2551,7 +2799,8 @@ final class AppStore: ObservableObject {
                  prompt: String, deliver: String,
                  skills: [String] = [],
                  repeatTimes: Int? = nil,
-                 timezone: String = "Asia/Shanghai") async -> Bool {
+                 timezone: String = "Asia/Shanghai",
+                 endAt: String? = nil) async -> Bool {
         guard !Self.isDemoMode, !serverURL.isEmpty,
               let token = Keychain.value(account: serverTokenAccount) else { return false }
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2581,13 +2830,16 @@ final class AppStore: ObservableObject {
                 if let repeatTimes {
                     fields["repeat"] = repeatTimes
                 }
+                if let endAt, !endAt.isEmpty {
+                    fields["end_at"] = endAt
+                }
                 saved = try await client.updateJob(base: serverURL, token: token, jobID: id, fields: fields)
             } else {
                 saved = try await client.createJob(base: serverURL, token: token,
                                                    name: trimmedName, schedule: trimmedSchedule,
                                                    prompt: prompt, deliver: deliver,
                                                    skills: skills, repeatTimes: repeatTimes,
-                                                   timezone: tz)
+                                                   timezone: tz, endAt: endAt)
             }
             merge(saved)
             jobsError = nil
@@ -2695,7 +2947,17 @@ final class AppStore: ObservableObject {
 
     private func persist() {
         if Self.isDemoMode { return }
-        let state = PersistedState(conversations: conversations,
+        // R-02: Offload raw `data:image/...;base64,...` strings into MediaCache before persisting.
+        let sanitizedConversations: [Conversation] = conversations.map { conv in
+            var copy = conv
+            for idx in copy.messages.indices {
+                if copy.messages[idx].text.contains("data:image/") {
+                    copy.messages[idx].text = MarkdownBlocks.offloadDataURLsForPersistence(copy.messages[idx].text)
+                }
+            }
+            return copy
+        }
+        let state = PersistedState(conversations: sanitizedConversations,
                                    models: models,
                                    serverURL: serverURL,
                                    selectedID: selectedID,
@@ -2703,7 +2965,8 @@ final class AppStore: ObservableObject {
                                    modelHealth: modelHealth,
                                    defaultModelID: defaultModelID,
                                    modelOrder: modelOrder,
-                                   imageTurnBudget: imageTurnBudget)
+                                   imageTurnBudget: imageTurnBudget,
+                                   drafts: drafts.isEmpty ? nil : drafts)
         do {
             try Persistence.save(state, backendID: activeBackendID)
         } catch {
@@ -2744,6 +3007,7 @@ final class AppStore: ObservableObject {
             if let savedBudget = state.imageTurnBudget {
                 imageTurnBudget = min(max(savedBudget, 1), 12)
             }
+            drafts = state.drafts ?? [:]
             hasToken = Keychain.value(account: serverTokenAccount) != nil
             adoptLegacyBackendIfNeeded()
             let pendingItems = Persistence.loadPendingResults(backendID: activeBackendID)
@@ -3015,20 +3279,79 @@ final class AppStore: ObservableObject {
         }
     }
 
-    /// Removes a gateway, its keychain key and its state file. The last backend can't
-    /// be deleted; deleting the active one switches to a neighbour first.
-    func deleteBackend(_ id: String) -> String? {
-        guard backends.count > 1 else { return "至少保留一个服务器" }
-        guard let index = backends.firstIndex(where: { $0.id == id }) else { return nil }
-        if id == activeBackendID {
-            let next = backends[(index + 1) % backends.count].id
-            switchBackend(next)
+    /// R-09: Reorder saved servers and persist immediately.
+    func moveBackends(from source: IndexSet, to destination: Int) {
+        backends.move(fromOffsets: source, toOffset: destination)
+        persistBackends()
+    }
+
+    /// R-09: Set or clear a server-level default model (nil falls back to global default).
+    func setBackendDefaultModel(_ modelID: String?, for backendID: String) {
+        guard let idx = backends.firstIndex(where: { $0.id == backendID }) else { return }
+        backends[idx].defaultModelID = (modelID?.isEmpty == false) ? modelID : nil
+        persistBackends()
+    }
+
+    /// R-09: Export server configurations (including default model & capability flags, no API keys).
+    func exportServerConfigText() -> String? {
+        let portable = backends.map { b in
+            PortableServer(
+                id: b.id,
+                name: b.name,
+                url: b.url,
+                defaultModelID: b.defaultModelID,
+                modelOrder: b.id == activeBackendID ? modelOrder : nil,
+                capabilityOverrides: b.capabilityOverrides
+            )
         }
+        let file = ServerConfigurationFile(schemaVersion: 1, defaultServerID: defaultBackendID, servers: portable)
+        guard let data = try? DataTransfer.encode(file) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    /// R-09: Import server configurations from JSON (merges new servers / updates metadata, never touches keys).
+    func importServerConfigData(_ data: Data) throws -> String {
+        let decoder = JSONDecoder()
+        let config = try decoder.decode(ServerConfigurationFile.self, from: data)
+        try config.validate()
+        var added = 0
+        var updated = 0
+        for item in config.servers {
+            if let idx = backends.firstIndex(where: { $0.id == item.id }) {
+                backends[idx].name = item.name
+                backends[idx].url = item.url
+                backends[idx].defaultModelID = item.defaultModelID
+                backends[idx].capabilityOverrides = item.capabilityOverrides
+                updated += 1
+            } else {
+                backends.append(Backend(id: item.id,
+                                        name: item.name,
+                                        url: item.url,
+                                        defaultModelID: item.defaultModelID,
+                                        capabilityOverrides: item.capabilityOverrides))
+                added += 1
+            }
+        }
+        if let defID = config.defaultServerID, backends.contains(where: { $0.id == defID }) {
+            defaultBackendID = defID
+        }
+        persistBackends()
+        return "已导入服务器配置：新增 \(added) 台、更新 \(updated) 台（不含访问密钥）"
+    }
+
+    /// R-09: Removes a non-active gateway. Deleting the currently active server is blocked;
+    /// callers can choose whether to delete or keep local history.
+    func deleteBackend(_ id: String, deleteLocalHistory: Bool = true) -> String? {
+        guard backends.count > 1 else { return "至少保留一个服务器" }
+        guard id != activeBackendID else { return "无法删除当前正在使用的服务器，请先切换到其他服务器" }
+        guard backends.contains(where: { $0.id == id }) else { return nil }
         backends.removeAll { $0.id == id }
         if defaultBackendID == id { defaultBackendID = nil }
         persistBackends()
         Keychain.delete(account: BackendStore.tokenAccount(for: id))
-        Persistence.remove(backendID: id)
+        if deleteLocalHistory {
+            Persistence.remove(backendID: id)
+        }
         return nil
     }
 }

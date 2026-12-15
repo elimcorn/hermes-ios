@@ -1,10 +1,11 @@
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import UserNotifications
 
-/// Settings has the two blocks the design asks for: model management (list with a
-/// red delete per row, then one blue add button) and the archive entry. Appearance
-/// and the server address stay available underneath.
+/// Settings screen: unified `.font(.body)` typography (R-01), storage & media cache
+/// management (R-05), draft clearing (R-08), notification & quiet-hours controls (R-10),
+/// diagnostics, backup/restore, and appearance.
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
@@ -17,6 +18,20 @@ struct SettingsView: View {
     @State private var pendingBackup: BackupPackage?
     @State private var backupShare = false
     @State private var backupFileURL: URL?
+
+    // R-05 Storage & Media Cache
+    @State private var mediaCacheSizeText: String = "计算中…"
+    @State private var showClearMediaCache = false
+    @State private var showClearDrafts = false
+
+    // R-10 Notifications
+    @AppStorage(LocalNotifications.enabledKey) private var notificationsEnabled = true
+    @AppStorage(LocalNotifications.jobFailureKey) private var jobFailureNotifications = true
+    @AppStorage(LocalNotifications.quietEnabledKey) private var quietEnabled = false
+    @AppStorage(LocalNotifications.quietStartKey) private var quietStart = "23:00"
+    @AppStorage(LocalNotifications.quietEndKey) private var quietEnd = "08:00"
+    @State private var notificationAuthStatus: UNAuthorizationStatus = .authorized
+
     @StateObject private var updates = UpdateChecker.shared
 
     enum Route {
@@ -63,6 +78,14 @@ struct SettingsView: View {
             if ProcessInfo.processInfo.arguments.contains("-uiDemoArchive") { route = .archive }
             if ProcessInfo.processInfo.arguments.contains("-uiDemoServers") { route = .servers }
         }
+        .task {
+            await refreshStorageAndNotificationStatus()
+        }
+    }
+
+    private func refreshStorageAndNotificationStatus() async {
+        mediaCacheSizeText = MediaCache.shared.formattedSize()
+        notificationAuthStatus = await LocalNotifications.authorizationStatus()
     }
 
     private var appVersionText: String {
@@ -90,7 +113,7 @@ struct SettingsView: View {
                     }
                     .font(.body)
                     .padding(14)
-                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     Text("客户端最低版本：\(GatewayCapabilities.minimumVersion) · 协议 \(GatewayCapabilities.requiredProtocol)")
                         .font(.caption)
                         .foregroundStyle(Theme.textSecondary)
@@ -132,6 +155,18 @@ struct SettingsView: View {
                         .padding(.top, 12)
 
                     imageBudgetRow
+
+                    // R-05 / R-08 Storage section
+                    SectionTitle("存储")
+                        .padding(.top, 12)
+
+                    storageSection
+
+                    // R-10 Notifications section
+                    SectionTitle("通知")
+                        .padding(.top, 12)
+
+                    notificationsSection
 
                     SectionTitle("诊断与更新")
                         .padding(.top, 12)
@@ -214,6 +249,24 @@ struct SettingsView: View {
             Button("清空", role: .destructive) { Diagnostics.shared.clear() }
             Button("取消", role: .cancel) {}
         }
+        .confirmationDialog("清理媒体缓存？", isPresented: $showClearMediaCache, titleVisibility: .visible) {
+            Button("清理媒体缓存", role: .destructive) {
+                MediaCache.shared.clearAll()
+                mediaCacheSizeText = MediaCache.shared.formattedSize()
+                store.notice = "已清理媒体缓存"
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("仅删除本机下载的图片、音频和视频缓存，不影响聊天文字记录和服务器文件。")
+        }
+        .confirmationDialog("清空全部未发送草稿？", isPresented: $showClearDrafts, titleVisibility: .visible) {
+            Button("清空草稿", role: .destructive) {
+                store.clearAllDrafts()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将清除当前服务器下所有对话中尚未发送的输入草稿。")
+        }
         .confirmationDialog("导入备份？", isPresented: Binding(get: { pendingBackup != nil }, set: { if !$0 { pendingBackup = nil } }), titleVisibility: .visible) {
             Button("导入并替换本机存档", role: .destructive) {
                 guard let package = pendingBackup else { return }
@@ -227,6 +280,159 @@ struct SettingsView: View {
         }
     }
 
+    // MARK: - R-05 / R-08 Storage Section
+
+    private var storageSection: some View {
+        VStack(spacing: 10) {
+            Button {
+                showClearMediaCache = true
+            } label: {
+                HStack(spacing: 10) {
+                    Text("清理媒体缓存")
+                        .font(.body)
+                        .foregroundStyle(Theme.textPrimary)
+                    Spacer(minLength: 8)
+                    Text(mediaCacheSizeText)
+                        .font(.body)
+                        .foregroundStyle(Theme.textSecondary)
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                .padding(14)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("settings.storage.clearMedia")
+
+            Button {
+                showClearDrafts = true
+            } label: {
+                HStack(spacing: 10) {
+                    Text("清空未发送草稿")
+                        .font(.body)
+                        .foregroundStyle(Theme.textPrimary)
+                    Spacer(minLength: 8)
+                    Text("\(store.drafts.count) 条")
+                        .font(.body)
+                        .foregroundStyle(Theme.textSecondary)
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                .padding(14)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(store.drafts.isEmpty)
+            .opacity(store.drafts.isEmpty ? 0.55 : 1)
+            .accessibilityIdentifier("settings.storage.clearDrafts")
+        }
+    }
+
+    // MARK: - R-10 Notifications Section
+
+    private var notificationsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if notificationAuthStatus == .denied {
+                HStack(spacing: 10) {
+                    Image(systemName: "bell.slash.fill")
+                        .foregroundStyle(Theme.warning)
+                    Text("系统通知权限已关闭")
+                        .font(.body)
+                        .foregroundStyle(Theme.textPrimary)
+                    Spacer(minLength: 8)
+                    Button("去设置") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(Theme.accent)
+                }
+                .padding(14)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .accessibilityIdentifier("settings.notifications.denied")
+            }
+
+            Toggle(isOn: $notificationsEnabled) {
+                Text("后台任务完成通知")
+                    .font(.body)
+                    .foregroundStyle(Theme.textPrimary)
+            }
+            .tint(Theme.accent)
+            .padding(14)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .accessibilityIdentifier("settings.notifications.completion")
+
+            Toggle(isOn: $jobFailureNotifications) {
+                Text("定时任务失败通知")
+                    .font(.body)
+                    .foregroundStyle(Theme.textPrimary)
+            }
+            .tint(Theme.accent)
+            .padding(14)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .accessibilityIdentifier("settings.notifications.jobFailure")
+
+            VStack(spacing: 10) {
+                Toggle(isOn: $quietEnabled) {
+                    Text("免打扰时段")
+                        .font(.body)
+                        .foregroundStyle(Theme.textPrimary)
+                }
+                .tint(Theme.accent)
+                .accessibilityIdentifier("settings.notifications.quiet")
+
+                if quietEnabled {
+                    Divider().background(Theme.hairline)
+                    HStack {
+                        Text("开始时间")
+                            .font(.body)
+                            .foregroundStyle(Theme.textPrimary)
+                        Spacer()
+                        DatePicker("", selection: timeBinding(for: $quietStart), displayedComponents: .hourAndMinute)
+                            .labelsHidden()
+                    }
+                    HStack {
+                        Text("结束时间")
+                            .font(.body)
+                            .foregroundStyle(Theme.textPrimary)
+                        Spacer()
+                        DatePicker("", selection: timeBinding(for: $quietEnd), displayedComponents: .hourAndMinute)
+                            .labelsHidden()
+                    }
+                }
+            }
+            .padding(14)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            Text("免打扰时段内通知保持静音；同一对话 10 分钟内完成多次回复会自动合并提示。")
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+                .padding(.horizontal, 4)
+        }
+    }
+
+    private func timeBinding(for stored: Binding<String>) -> Binding<Date> {
+        Binding<Date>(
+            get: {
+                let formatter = DateFormatter()
+                formatter.dateFormat = "HH:mm"
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                return formatter.date(from: stored.wrappedValue) ?? Date()
+            },
+            set: { date in
+                let formatter = DateFormatter()
+                formatter.dateFormat = "HH:mm"
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                stored.wrappedValue = formatter.string(from: date)
+            }
+        )
+    }
+
     /// Shows the active server's name, or the bare address before names exist.
     private var serverDetail: String {
         if let active = store.activeBackend {
@@ -236,24 +442,32 @@ struct SettingsView: View {
     }
 
     private func settingsAction(_ title: String, detail: String) -> some View {
-        HStack {
-            Text(title).foregroundStyle(Theme.textPrimary)
-            Spacer()
-            Text(detail).font(.caption).foregroundStyle(Theme.textSecondary)
-            Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.textSecondary)
+        HStack(spacing: 10) {
+            Text(title)
+                .font(.body)
+                .foregroundStyle(Theme.textPrimary)
+            Spacer(minLength: 8)
+            Text(detail)
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(1)
+            Image(systemName: "chevron.right")
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
         }
-        .font(.body).padding(14).background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+        .padding(14)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .contentShape(Rectangle())
     }
 
     private var imageBudgetRow: some View {
         HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text("历史图片保留轮数")
-                    .font(.system(size: 14.5, weight: .medium))
+                    .font(.body)
                     .foregroundStyle(Theme.textPrimary)
                 Text("更早的图片发送时以文字占位替代，原图仍保留在本地")
-                    .font(.system(size: 11))
+                    .font(.caption)
                     .foregroundStyle(Theme.textSecondary)
             }
             Spacer(minLength: 8)
@@ -265,14 +479,13 @@ struct SettingsView: View {
                 in: 1...12
             ) {
                 Text("\(store.imageTurnBudget) 轮")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(Theme.accent)
+                    .font(.body)
+                    .foregroundStyle(Theme.textSecondary)
             }
             .fixedSize()
             .accessibilityIdentifier("settings.imageBudget")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(14)
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
     }
 
@@ -286,10 +499,10 @@ struct SettingsView: View {
                     }
                 } label: {
                     Text(option.title)
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(store.appearance == option ? Color.white : Theme.textPrimary)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 34)
+                        .frame(minHeight: 36)
                         .background(
                             RoundedRectangle(cornerRadius: 9, style: .continuous)
                                 .fill(store.appearance == option ? Theme.accent : Color.clear)
@@ -304,23 +517,27 @@ struct SettingsView: View {
         .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Theme.card))
     }
 
+    /// R-01: Unified row typography matching 「网关版本」 (`.font(.body)` 17pt, adaptive height).
     private func navRow(title: String, detail: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Text(title)
-                    .font(.system(size: 14))
+                    .font(.body)
                     .foregroundStyle(Theme.textPrimary)
                 Spacer(minLength: 8)
-                Text(detail)
-                    .font(.system(size: 14))
-                    .foregroundStyle(Theme.textSecondary)
+                if !detail.isEmpty {
+                    Text(detail)
+                        .font(.body)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                }
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.caption)
                     .foregroundStyle(Theme.textSecondary)
             }
-            .padding(.horizontal, 14)
-            .frame(height: 48)
-            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
+            .padding(14)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

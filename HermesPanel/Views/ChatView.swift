@@ -47,6 +47,7 @@ struct ChatView: View {
     @State private var editingMessage: ChatMessage?
     @State private var editDraft = ""
     @State private var sharePayload: SharePayload?
+    @State private var showContextBreakdown = false
     @StateObject private var voice = VoiceInputController()
     /// True while the list should follow new content. Only the user changes it:
     /// a growing message must not be mistaken for "scrolled up".
@@ -180,6 +181,26 @@ struct ChatView: View {
             loadFiles(result)
         }
         .sheet(isPresented: $showSteer) { steerSheet }
+        .sheet(isPresented: $showContextBreakdown) { contextBreakdownSheet }
+        .onAppear {
+            if let saved = store.draft(for: store.selectedID) {
+                draft = saved.text
+            }
+        }
+        .onChange(of: store.selectedID) { oldID, newID in
+            if let oldID {
+                store.setDraft(text: draft, for: oldID)
+            }
+            draft = store.draft(for: newID)?.text ?? ""
+        }
+        .onChange(of: draft) { _, newText in
+            store.setDraft(text: newText, for: store.selectedID)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                store.setDraft(text: draft, for: store.selectedID)
+            }
+        }
         .sheet(item: $editingMessage) { target in editMessageSheet(target) }
         .sheet(item: $sharePayload) { payload in
             ActivityShareSheet(text: payload.text)
@@ -364,11 +385,23 @@ struct ChatView: View {
                     .minimumScaleFactor(0.8)
                     .truncationMode(.tail)
                     .accessibilityIdentifier("chat.title")
-                Text(usageLine)
-                    .font(.system(size: 10))
-                    .foregroundStyle(contextUsageFraction > 0.8 ? Theme.warning : Theme.textSecondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+                Button {
+                    showContextBreakdown = true
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(usageLine)
+                            .font(.system(size: 10))
+                            .foregroundStyle(contextUsageFraction > 0.8 ? Theme.warning : Theme.textSecondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 9))
+                            .foregroundStyle(contextUsageFraction > 0.8 ? Theme.warning : Theme.textSecondary.opacity(0.75))
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("chat.context.breakdown")
                 if contextUsageFraction > 0.8 {
                     Button("新建对话") { store.startNewConversation() }
                         .font(.caption2.weight(.semibold))
@@ -471,7 +504,10 @@ struct ChatView: View {
                                     onExportConversation: {
                                         let formatted = ConversationExport.markdown(for: conversation)
                                         sharePayload = SharePayload(text: formatted)
-                                    }
+                                    },
+                                    baseURL: store.serverURL,
+                                    authToken: store.activeAuthToken,
+                                    highlighted: store.highlightedMessageID == message.id
                                 )
                                 .id(message.id)
                             }
@@ -522,6 +558,15 @@ struct ChatView: View {
                     guard isNearBottom else { return }
                     withAnimation(.easeOut(duration: 0.15)) {
                         proxy.scrollTo(bottomAnchor, anchor: .bottom)
+                    }
+                }
+                .onChange(of: store.scrollToMessageNonce) { _, _ in
+                    guard let targetID = store.highlightedMessageID else { return }
+                    isNearBottom = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            proxy.scrollTo(targetID, anchor: .center)
+                        }
                     }
                 }
                 .onAppear { proxy.scrollTo(bottomAnchor, anchor: .bottom) }
@@ -1014,6 +1059,7 @@ struct ChatView: View {
         let sent = store.send(text: draft, attachments: pending)
         guard sent else { return }
         draft = ""
+        store.clearDraft(for: store.selectedID)
         pending = []
         closeModelPicker()
         inputFocused = false
@@ -1068,6 +1114,100 @@ struct ChatView: View {
     }
 
     /// ImagePrep can give up after six passes; say so instead of failing silently.
+    // MARK: - R-12 Context Usage Breakdown Sheet
+
+    private var contextBreakdownSheet: some View {
+        let info = ContextLimits.breakdown(
+            conversation: conversation,
+            draftText: draft,
+            draftAttachments: pending,
+            model: activeModel
+        )
+        return VStack(spacing: 0) {
+            DarkHeader(title: "上下文占用详情", trailingTitle: "完成", onTrailing: { showContextBreakdown = false })
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(activeModel?.displayName ?? "当前模型")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                            Spacer()
+                            Text(String(format: "%.1f%%", info.usagePercent))
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(info.usagePercent > 80 ? Theme.warning : Theme.accent)
+                        }
+                        ProgressView(value: min(1.0, info.usagePercent / 100.0))
+                            .tint(info.usagePercent > 80 ? Theme.warning : Theme.accent)
+                        Text("窗口上限：\(ContextLimits.grouped(info.limit)) tokens（\(ContextLimits.kValue(info.limit))）")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
+
+                    if info.hasActualUsage {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("最近一轮服务端实际用量")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.textSecondary)
+                            breakdownRow("输入（Prompt）", tokens: info.actualPromptTokens)
+                            breakdownRow("输出（Completion）", tokens: info.actualCompletionTokens)
+                            Divider().background(Theme.hairline)
+                            breakdownRow("合计", tokens: info.actualTotal, bold: true)
+                        }
+                        .padding(14)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("本地分项构成")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.textSecondary)
+                            Spacer()
+                            Text("估算")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Theme.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Theme.accent.opacity(0.14)))
+                        }
+                        breakdownRow("系统提示与工具定义（估算）", tokens: info.systemEstimate)
+                        breakdownRow("历史消息（估算）", tokens: info.historyEstimate)
+                        breakdownRow("附件与图片（估算）", tokens: info.attachmentsEstimate)
+                        breakdownRow("当前输入草稿（估算）", tokens: info.draftEstimate)
+                        Divider().background(Theme.hairline)
+                        breakdownRow("估算总计", tokens: info.estimatedTotal, bold: true)
+                    }
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
+
+                    Text("本地分项基于字符数与图片规则粗略估算，仅供提前预估窗口占用；准确消耗以服务端实际返回的 usage 为准。")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.horizontal, 4)
+                }
+                .padding(14)
+            }
+        }
+        .background(Theme.bg)
+        .presentationDetents([.medium, .large])
+    }
+
+    private func breakdownRow(_ label: String, tokens: Int, bold: Bool = false) -> some View {
+        HStack {
+            Text(label)
+                .font(bold ? .subheadline.weight(.semibold) : .subheadline)
+                .foregroundStyle(Theme.textPrimary)
+            Spacer()
+            Text("\(ContextLimits.grouped(tokens))")
+                .font(bold ? .subheadline.weight(.semibold) : .subheadline)
+                .foregroundStyle(bold ? Theme.textPrimary : Theme.textSecondary)
+        }
+    }
+
     private func warnIfOversized(_ data: Data) {
         guard data.count > 1_200_000 else { return }
         let size = String(format: "%.1f", Double(data.count) / 1_048_576)

@@ -28,6 +28,9 @@ struct MessageBubble: View {
     var onEdit: (() -> Void)? = nil
     var onShareMessage: (() -> Void)? = nil
     var onExportConversation: (() -> Void)? = nil
+    var baseURL: String = ""
+    var authToken: String? = nil
+    var highlighted: Bool = false
 
     /// nil = follow the default (open while running, collapsed once finished).
     @State private var expanded: Bool?
@@ -54,7 +57,7 @@ struct MessageBubble: View {
                 if !message.steersList.isEmpty { steersBlock }
 
                 if !effectiveText.isEmpty {
-                    MarkdownMessageView(text: effectiveText, isStreaming: isStreaming)
+                    MarkdownMessageView(text: effectiveText, isStreaming: isStreaming, baseURL: baseURL, authToken: authToken)
                         .foregroundStyle(Theme.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
@@ -70,11 +73,11 @@ struct MessageBubble: View {
             .padding(.vertical, 8)
             .background(
                 bubbleShape
-                    .fill(isUser ? Theme.bubbleOut : Theme.bubbleIn)
+                    .fill(highlighted ? Theme.warning.opacity(0.22) : (isUser ? Theme.bubbleOut : Theme.bubbleIn))
             )
             .overlay(
                 bubbleShape
-                    .stroke(Theme.bubbleStroke, lineWidth: 1)
+                    .stroke(highlighted ? Theme.warning : Theme.bubbleStroke, lineWidth: highlighted ? 1.5 : 1)
             )
             .contextMenu {
                 if !effectiveText.isEmpty {

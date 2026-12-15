@@ -8,6 +8,56 @@ import UserNotifications
 enum LocalNotifications {
     static let routeRequested = Notification.Name("HermesPanel.openFromNotification")
 
+    // MARK: - UserDefaults keys (shared with DataTransfer & SettingsView)
+    static let enabledKey = "notificationsEnabled"
+    static let jobFailureKey = "jobFailureNotifications"
+    static let quietEnabledKey = "quietEnabled"
+    static let quietStartKey = "quietStart"
+    static let quietEndKey = "quietEnd"
+
+    /// Default true when key has never been written.
+    static var isBackgroundCompletionEnabled: Bool {
+        if UserDefaults.standard.object(forKey: enabledKey) == nil { return true }
+        return UserDefaults.standard.bool(forKey: enabledKey)
+    }
+
+    /// Default true when key has never been written.
+    static var isJobFailureEnabled: Bool {
+        if UserDefaults.standard.object(forKey: jobFailureKey) == nil { return true }
+        return UserDefaults.standard.bool(forKey: jobFailureKey)
+    }
+
+    // MARK: - 10-minute per-conversation completion coalescing (R-10)
+    private struct CoalesceRecord {
+        var count: Int
+        var lastAt: Date
+    }
+    private static let coalesceLock = NSLock()
+    private static var coalesceMap: [String: CoalesceRecord] = [:]
+    static let coalesceWindow: TimeInterval = 600
+
+    /// Returns the coalesced count for `conversationID` within `window` seconds.
+    /// Exposed as internal for unit tests.
+    static func recordCompletionCount(for conversationID: String, now: Date = Date(), window: TimeInterval = coalesceWindow) -> Int {
+        coalesceLock.lock(); defer { coalesceLock.unlock() }
+        if let existing = coalesceMap[conversationID], now.timeIntervalSince(existing.lastAt) <= window {
+            let next = existing.count + 1
+            coalesceMap[conversationID] = CoalesceRecord(count: next, lastAt: now)
+            return next
+        }
+        coalesceMap[conversationID] = CoalesceRecord(count: 1, lastAt: now)
+        return 1
+    }
+
+    static func resetCoalescing(for conversationID: String? = nil) {
+        coalesceLock.lock(); defer { coalesceLock.unlock() }
+        if let conversationID {
+            coalesceMap.removeValue(forKey: conversationID)
+        } else {
+            coalesceMap.removeAll()
+        }
+    }
+
     static func truncatedServerName(_ raw: String?) -> String {
         let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "Hermes" }
@@ -23,10 +73,45 @@ enum LocalNotifications {
         return approval ? "Hermes · \(short) · 需要授权" : "Hermes · \(short)"
     }
 
+    /// Coalesced background completion notification for a conversation.
+    static func postCompletion(conversationID: String,
+                               serverName: String?,
+                               body: String,
+                               userInfo: [AnyHashable: Any] = [:]) {
+        guard isBackgroundCompletionEnabled else { return }
+        let count = recordCompletionCount(for: conversationID)
+        let finalBody = count > 1 ? "\(count) 个任务已完成" : body
+        let identifier = "hermes.complete.\(conversationID)"
+        post(title: title(serverName: serverName, approval: false),
+             body: finalBody,
+             identifier: identifier,
+             userInfo: userInfo,
+             bypassCompletionToggle: true)
+    }
+
+    /// Scheduled cron job failure notification (R-10 / R-11).
+    static func postJobFailure(jobID: String,
+                               jobName: String,
+                               serverName: String?,
+                               errorText: String? = nil) {
+        guard isJobFailureEnabled else { return }
+        let detail = (errorText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = detail.isEmpty
+            ? "定时任务「\(jobName)」执行失败"
+            : "定时任务「\(jobName)」失败：\(String(detail.prefix(80)))"
+        post(title: title(serverName: serverName, approval: false),
+             body: body,
+             identifier: "hermes.jobfail.\(jobID)",
+             userInfo: ["jobID": jobID],
+             bypassCompletionToggle: true)
+    }
+
     static func post(title: String,
                      body: String,
                      identifier: String = UUID().uuidString,
-                     userInfo: [AnyHashable: Any] = [:]) {
+                     userInfo: [AnyHashable: Any] = [:],
+                     bypassCompletionToggle: Bool = false) {
+        guard bypassCompletionToggle || isBackgroundCompletionEnabled else { return }
         guard UIApplication.shared.applicationState != .active else { return }
         let center = UNUserNotificationCenter.current()
         center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
@@ -42,15 +127,32 @@ enum LocalNotifications {
         }
     }
 
+    static func authorizationStatus() async -> UNAuthorizationStatus {
+        await withCheckedContinuation { continuation in
+            UNUserNotificationCenter.current().getNotificationSettings { settings in
+                continuation.resume(returning: settings.authorizationStatus)
+            }
+        }
+    }
+
     /// Quiet hours suppress the sound/banner presentation while retaining the
     /// notification in Notification Center. Values are local `HH:mm` strings.
     static var isQuietNow: Bool {
-        guard UserDefaults.standard.bool(forKey: "quietEnabled") else { return false }
-        let start = UserDefaults.standard.string(forKey: "quietStart") ?? "23:00"
-        let end = UserDefaults.standard.string(forKey: "quietEnd") ?? "08:00"
-        let formatter = DateFormatter(); formatter.dateFormat = "HH:mm"
-        guard let s = formatter.date(from: start), let e = formatter.date(from: end),
-              let now = formatter.date(from: formatter.string(from: Date())) else { return false }
+        isQuiet(at: Date(),
+                enabled: UserDefaults.standard.bool(forKey: quietEnabledKey),
+                start: UserDefaults.standard.string(forKey: quietStartKey) ?? "23:00",
+                end: UserDefaults.standard.string(forKey: quietEndKey) ?? "08:00")
+    }
+
+    /// Pure testable helper for quiet-hours evaluation.
+    static func isQuiet(at date: Date, enabled: Bool, start: String, end: String) -> Bool {
+        guard enabled else { return false }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        guard let s = formatter.date(from: start),
+              let e = formatter.date(from: end),
+              let now = formatter.date(from: formatter.string(from: date)) else { return false }
         if s <= e { return now >= s && now < e }
         return now >= s || now < e
     }

@@ -35,6 +35,8 @@
 	</array>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>选择图片发送给 Hermes。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>保存 Hermes 生成或发送的图片到相册。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>将语音转成文字填入输入框。</string>
 	<key>NSMicrophoneUsageDescription</key>

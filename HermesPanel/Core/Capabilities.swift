@@ -8,11 +8,22 @@ struct GatewayCapabilities: Equatable {
     var skillsWrite: Bool = false
     var toolsetsWrite: Bool = false
     var runsMultimodal: Bool = false
+    /// R-04: optional media endpoint path (e.g. `"/v1/media"`).
+    var mediaEndpoint: String? = nil
+    /// R-04: supported inline media types advertised by gateway (e.g. `["image", "audio", "video"]`).
+    var inlineMedia: [String] = []
+    /// R-04: optional per-type max byte limits advertised by gateway.
+    var mediaMaxBytes: [String: Int64] = [:]
     var version: String? = nil
     var probeError: String? = nil
     var missingFields: Set<String> = []
     static let minimumVersion = "1.22"
     static let requiredProtocol = "v1 (jobs_runs / skills_write / toolsets_write)"
+
+    var supportsMediaEndpoint: Bool {
+        if let mediaEndpoint, !mediaEndpoint.isEmpty { return true }
+        return !inlineMedia.isEmpty
+    }
 }
 
 /// Response from `PATCH /v1/skills/{name}` or `PUT /v1/toolsets/{name}`.

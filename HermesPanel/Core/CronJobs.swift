@@ -38,6 +38,7 @@ struct CronJob: Decodable, Identifiable, Hashable {
     var pausedReason: String?
     var repeatRule: Repeat?
     var timezone: String?
+    var endAt: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, name, prompt, schedule, enabled, state, deliver, skills, timezone
@@ -48,6 +49,7 @@ struct CronJob: Decodable, Identifiable, Hashable {
         case lastError = "last_error"
         case pausedReason = "paused_reason"
         case repeatRule = "repeat"
+        case endAt = "end_at"
     }
 
     init(from decoder: Decoder) throws {
@@ -74,6 +76,7 @@ struct CronJob: Decodable, Identifiable, Hashable {
         pausedReason = try? container.decodeIfPresent(String.self, forKey: .pausedReason)
         repeatRule = try? container.decodeIfPresent(Repeat.self, forKey: .repeatRule)
         timezone = try? container.decodeIfPresent(String.self, forKey: .timezone)
+        endAt = try? container.decodeIfPresent(String.self, forKey: .endAt)
     }
 
     /// Memberwise init for previews and tests.
@@ -81,7 +84,7 @@ struct CronJob: Decodable, Identifiable, Hashable {
          scheduleDisplay: String? = nil, enabled: Bool = true, state: String? = nil,
          nextRunAt: String? = nil, lastRunAt: String? = nil, lastStatus: String? = nil,
          lastError: String? = nil, deliver: String? = nil, skills: [String]? = nil,
-         pausedReason: String? = nil, repeatRule: Repeat? = nil, timezone: String? = nil) {
+         pausedReason: String? = nil, repeatRule: Repeat? = nil, timezone: String? = nil, endAt: String? = nil) {
         self.id = id
         self.name = name
         self.prompt = prompt
@@ -98,6 +101,7 @@ struct CronJob: Decodable, Identifiable, Hashable {
         self.pausedReason = pausedReason
         self.repeatRule = repeatRule
         self.timezone = timezone
+        self.endAt = endAt
     }
 
     /// Validates optional repeat count text. Empty means unlimited; otherwise must be a positive integer.
@@ -162,6 +166,11 @@ struct CronJob: Decodable, Identifiable, Hashable {
 
     var nextRunDate: Date? { CronJobDate.parse(nextRunAt) }
     var lastRunDate: Date? { CronJobDate.parse(lastRunAt) }
+    var endAtDate: Date? { CronJobDate.parse(endAt) }
+    var endAtText: String? {
+        guard let date = endAtDate else { return nil }
+        return BeijingTime.short(date)
+    }
 
     var nextRunText: String {
         guard let date = nextRunDate else { return isPaused ? "—" : "未排程" }

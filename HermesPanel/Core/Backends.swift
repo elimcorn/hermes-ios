@@ -7,6 +7,10 @@ struct Backend: Codable, Identifiable, Equatable {
     let id: String
     var name: String
     var url: String
+    /// R-09: optional server-level default model ID (falls back to global default).
+    var defaultModelID: String? = nil
+    /// R-09: optional capability flag overrides exported/imported with server config.
+    var capabilityOverrides: [String: Bool]? = nil
 }
 
 /// The list of gateways and which one is active. The list lives next to the state

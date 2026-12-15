@@ -1,5 +1,17 @@
 import Foundation
 
+/// Per-conversation composer draft saved locally (R-08).
+struct SavedDraft: Codable, Equatable {
+    var text: String
+    var quote: String? = nil
+    var updatedAt: Date = Date()
+
+    var isEmpty: Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        (quote ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
 /// On-disk shape of the app state. Every field is optional on decode so an older
 /// build's file still loads instead of being silently discarded.
 struct PersistedState: Codable {
@@ -15,6 +27,8 @@ struct PersistedState: Codable {
     var defaultModelID: String?
     var modelOrder: [String]?
     var imageTurnBudget: Int?
+    /// R-08: unsent composer drafts keyed by conversation ID.
+    var drafts: [String: SavedDraft]?
 
     init(conversations: [Conversation],
          models: [ModelEntry],
@@ -24,7 +38,8 @@ struct PersistedState: Codable {
          modelHealth: [String: ModelHealth]?,
          defaultModelID: String?,
          modelOrder: [String]?,
-         imageTurnBudget: Int? = nil) {
+         imageTurnBudget: Int? = nil,
+         drafts: [String: SavedDraft]? = nil) {
         self.schemaVersion = Self.currentVersion
         self.conversations = conversations
         self.models = models
@@ -35,6 +50,7 @@ struct PersistedState: Codable {
         self.defaultModelID = defaultModelID
         self.modelOrder = modelOrder
         self.imageTurnBudget = imageTurnBudget
+        self.drafts = drafts
     }
 
     enum CodingKeys: String, CodingKey {
@@ -48,6 +64,7 @@ struct PersistedState: Codable {
         case defaultModelID
         case modelOrder
         case imageTurnBudget
+        case drafts
     }
 
     init(from decoder: Decoder) throws {
@@ -62,6 +79,7 @@ struct PersistedState: Codable {
         defaultModelID = try container.decodeIfPresent(String.self, forKey: .defaultModelID)
         modelOrder = try container.decodeIfPresent([String].self, forKey: .modelOrder)
         imageTurnBudget = try container.decodeIfPresent(Int.self, forKey: .imageTurnBudget)
+        drafts = try container.decodeIfPresent([String: SavedDraft].self, forKey: .drafts)
     }
 }
 

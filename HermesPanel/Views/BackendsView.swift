@@ -1,9 +1,10 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
-/// Lists every gateway the phone knows about (desktop calls them machines) and lets
-/// the user switch, edit, delete, add one or pick the one the app starts on. Each
-/// backend keeps its own history, models and key, so switching never mixes servers.
+/// Multi-server management screen (R-09): drag-to-reorder, per-server default model,
+/// swipe edit/delete (blocking active server deletion, choosing whether to keep local
+/// history), and JSON export/import without API keys.
 struct BackendsView: View {
     @EnvironmentObject private var store: AppStore
     var onBack: () -> Void
@@ -14,48 +15,58 @@ struct BackendsView: View {
     @State private var error: String?
     @State private var showExport = false
     @State private var exportText = ""
+    @State private var showImportPicker = false
+    @State private var reordering = false
 
     var body: some View {
         VStack(spacing: 0) {
             DarkHeader(title: "服务器",
                        leadingTitle: "返回", onLeading: onBack,
-                       trailingTitle: store.probingBackends ? "检测中…" : "刷新",
+                       trailingTitle: reordering ? "完成" : (store.probingBackends ? "检测中…" : "排序"),
                        onTrailing: {
-                           Task { await store.probeAllBackends() }
+                           withAnimation(.easeInOut(duration: 0.16)) {
+                               reordering.toggle()
+                           }
                        })
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    if store.backends.isEmpty {
-                        Text("还没有保存的服务器")
-                            .font(.system(size: 13))
-                            .foregroundStyle(Theme.textSecondary)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 24)
-                    }
-
+            List {
+                if store.backends.isEmpty {
+                    Text("还没有保存的服务器")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                } else {
                     ForEach(store.backends) { backend in
                         row(backend)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 14, bottom: 4, trailing: 14))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) {
+                                    if backend.id == store.activeBackendID {
+                                        error = "无法删除当前正在使用的服务器，请先切换到其他服务器"
+                                    } else {
+                                        deleteTarget = backend
+                                    }
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                                Button {
+                                    editTarget = backend
+                                } label: {
+                                    Label("编辑", systemImage: "pencil")
+                                }
+                                .tint(Theme.accent)
+                            }
                     }
-
-                    Button {
-                        var payload: [String: Any] = [
-                            "schemaVersion": 1,
-                            "servers": store.backends.map { ["id": $0.id, "name": $0.name, "url": $0.url] }
-                        ]
-                        if let id = store.defaultBackendID { payload["defaultServerID"] = id }
-                        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
-                           let text = String(data: data, encoding: .utf8) {
-                            exportText = text
-                            showExport = true
-                        }
-                    } label: {
-                        Text("导出服务器配置（不含密钥）")
-                            .font(.body)
-                            .frame(maxWidth: .infinity, minHeight: 44)
+                    .onMove { source, destination in
+                        store.moveBackends(from: source, to: destination)
                     }
-                    .accessibilityIdentifier("servers.export")
+                }
 
+                VStack(alignment: .leading, spacing: 10) {
                     Button {
                         showAdd = true
                     } label: {
@@ -63,16 +74,56 @@ struct BackendsView: View {
                             Image(systemName: "plus")
                                 .font(.system(size: 12, weight: .semibold))
                             Text("添加服务器")
-                                .font(.system(size: 14, weight: .medium))
+                                .font(.body.weight(.medium))
                         }
                         .foregroundStyle(Theme.accent)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card.opacity(0.6)))
+                        .frame(minHeight: 46)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("servers.add")
-                    .padding(.top, 4)
+
+                    HStack(spacing: 8) {
+                        Button {
+                            if let text = store.exportServerConfigText() {
+                                exportText = text
+                                showExport = true
+                            }
+                        } label: {
+                            Text("导出配置")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(Theme.textPrimary)
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("servers.export")
+
+                        Button {
+                            showImportPicker = true
+                        } label: {
+                            Text("导入配置")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(Theme.textPrimary)
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("servers.import")
+
+                        Button {
+                            Task { await store.probeAllBackends() }
+                        } label: {
+                            Text(store.probingBackends ? "检测中" : "测速")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(Theme.accent)
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("servers.probe")
+                    }
 
                     if let error {
                         Text(error)
@@ -81,14 +132,18 @@ struct BackendsView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    Text("点一行即可切换；「设为默认」决定下次打开 App 时先用哪台服务器。每个服务器各自保存对话、模型与密钥，删除只清理本机记录。")
-                        .font(.system(size: 11))
+                    Text("点一行切换服务器，左滑可编辑或删除，点右上角「排序」可拖拽调整顺序。导出配置包含默认模型与能力开关，不含访问密钥。")
+                        .font(.caption)
                         .foregroundStyle(Theme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 4)
                 }
-                .padding(14)
+                .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 20, trailing: 14))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .environment(\.editMode, .constant(reordering ? .active : .inactive))
             .refreshable {
                 await store.probeAllBackends()
             }
@@ -104,19 +159,37 @@ struct BackendsView: View {
             EditBackendView(backend: backend).environmentObject(store)
         }
         .sheet(isPresented: $showExport) { TextShareSheet(text: exportText) }
-        .alert("删除服务器", isPresented: Binding(
-            get: { deleteTarget != nil },
-            set: { if !$0 { deleteTarget = nil } }
-        )) {
-            Button("取消", role: .cancel) { deleteTarget = nil }
-            Button("删除", role: .destructive) {
-                if let target = deleteTarget, let failure = store.deleteBackend(target.id) {
+        .fileImporter(isPresented: $showImportPicker, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
+            guard case let .success(urls) = result, let url = urls.first else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let data = try Data(contentsOf: url)
+                let msg = try store.importServerConfigData(data)
+                store.notice = msg
+                error = nil
+            } catch {
+                self.error = "导入服务器配置失败：\(error.localizedDescription)"
+            }
+        }
+        .confirmationDialog("删除服务器「\(deleteTarget?.name ?? "")」？",
+                            isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }),
+                            titleVisibility: .visible) {
+            Button("删除服务器并清理本地历史", role: .destructive) {
+                if let target = deleteTarget, let failure = store.deleteBackend(target.id, deleteLocalHistory: true) {
                     error = failure
                 }
                 deleteTarget = nil
             }
+            Button("仅移除服务器（保留本地历史）", role: .destructive) {
+                if let target = deleteTarget, let failure = store.deleteBackend(target.id, deleteLocalHistory: false) {
+                    error = failure
+                }
+                deleteTarget = nil
+            }
+            Button("取消", role: .cancel) { deleteTarget = nil }
         } message: {
-            Text("这台服务器在本机的对话记录与密钥会被删除，服务器上的数据不受影响。")
+            Text("远程服务器数据不受影响；你可以选择是否清理这台服务器在本机的对话存档。")
         }
     }
 
@@ -126,7 +199,7 @@ struct BackendsView: View {
         let health = store.backendHealth[backend.id] ?? BackendHealth()
         return HStack(spacing: 4) {
             Button {
-                guard !active else { return }
+                guard !active, !reordering else { return }
                 error = nil
                 UISelectionFeedbackGenerator().selectionChanged()
                 store.switchBackend(backend.id)
@@ -135,7 +208,7 @@ struct BackendsView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
                             Text(backend.name.isEmpty ? "未命名服务器" : backend.name)
-                                .font(.system(size: 14.5, weight: .medium))
+                                .font(.body.weight(.medium))
                                 .foregroundStyle(Theme.textPrimary)
                                 .lineLimit(1)
                             if isDefault {
@@ -151,13 +224,19 @@ struct BackendsView: View {
                             .font(.system(size: 11.5))
                             .foregroundStyle(Theme.textSecondary)
                             .lineLimit(1)
-                        HStack(spacing: 5) {
+                        HStack(spacing: 6) {
                             Circle()
                                 .fill(statusColor(health.state))
                                 .frame(width: 6, height: 6)
                             Text(health.statusText)
                                 .font(.system(size: 11))
                                 .foregroundStyle(health.state == .offline ? Theme.danger : Theme.textSecondary)
+                            if let defModel = backend.defaultModelID, !defModel.isEmpty {
+                                Text("· 默认模型 \(ModelDisplay.pretty(defModel.components(separatedBy: "|").last ?? defModel))")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .lineLimit(1)
+                            }
                         }
                     }
                     Spacer(minLength: 8)
@@ -175,32 +254,38 @@ struct BackendsView: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("server.\(backend.id)")
 
-            Menu {
-                Button {
-                    editTarget = backend
-                } label: {
-                    Label("编辑", systemImage: "pencil")
-                }
-                if !isDefault {
+            if !reordering {
+                Menu {
                     Button {
-                        store.setDefaultBackend(backend.id)
+                        editTarget = backend
                     } label: {
-                        Label("设为默认", systemImage: "star")
+                        Label("编辑", systemImage: "pencil")
                     }
-                }
-                Button(role: .destructive) {
-                    deleteTarget = backend
+                    if !isDefault {
+                        Button {
+                            store.setDefaultBackend(backend.id)
+                        } label: {
+                            Label("设为默认", systemImage: "star")
+                        }
+                    }
+                    Button(role: .destructive) {
+                        if active {
+                            error = "无法删除当前正在使用的服务器，请先切换到其他服务器"
+                        } else {
+                            deleteTarget = backend
+                        }
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                    }
                 } label: {
-                    Label("删除", systemImage: "trash")
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 36, height: 44)
+                        .contentShape(Rectangle())
                 }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Theme.textSecondary)
-                    .frame(width: 36, height: 44)
-                    .contentShape(Rectangle())
+                .padding(.trailing, 4)
             }
-            .padding(.trailing, 4)
         }
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
     }
@@ -290,8 +375,7 @@ struct AddBackendView: View {
     }
 }
 
-/// Edits a saved gateway. The key field stays empty and keeps the stored key unless
-/// the user types a new one, so renaming never requires re-entering the secret.
+/// Edits a saved gateway, including optional per-server default model (R-09).
 struct EditBackendView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
@@ -301,6 +385,7 @@ struct EditBackendView: View {
     @State private var name: String
     @State private var address: String
     @State private var token = ""
+    @State private var selectedDefaultModelID: String
     @State private var error: String?
     @State private var busy = false
 
@@ -308,6 +393,7 @@ struct EditBackendView: View {
         self.backend = backend
         _name = State(initialValue: backend.name)
         _address = State(initialValue: backend.url)
+        _selectedDefaultModelID = State(initialValue: backend.defaultModelID ?? "")
     }
 
     var body: some View {
@@ -325,6 +411,25 @@ struct EditBackendView: View {
                               placeholder: "留空则保持原密钥",
                               text: $token,
                               secure: true)
+
+                    if !store.models.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("此服务器默认模型")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Theme.textSecondary)
+                            Picker("默认模型", selection: $selectedDefaultModelID) {
+                                Text("跟随全局默认").tag("")
+                                ForEach(store.models) { model in
+                                    Text(model.label).tag(model.id)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
+                        }
+                    }
 
                     if let error {
                         Text(error)
@@ -368,6 +473,7 @@ struct EditBackendView: View {
                 error = failure
                 return
             }
+            store.setBackendDefaultModel(selectedDefaultModelID.isEmpty ? nil : selectedDefaultModelID, for: backend.id)
             token = ""
             dismiss()
         }

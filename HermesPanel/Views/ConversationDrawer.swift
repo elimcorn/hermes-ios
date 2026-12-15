@@ -9,74 +9,103 @@ struct CellFramePreferenceKey: PreferenceKey {
     }
 }
 
-/// The conversation list, shown as a drawer from the leading edge. The chat area
-/// owns the full width while this is closed.
+/// The conversation list, shown as a drawer from the leading edge.
+/// Supports R-06 pinning & batch management (with 5-second undo) and R-07
+/// debounced full-text search with scope/archived toggles and server grouping.
 struct ConversationDrawer: View {
     @EnvironmentObject private var store: AppStore
     let width: CGFloat
     let frames: [String: CGRect]
     let onSelect: (String) -> Void
+    let onSelectSearchHit: ((ConversationSearchHit) -> Void)?
     let onNew: () -> Void
     let onLongPress: (Conversation, CGRect) -> Void
     let onOpenServer: (ServerSession) -> Void
     let onForkServer: (ServerSession) -> Void
 
+    init(width: CGFloat,
+         frames: [String: CGRect],
+         onSelect: @escaping (String) -> Void,
+         onSelectSearchHit: ((ConversationSearchHit) -> Void)? = nil,
+         onNew: @escaping () -> Void,
+         onLongPress: @escaping (Conversation, CGRect) -> Void,
+         onOpenServer: @escaping (ServerSession) -> Void,
+         onForkServer: @escaping (ServerSession) -> Void) {
+        self.width = width
+        self.frames = frames
+        self.onSelect = onSelect
+        self.onSelectSearchHit = onSelectSearchHit
+        self.onNew = onNew
+        self.onLongPress = onLongPress
+        self.onOpenServer = onOpenServer
+        self.onForkServer = onForkServer
+    }
+
     @State private var searchQuery = ""
+    @State private var debouncedQuery = ""
+    @State private var debounceTask: Task<Void, Never>?
+    @State private var searchScope: ConversationSearch.Scope = .titleAndBody
+    @State private var includeArchived = false
+
+    // R-06 Batch selection mode
+    @State private var selectMode = false
+    @State private var selectedIDs: Set<String> = []
+    @State private var confirmBatchDelete = false
+
     @State private var renameTarget: ServerSession?
     @State private var renameText = ""
     @State private var deleteTarget: ServerSession?
 
     private var trimmedQuery: String {
-        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var searchHits: [ConversationSearchHit] {
-        ConversationSearch.filter(store.conversations, query: searchQuery)
+    private var searchGroups: [AppStore.ServerSearchGroup] {
+        store.searchAcrossBackends(query: debouncedQuery,
+                                   scope: searchScope,
+                                   includeArchived: includeArchived)
+    }
+
+    private var allSelectableIDs: Set<String> {
+        Set(store.activeConversations.map(\.id))
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("对话")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Theme.textSecondary)
-                Spacer(minLength: 6)
-                if let backend = store.activeBackend {
-                    Text(backend.name.isEmpty ? "未命名服务器" : backend.name)
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.textSecondary)
-                        .lineLimit(1)
-                        .accessibilityIdentifier("drawer.server")
+            headerBar
+
+            if !selectMode {
+                Button(action: onNew) {
+                    HStack(spacing: 7) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 12, weight: .bold))
+                        Text("新建对话")
+                            .font(.system(size: 14, weight: .semibold))
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(Theme.accent)
+                    .padding(.horizontal, 12)
+                    .frame(height: 42)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.cellBG)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 12)
+                .accessibilityIdentifier("drawer.new")
+                .accessibilityLabel("新建对话")
+
+                searchBar
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+
+                if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    searchControls
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
-            .padding(.bottom, 10)
-
-            Button(action: onNew) {
-                HStack(spacing: 7) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 12, weight: .bold))
-                    Text("新建对话")
-                        .font(.system(size: 14, weight: .semibold))
-                    Spacer(minLength: 0)
-                }
-                .foregroundStyle(Theme.accent)
-                .padding(.horizontal, 12)
-                .frame(height: 42)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.cellBG)
-                )
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .padding(.horizontal, 12)
-            .accessibilityIdentifier("drawer.new")
-            .accessibilityLabel("新建对话")
-
-            searchBar
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
 
             Rectangle()
                 .fill(Theme.hairline)
@@ -84,52 +113,27 @@ struct ConversationDrawer: View {
                 .padding(.top, 10)
 
             ScrollView {
-                LazyVStack(spacing: 2) {
-                    if searchHits.isEmpty && !trimmedQuery.isEmpty {
-                        VStack(spacing: 6) {
-                            Image(systemName: "magnifyingglass")
-                                .font(.system(size: 18, weight: .medium))
-                                .foregroundStyle(Theme.textSecondary.opacity(0.65))
-                            Text("没有找到与“\(trimmedQuery)”相关的对话")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(Theme.textSecondary)
-                                .multilineTextAlignment(.center)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 28)
-                        .accessibilityIdentifier("drawer.search.empty")
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    if !trimmedQuery.isEmpty {
+                        searchResultsContent
                     } else {
-                        ForEach(searchHits) { hit in
-                            let conversation = hit.conversation
-                            DrawerRow(conversation: conversation,
-                                      selected: store.selectedID == conversation.id,
-                                      highlightQuery: trimmedQuery,
-                                      snippet: hit.snippet)
-                                .background(
-                                    GeometryReader { proxy in
-                                        Color.clear.preference(
-                                            key: CellFramePreferenceKey.self,
-                                            value: [conversation.id: proxy.frame(in: .named("root"))]
-                                        )
-                                    }
-                                )
-                                .onTapGesture { onSelect(conversation.id) }
-                                .onLongPressGesture(minimumDuration: 0.35) {
-                                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                    if let frame = frames[conversation.id] {
-                                        onLongPress(conversation, frame)
-                                    }
-                                }
-                        }
+                        normalListContent
                     }
 
-                    if trimmedQuery.isEmpty, store.supportsServerSessions {
+                    if trimmedQuery.isEmpty, !selectMode, store.supportsServerSessions {
                         serverSection
                     }
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 8)
+            }
+
+            if let undo = store.undoBanner {
+                undoToast(undo)
+            }
+
+            if selectMode {
+                batchActionBar
             }
         }
         .frame(width: width)
@@ -138,8 +142,30 @@ struct ConversationDrawer: View {
         .overlay(alignment: .trailing) {
             Rectangle().fill(Theme.hairline).frame(width: 1)
         }
+        .onChange(of: searchQuery) { _, newValue in
+            debounceTask?.cancel()
+            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                debouncedQuery = ""
+                return
+            }
+            debounceTask = Task {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled else { return }
+                await MainActor.run { debouncedQuery = newValue }
+            }
+        }
         .task {
             await store.refreshServerSessions()
+        }
+        .confirmationDialog("删除选中的 \(selectedIDs.count) 个对话？", isPresented: $confirmBatchDelete, titleVisibility: .visible) {
+            Button("删除", role: .destructive) {
+                store.batchDelete(selectedIDs)
+                selectedIDs.removeAll()
+                selectMode = false
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("删除后可在 5 秒内撤销。")
         }
         .alert("重命名会话", isPresented: renameBinding) {
             TextField("会话标题", text: $renameText)
@@ -163,6 +189,215 @@ struct ConversationDrawer: View {
         }
     }
 
+    // MARK: - Header & Batch Mode (R-06)
+
+    private var headerBar: some View {
+        HStack(spacing: 6) {
+            Text(selectMode ? "已选 \(selectedIDs.count) 项" : "对话")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.textSecondary)
+            Spacer(minLength: 6)
+            if !selectMode, let backend = store.activeBackend {
+                Text(backend.name.isEmpty ? "未命名服务器" : backend.name)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+                    .accessibilityIdentifier("drawer.server")
+            }
+            if trimmedQuery.isEmpty && !store.activeConversations.isEmpty {
+                Button(selectMode ? "完成" : "选择") {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        selectMode.toggle()
+                        selectedIDs.removeAll()
+                    }
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.accent)
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("drawer.selectMode")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 14)
+        .padding(.bottom, 10)
+    }
+
+    private var batchActionBar: some View {
+        let allSelected = !allSelectableIDs.isEmpty && selectedIDs == allSelectableIDs
+        return HStack(spacing: 10) {
+            Button(allSelected ? "取消全选" : "全选") {
+                if allSelected {
+                    selectedIDs.removeAll()
+                } else {
+                    selectedIDs = allSelectableIDs
+                }
+            }
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(Theme.accent)
+
+            Spacer(minLength: 4)
+
+            Button {
+                store.batchArchive(selectedIDs)
+                selectedIDs.removeAll()
+                selectMode = false
+            } label: {
+                Label("归档", systemImage: "archivebox")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(selectedIDs.isEmpty ? Theme.textSecondary : Theme.textPrimary)
+            }
+            .disabled(selectedIDs.isEmpty)
+
+            Button {
+                confirmBatchDelete = true
+            } label: {
+                Label("删除", systemImage: "trash")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(selectedIDs.isEmpty ? Theme.textSecondary : Theme.danger)
+            }
+            .disabled(selectedIDs.isEmpty)
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Theme.card)
+        .overlay(alignment: .top) {
+            Rectangle().fill(Theme.hairline).frame(height: 1)
+        }
+    }
+
+    private func undoToast(_ undo: AppStore.UndoDeleteBanner) -> some View {
+        HStack(spacing: 8) {
+            Text(undo.message)
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button("撤销") {
+                store.undoLastDelete()
+            }
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(Theme.accent)
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("drawer.undoDelete")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Theme.hairline, lineWidth: 1))
+        .padding(.horizontal, 10)
+        .padding(.bottom, 8)
+    }
+
+    // MARK: - Normal list with Pinned Section (R-06)
+
+    @ViewBuilder
+    private var normalListContent: some View {
+        let pinned = store.pinnedConversations
+        let regular = store.unpinnedConversations
+
+        if !pinned.isEmpty {
+            sectionLabel("已置顶")
+            ForEach(pinned) { conversation in
+                conversationRow(conversation, snippet: nil, showArchivedBadge: false)
+            }
+            if !regular.isEmpty {
+                sectionLabel("全部对话")
+            }
+        }
+
+        ForEach(regular) { conversation in
+            conversationRow(conversation, snippet: nil, showArchivedBadge: false)
+        }
+    }
+
+    private func sectionLabel(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(Theme.textSecondary.opacity(0.8))
+            .padding(.horizontal, 8)
+            .padding(.top, 8)
+            .padding(.bottom, 2)
+    }
+
+    // MARK: - Search Results Grouped by Server (R-07)
+
+    @ViewBuilder
+    private var searchResultsContent: some View {
+        if searchGroups.isEmpty {
+            VStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(Theme.textSecondary.opacity(0.65))
+                Text("没有找到与“\(trimmedQuery)”相关的对话")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.textSecondary)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 28)
+            .accessibilityIdentifier("drawer.search.empty")
+        } else {
+            ForEach(searchGroups) { group in
+                if searchGroups.count > 1 || group.backendID != store.activeBackendID {
+                    sectionLabel(group.backendName)
+                }
+                ForEach(group.hits) { hit in
+                    DrawerRow(conversation: hit.conversation,
+                              selected: group.backendID == store.activeBackendID && store.selectedID == hit.conversation.id,
+                              highlightQuery: trimmedQuery,
+                              snippet: hit.snippet,
+                              showArchivedBadge: hit.isArchived)
+                        .onTapGesture {
+                            if let onSelectSearchHit {
+                                onSelectSearchHit(hit)
+                            } else {
+                                store.openSearchHit(hit)
+                                onSelect(hit.conversation.id)
+                            }
+                        }
+                }
+            }
+        }
+    }
+
+    private func conversationRow(_ conversation: Conversation, snippet: String?, showArchivedBadge: Bool) -> some View {
+        let isChecked = selectedIDs.contains(conversation.id)
+        return DrawerRow(conversation: conversation,
+                         selected: !selectMode && store.selectedID == conversation.id,
+                         highlightQuery: trimmedQuery,
+                         snippet: snippet,
+                         showArchivedBadge: showArchivedBadge,
+                         selectMode: selectMode,
+                         checked: isChecked)
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: CellFramePreferenceKey.self,
+                        value: [conversation.id: proxy.frame(in: .named("root"))]
+                    )
+                }
+            )
+            .onTapGesture {
+                if selectMode {
+                    if isChecked { selectedIDs.remove(conversation.id) }
+                    else { selectedIDs.insert(conversation.id) }
+                } else {
+                    onSelect(conversation.id)
+                }
+            }
+            .onLongPressGesture(minimumDuration: 0.35) {
+                guard !selectMode else { return }
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                if let frame = frames[conversation.id] {
+                    onLongPress(conversation, frame)
+                }
+            }
+    }
+
+    // MARK: - Search bar & R-07 controls
+
     private var searchBar: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
@@ -177,6 +412,7 @@ struct ConversationDrawer: View {
             if !searchQuery.isEmpty {
                 Button {
                     searchQuery = ""
+                    debouncedQuery = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 13))
@@ -192,6 +428,41 @@ struct ConversationDrawer: View {
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.inputBG)
         )
+    }
+
+    private var searchControls: some View {
+        HStack(spacing: 6) {
+            ForEach(ConversationSearch.Scope.allCases) { scope in
+                Button {
+                    searchScope = scope
+                } label: {
+                    Text(scope.label)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(searchScope == scope ? Color.white : Theme.textSecondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule().fill(searchScope == scope ? Theme.accent : Theme.inputBG)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer(minLength: 4)
+            Button {
+                includeArchived.toggle()
+            } label: {
+                Text("含归档")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(includeArchived ? Color.white : Theme.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule().fill(includeArchived ? Theme.accent : Theme.inputBG)
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("drawer.search.includeArchived")
+        }
     }
 
     private var renameBinding: Binding<Bool> {
@@ -347,17 +618,40 @@ struct DrawerRow: View {
     let selected: Bool
     var highlightQuery: String = ""
     var snippet: String? = nil
+    var showArchivedBadge: Bool = false
+    var selectMode: Bool = false
+    var checked: Bool = false
 
     var body: some View {
         HStack(spacing: 8) {
+            if selectMode {
+                Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 16))
+                    .foregroundStyle(checked ? Theme.accent : Theme.textSecondary)
+            }
             VStack(alignment: .leading, spacing: 2) {
-                Text(Self.highlighted(conversation.title,
-                                      query: highlightQuery,
-                                      fontSize: 14,
-                                      baseWeight: selected ? .semibold : .regular,
-                                      baseColor: selected ? Theme.textPrimary : Theme.textSecondary))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                HStack(spacing: 4) {
+                    if conversation.isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(Theme.accent)
+                    }
+                    Text(Self.highlighted(conversation.title,
+                                          query: highlightQuery,
+                                          fontSize: 14,
+                                          baseWeight: selected ? .semibold : .regular,
+                                          baseColor: selected ? Theme.textPrimary : Theme.textSecondary))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if showArchivedBadge {
+                        Text("已归档")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(Theme.textSecondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Theme.stroke.opacity(0.1)))
+                    }
+                }
                 if let snippet, !snippet.isEmpty {
                     Text(Self.highlighted(snippet,
                                           query: highlightQuery,
@@ -412,14 +706,24 @@ struct DrawerRow: View {
     }
 }
 
-/// Actions for a local conversation: rename, archive (grey) and delete (red).
+/// Actions for a local conversation: pin/unpin (R-06), rename, archive, and delete.
 struct ConversationMenuCard: View {
+    var isPinned: Bool = false
+    var onTogglePin: (() -> Void)? = nil
     let onRename: () -> Void
     let onDelete: () -> Void
     let onArchive: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
+            if let onTogglePin {
+                row(title: isPinned ? "取消置顶" : "置顶",
+                    icon: isPinned ? "pin.slash" : "pin",
+                    color: Theme.accent,
+                    action: onTogglePin)
+                divider
+            }
+
             row(title: "重命名",
                 icon: "pencil",
                 color: Theme.textPrimary,
