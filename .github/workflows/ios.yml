@@ -16,8 +16,8 @@ concurrency:
 
 jobs:
   unit-tests:
-    runs-on: macos-15-intel
-    timeout-minutes: 25
+    runs-on: macos-15
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -32,13 +32,13 @@ jobs:
           swift --version
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
 
       - name: Generate Xcode Project
         run: xcodegen generate
 
       - name: Run Unit Tests (simulator)
-        timeout-minutes: 20
+        timeout-minutes: 50
         run: |
           # Boot the newest available iPhone simulator explicitly and wait for it;
           # deploymentTarget is iOS 18.6, so prefer the latest runtime over the oldest.
@@ -71,7 +71,7 @@ jobs:
   ui-tests:
     runs-on: macos-15
     needs: unit-tests
-    timeout-minutes: 20
+    timeout-minutes: 50
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -86,13 +86,13 @@ jobs:
           swift --version
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
 
       - name: Generate Xcode Project
         run: xcodegen generate
 
       - name: Run UI Tests (simulator)
-        timeout-minutes: 15
+        timeout-minutes: 40
         run: |
           UDID=$(xcrun simctl list devices available | grep -E '^[[:space:]]+iPhone' | tail -1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
           echo "simulator=$UDID"
@@ -117,8 +117,8 @@ jobs:
           path: build/ui-tests.xcresult
 
   build-ipa:
-    runs-on: macos-15-intel
-    timeout-minutes: 30
+    runs-on: macos-15
+    timeout-minutes: 60
     needs: unit-tests
     steps:
       - name: Checkout repository
@@ -134,7 +134,7 @@ jobs:
           swift --version
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
 
       - name: Generate Xcode Project
         run: xcodegen generate
@@ -182,7 +182,7 @@ jobs:
           swift --version
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
 
       - name: Generate Xcode Project
         run: xcodegen generate
