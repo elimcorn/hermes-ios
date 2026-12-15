@@ -313,7 +313,6 @@ struct CapabilitiesView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
-        .accessibilityIdentifier("capability.skill.\(skill.name)")
     }
 
     private func toolsetRow(_ toolset: ToolsetInfo) -> some View {
@@ -422,7 +421,6 @@ struct CapabilitiesView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityIdentifier("capability.toolset.\(toolset.name)")
     }
 
     private func statusPill(_ text: String, color: Color) -> some View {

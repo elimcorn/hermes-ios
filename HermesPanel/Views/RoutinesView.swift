@@ -388,7 +388,6 @@ struct RoutinesView: View {
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
-        .accessibilityIdentifier("routine.\(job.id)")
     }
 
     private func actionButton(_ title: String, action: @escaping () -> Void) -> some View {
