@@ -137,23 +137,16 @@ struct RootView: View {
 
     /// Appearance changes are driven solely by window-level `overrideUserInterfaceStyle`
     /// (avoiding conflicts with SwiftUI's `.preferredColorScheme` on sheets and when
-    /// returning to `.system`), plus keyboard appearance sync.
+    /// returning to `.system`). The keyboard follows the window's user interface style;
+    /// do not set `keyboardAppearance` through `UIAppearance` — it is not an appearance
+    /// property and UIKit asserts at runtime when applying it.
     static func applyWindowAppearance(_ appearance: AppAppearance) {
         let style: UIUserInterfaceStyle
-        let keyboard: UIKeyboardAppearance
         switch appearance {
-        case .system:
-            style = .unspecified
-            keyboard = .default
-        case .light:
-            style = .light
-            keyboard = .light
-        case .dark:
-            style = .dark
-            keyboard = .dark
+        case .system: style = .unspecified
+        case .light: style = .light
+        case .dark: style = .dark
         }
-        UITextField.appearance().keyboardAppearance = keyboard
-        UITextView.appearance().keyboardAppearance = keyboard
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene else { continue }
             for window in windowScene.windows {
