@@ -1033,7 +1033,8 @@ struct ChatView: View {
                 pending.append(ChatAttachment(name: name, kind: .image, data: prepared))
                 warnIfOversized(prepared)
             } else {
-                let attachment = AttachmentPrep.classifyFile(name: name, data: data)
+                let classified = AttachmentPrep.classifyFile(name: name, data: data)
+                let attachment = classified.attachment
                 if attachment.isTruncated == true { truncatedCount += 1 }
                 if attachment.placeholderNote != nil { placeholderCount += 1 }
                 pending.append(attachment)

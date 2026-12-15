@@ -234,7 +234,7 @@ struct JobRunsView: View {
         do {
             let page = try await store.fetchJobRuns(jobID: job.id, limit: 20, before: nil)
             runs = page.runs
-            hasMore = page.hasMore
+            hasMore = page.hasMore ?? false
             nextBefore = page.nextBefore
             errorMessage = nil
             loadedOnce = true
@@ -252,7 +252,7 @@ struct JobRunsView: View {
             let tail = runs.filter { !incomingIDs.contains($0.id) }
             runs = page.runs + tail
             if tail.isEmpty {
-                hasMore = page.hasMore
+                hasMore = page.hasMore ?? false
                 nextBefore = page.nextBefore
             }
         } catch {}
@@ -268,7 +268,7 @@ struct JobRunsView: View {
             for item in page.runs where existing.insert(item.id).inserted {
                 runs.append(item)
             }
-            hasMore = page.hasMore
+            hasMore = page.hasMore ?? false
             nextBefore = page.nextBefore
             errorMessage = nil
         } catch is CancellationError {

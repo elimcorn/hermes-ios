@@ -2,6 +2,13 @@ import Foundation
 import SwiftUI
 import UIKit
 
+/// Request payload budgets. Kept outside the main-actor class so the pure
+/// payload builder can use them as default arguments.
+enum PayloadBudget {
+    static let defaultImageTurnBudget = 4
+    static let fileCharBudget = 60_000
+}
+
 @MainActor
 final class AppStore: ObservableObject {
     @Published private(set) var conversations: [Conversation] = []
@@ -83,11 +90,11 @@ final class AppStore: ObservableObject {
     private static let flushInterval: TimeInterval = 0.05
 
     /// Default number of newest user turns that keep their images in the request body.
-    static let defaultImageTurnBudget = 4
+    static let defaultImageTurnBudget = PayloadBudget.defaultImageTurnBudget
 
     /// Total characters of attached file bodies in one request. Allocated newest
     /// first, so a long conversation keeps the freshest files instead of the oldest.
-    private static let fileCharBudget = 60_000
+    private static let fileCharBudget = PayloadBudget.fileCharBudget
 
     static var isDemoMode: Bool {
         ProcessInfo.processInfo.arguments.contains("-uiDemo")
@@ -2112,7 +2119,7 @@ final class AppStore: ObservableObject {
                                  includeAttachments: Bool = true) -> [[String: Any]] {
         Self.buildPayloadMessages(messages,
                                   imageTurnBudget: imageTurnBudget,
-                                  fileCharBudget: Self.fileCharBudget,
+                                  fileCharBudget: PayloadBudget.fileCharBudget,
                                   includeAttachments: includeAttachments).payload
     }
 
@@ -2120,8 +2127,8 @@ final class AppStore: ObservableObject {
     /// user turns (replacing older images with text placeholders), and omits all
     /// attachment payloads when `includeAttachments` is false (continuation retries).
     static func buildPayloadMessages(_ messages: [ChatMessage],
-                                     imageTurnBudget: Int = defaultImageTurnBudget,
-                                     fileCharBudget: Int = fileCharBudget,
+                                     imageTurnBudget: Int = PayloadBudget.defaultImageTurnBudget,
+                                     fileCharBudget: Int = PayloadBudget.fileCharBudget,
                                      includeAttachments: Bool = true) -> (payload: [[String: Any]], omittedImages: Int) {
         var remainingImageTurns = includeAttachments ? max(imageTurnBudget, 0) : 0
         var keepImages = Set<String>()
