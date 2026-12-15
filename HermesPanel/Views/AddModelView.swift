@@ -1,9 +1,9 @@
 import SwiftUI
+import ChunUI
 
 /// 添加 / 编辑一个自定义端点。编辑时 Key 留空表示沿用原钥匙串里的值。
 struct AddModelView: View {
     @EnvironmentObject private var store: AppStore
-    @Environment(\.dismiss) private var dismiss
 
     private let editing: ModelEntry?
 
@@ -13,22 +13,35 @@ struct AddModelView: View {
     @State private var key: String
     @State private var error: String?
 
+    private struct Draft: Equatable {
+        let name: String
+        let modelID: String
+        let address: String
+        let key: String
+    }
+
+    private let baseline: Draft
+
     init(editing: ModelEntry? = nil) {
         self.editing = editing
-        _name = State(initialValue: editing?.provider ?? "")
-        _modelID = State(initialValue: editing?.model ?? "")
-        _address = State(initialValue: editing?.baseURL ?? "")
+        let initialName = editing?.provider ?? ""
+        let initialModelID = editing?.model ?? ""
+        let initialAddress = editing?.baseURL ?? ""
+        _name = State(initialValue: initialName)
+        _modelID = State(initialValue: initialModelID)
+        _address = State(initialValue: initialAddress)
         _key = State(initialValue: "")
         _error = State(initialValue: nil)
+        self.baseline = Draft(name: initialName, modelID: initialModelID, address: initialAddress, key: "")
+    }
+
+    private var currentDraft: Draft {
+        Draft(name: name, modelID: modelID, address: address, key: key)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            DarkHeader(title: editing == nil ? "添加模型" : "编辑模型",
-                       leadingTitle: "取消",
-                       onLeading: { dismiss() },
-                       trailingTitle: "保存",
-                       onTrailing: save)
+            CCEditSheetHeader(title: editing == nil ? "添加模型" : "编辑模型")
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -49,23 +62,25 @@ struct AddModelView: View {
 
                     if let error {
                         Text(error)
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.danger)
+                            .ccText(font: .cc.sm, color: .cc.destructive)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
                     Text("模型 ID 是请求里真正发给接口的名字，单独填写后才能和显示名字区分开；留空则沿用名字。新模型直接请求该地址的 /chat/completions，Key 只保存在本机钥匙串。")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.textSecondary)
+                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(16)
             }
         }
-        .background(Theme.bg)
+        .background(Color.cc.background)
+        .ccEditSheetDirty(currentDraft, baseline: baseline)
+        .ccEditSheetSave {
+            await performSave()
+        }
     }
 
-    private func save() {
+    private func performSave() async -> Bool {
         let failure: String?
         if let editing {
             failure = store.updateCustomModel(editing,
@@ -81,8 +96,8 @@ struct AddModelView: View {
         }
         if let failure {
             error = failure
-        } else {
-            dismiss()
+            return false
         }
+        return true
     }
 }

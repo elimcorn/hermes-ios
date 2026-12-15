@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import ChunUI
 
 extension UIColor {
     convenience init(hex: UInt32, alpha: CGFloat = 1) {
@@ -31,42 +32,43 @@ extension Color {
     }
 }
 
-/// Telegram-flavoured palette that adapts to the system light/dark appearance.
+/// Semantic palette shim backed by ChunUI (`Color.cc.*`) with Hermes Panel's single brand accent.
 enum Theme {
-    static let bg = Color.adaptive(light: 0xF1F4F8, dark: 0x0E1621)
-    static let chatBG = Color.adaptive(light: 0xFFFFFF, dark: 0x17212B)
-    static let sidebarBG = Color.adaptive(light: 0xE9EEF4, dark: 0x0E1621)
-    static let barBG = Color.adaptive(light: 0xFCFDFE, dark: 0x17212B)
-    static let cellBG = Color.adaptive(light: 0xFFFFFF, dark: 0x1A2430)
-    static let cellSelected = Color.adaptive(light: 0xD9E8FA, dark: 0x22303F)
-    static let card = Color.adaptive(light: 0xFFFFFF, dark: 0x1C2733)
-    static let cardMuted = Color.adaptive(light: 0xEDF1F6, dark: 0x18222E)
-    static let inputBG = Color.adaptive(light: 0xEFF3F8, dark: 0x1F2C38)
-    static let accent = Color.adaptive(light: 0x2C8BE8, dark: 0x3FA5F5)
-    static let danger = Color.adaptive(light: 0xE0484D, dark: 0xFF5A5A)
-    static let online = Color.adaptive(light: 0x22A06B, dark: 0x3BD18A)
-    static let warning = Color.adaptive(light: 0xD97706, dark: 0xF59E0B)
-    static let bubbleOut = Color.adaptive(light: 0xD8E9FB, dark: 0x2B5278)
-    static let bubbleIn = Color.adaptive(light: 0xF2F5F9, dark: 0x182533)
-    static let textPrimary = Color.adaptive(light: 0x16202B, dark: 0xE9EEF3)
-    static let textSecondary = Color.adaptive(light: 0x6B7B8C, dark: 0x7D8E9E)
-    static let hairline = Color.adaptive(light: 0xDBE2EB, dark: 0x0B121A)
-    static let stroke = Color.adaptive(light: 0x0F2233, dark: 0xFFFFFF)
-    /// The gear above the plus button: a deep grey circle in both schemes.
-    static let gearBG = Color.adaptive(light: 0x5A6774, dark: 0x2B3745)
+    /// Hermes Panel's single brand accent passed into `CCColors.primary`.
+    static let brandAccent = Color.adaptive(light: 0x2C8BE8, dark: 0x3FA5F5)
 
-    /// Frosted-glass picker: the old white tints washed out in light mode and
-    /// turned the whole panel milky in dark mode. Resolve per scheme instead.
-    static let glassTint = Color.adaptive(light: 0xFFFFFF, dark: 0x0C141D)
-    static let glassStroke = Color.adaptive(light: 0x0F2233, dark: 0xFFFFFF)
-    static let glassDivider = Color.adaptive(light: 0x0F2233, dark: 0xFFFFFF)
-    static let glassField = Color.adaptive(light: 0x0F2233, dark: 0xFFFFFF)
+    static var bg: Color { Color.cc.background }
+    static var chatBG: Color { Color.cc.background }
+    static var sidebarBG: Color { Color.cc.sidebarBg }
+    static var barBG: Color { Color.cc.panel }
+    static var cellBG: Color { Color.cc.card }
+    static var cellSelected: Color { Color.cc.primary.opacity(0.14) }
+    static var card: Color { Color.cc.card }
+    static var cardMuted: Color { Color.cc.muted }
+    static var inputBG: Color { Color.cc.input }
+    static var accent: Color { Color.cc.primary }
+    static var danger: Color { Color.cc.destructive }
+    static var online: Color { Color.cc.success }
+    static var warning: Color { Color.cc.warning }
+    static var bubbleOut: Color { Color.cc.primary.opacity(0.16) }
+    static var bubbleIn: Color { Color.cc.card }
+    static var textPrimary: Color { Color.cc.foreground }
+    static var textSecondary: Color { Color.cc.mutedForeground }
+    static var hairline: Color { Color.cc.border }
+    static var stroke: Color { Color.cc.foreground }
+    static var gearBG: Color { Color.cc.sidebarAccent }
 
-    static let codeBG = Color.adaptive(light: 0xE4EAF0, dark: 0x101923)
-    static let textTertiary = Color.adaptive(light: 0x596A7C, dark: 0xA1AFBD)
+    /// Frosted-glass picker tokens backed by ChunUI semantic colors.
+    static var glassTint: Color { Color.cc.card }
+    static var glassStroke: Color { Color.cc.border }
+    static var glassDivider: Color { Color.cc.border }
+    static var glassField: Color { Color.cc.muted }
+
+    static var codeBG: Color { Color.cc.muted }
+    static var textTertiary: Color { Color.cc.mutedForeground.opacity(0.85) }
     static let drawerWidth: CGFloat = 304
 
-    static var bubbleStroke: Color { stroke.opacity(0.07) }
+    static var bubbleStroke: Color { Color.cc.border.opacity(0.75) }
 }
 
 struct AvatarView: View {
@@ -77,7 +79,7 @@ struct AvatarView: View {
             Circle()
                 .fill(
                     LinearGradient(
-                        colors: [Color(hex: 0x5FC0FF), Color(hex: 0x2A6FDB)],
+                        colors: [Color.cc.primary.opacity(0.82), Color.cc.primary],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
@@ -87,8 +89,8 @@ struct AvatarView: View {
                 .foregroundStyle(.white)
         }
         .frame(width: size, height: size)
-        .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 1))
-        .shadow(color: Color(hex: 0x2A6FDB).opacity(0.25), radius: 6, y: 2)
+        .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 1))
+        .shadow(color: Color.cc.primary.opacity(0.24), radius: 6, y: 2)
         .accessibilityLabel("Hermes 头像")
     }
 }
@@ -102,8 +104,7 @@ struct SectionTitle: View {
 
     var body: some View {
         Text(text)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(Theme.textSecondary)
+            .ccText(font: .cc.smBold, color: .cc.mutedForeground)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, 4)
     }
@@ -115,11 +116,10 @@ struct DatePill: View {
 
     var body: some View {
         Text(Self.format(date))
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(Theme.textSecondary)
+            .ccText(font: .cc.sm, color: .cc.mutedForeground)
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
-            .background(Capsule().fill(Theme.cardMuted))
+            .background(Capsule().fill(Color.cc.muted))
             .frame(maxWidth: .infinity)
             .padding(.vertical, 2)
     }

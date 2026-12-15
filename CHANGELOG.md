@@ -1,5 +1,12 @@
 # 更新记录
 
+## 1.24 (Build 39) — ChunUI 完整接入与展示层统一
+
+- **依赖与系统基线**：`deploymentTarget.iOS` 升至 `18.6`，在 `project.yml` 接入唯一设计系统依赖 `ChunUI`（`https://github.com/liseami/ChunUI`, `main`），CI 自动选用支持 Swift 6.2 / iOS 18.6+ 的最新 Xcode 与模拟器。
+- **桥接与主题令牌**：新增 `HermesPanel/App/ChunUIBridge.swift`，统一配置 `CCColors`（保留 Hermes 品牌强调色 `Theme.brandAccent`）、中文化 `CCStrings`、顶部胶囊 Toast 路由、命令式分享与文本输入 Sheet；`HermesPanelApp` / `SceneDelegate` 挂载 `CCToastWindow` 与 `CCAlertWindow`；`Theme.swift` 重构为 `Color.cc.*` 语义色薄适配层。
+- **全量替换系统弹窗（0 `.sheet`/`.alert`/`.confirmationDialog`）**：将 10 个视图中全部 30 处系统弹窗迁移至 `AppHelper.shared.presentSheet(...)`、`AppHelper.shared.showBottomAlert(...)`、`CCToastCenter.shared.show(...)` 及 `ChunUIBridge.presentShareSheet(...)`；`store.notice` 全面接入顶部胶囊 Toast 可见提示。
+- **组件与编辑 Sheet 升级**：设置页升级为 `CCFormSection` / `CCFormRow` / `CCSegmentedControl`；模型编辑、服务器增改、定时任务编辑接入 `CCEditSheetHeader` + `.ccEditSheetDirty` + `.ccEditSheetSave` 脏态保护协议；`TypingBubble` 移除 `.repeatForever()`，改为 `TimelineView` 时钟取模动画；全量 UI 测试 `accessibilityIdentifier` 保持不变。
+
 ## 1.23 (Build 38) - 2026-12-15
 
 ### Added

@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import ChunUI
 
 struct CellFramePreferenceKey: PreferenceKey {
     static var defaultValue: [String: CGRect] = [:]
@@ -50,11 +51,6 @@ struct ConversationDrawer: View {
     // R-06 Batch selection mode
     @State private var selectMode = false
     @State private var selectedIDs: Set<String> = []
-    @State private var confirmBatchDelete = false
-
-    @State private var renameTarget: ServerSession?
-    @State private var renameText = ""
-    @State private var deleteTarget: ServerSession?
 
     private var trimmedQuery: String {
         debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -76,22 +72,24 @@ struct ConversationDrawer: View {
 
             if !selectMode {
                 Button(action: onNew) {
-                    HStack(spacing: 7) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 12, weight: .bold))
+                    HStack(spacing: 8) {
+                        PikaIcon(PikaIcon.Name.plus, size: 15, color: .cc.primary)
                         Text("新建对话")
-                            .font(.system(size: 14, weight: .semibold))
+                            .ccText(font: .cc.baseBold, color: .cc.primary)
                         Spacer(minLength: 0)
                     }
-                    .foregroundStyle(Theme.accent)
                     .padding(.horizontal, 12)
-                    .frame(height: 42)
+                    .frame(height: 44)
                     .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.cellBG)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(Color.cc.border, lineWidth: 1)
                     )
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(CCNeoPressStyle())
                 .padding(.horizontal, 12)
                 .accessibilityIdentifier("drawer.new")
                 .accessibilityLabel("新建对话")
@@ -108,7 +106,7 @@ struct ConversationDrawer: View {
             }
 
             Rectangle()
-                .fill(Theme.hairline)
+                .fill(Color.cc.border)
                 .frame(height: 1)
                 .padding(.top, 10)
 
@@ -138,9 +136,9 @@ struct ConversationDrawer: View {
         }
         .frame(width: width)
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(Theme.sidebarBG.ignoresSafeArea(edges: .vertical))
+        .background(Color.cc.sidebarBg.ignoresSafeArea(edges: .vertical))
         .overlay(alignment: .trailing) {
-            Rectangle().fill(Theme.hairline).frame(width: 1)
+            Rectangle().fill(Color.cc.border).frame(width: 1)
         }
         .onChange(of: searchQuery) { _, newValue in
             debounceTask?.cancel()
@@ -157,36 +155,6 @@ struct ConversationDrawer: View {
         .task {
             await store.refreshServerSessions()
         }
-        .confirmationDialog("删除选中的 \(selectedIDs.count) 个对话？", isPresented: $confirmBatchDelete, titleVisibility: .visible) {
-            Button("删除", role: .destructive) {
-                store.batchDelete(selectedIDs)
-                selectedIDs.removeAll()
-                selectMode = false
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("删除后可在 5 秒内撤销。")
-        }
-        .alert("重命名会话", isPresented: renameBinding) {
-            TextField("会话标题", text: $renameText)
-            Button("保存") {
-                guard let target = renameTarget else { return }
-                let title = renameText
-                renameTarget = nil
-                Task { await store.renameServerSession(sessionID: target.id, title: title) }
-            }
-            Button("取消", role: .cancel) { renameTarget = nil }
-        }
-        .alert("删除服务器会话？", isPresented: deleteBinding) {
-            Button("删除", role: .destructive) {
-                guard let target = deleteTarget else { return }
-                deleteTarget = nil
-                Task { await store.deleteServerSession(sessionID: target.id) }
-            }
-            Button("取消", role: .cancel) { deleteTarget = nil }
-        } message: {
-            Text("会话会从服务器彻底删除，Telegram、CLI 和桌面端都将看不到它。")
-        }
     }
 
     // MARK: - Header & Batch Mode (R-06)
@@ -194,25 +162,23 @@ struct ConversationDrawer: View {
     private var headerBar: some View {
         HStack(spacing: 6) {
             Text(selectMode ? "已选 \(selectedIDs.count) 项" : "对话")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Theme.textSecondary)
+                .ccText(font: .cc.smBold, color: .cc.mutedForeground)
             Spacer(minLength: 6)
             if !selectMode, let backend = store.activeBackend {
                 Text(backend.name.isEmpty ? "未命名服务器" : backend.name)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.textSecondary)
+                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
                     .lineLimit(1)
                     .accessibilityIdentifier("drawer.server")
             }
             if trimmedQuery.isEmpty && !store.activeConversations.isEmpty {
                 Button(selectMode ? "完成" : "选择") {
-                    withAnimation(.easeInOut(duration: 0.16)) {
+                    withAnimation(CCMotion.reveal) {
                         selectMode.toggle()
                         selectedIDs.removeAll()
                     }
                 }
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Theme.accent)
+                .font(.cc.smBold)
+                .foregroundStyle(Color.cc.primary)
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("drawer.selectMode")
             }
@@ -232,8 +198,8 @@ struct ConversationDrawer: View {
                     selectedIDs = allSelectableIDs
                 }
             }
-            .font(.system(size: 12.5, weight: .medium))
-            .foregroundStyle(Theme.accent)
+            .font(.cc.smBold)
+            .foregroundStyle(Color.cc.primary)
 
             Spacer(minLength: 4)
 
@@ -242,49 +208,63 @@ struct ConversationDrawer: View {
                 selectedIDs.removeAll()
                 selectMode = false
             } label: {
-                Label("归档", systemImage: "archivebox")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(selectedIDs.isEmpty ? Theme.textSecondary : Theme.textPrimary)
+                HStack(spacing: 4) {
+                    PikaIcon(PikaIcon.Name.folder, size: 14, color: selectedIDs.isEmpty ? .cc.mutedForeground : .cc.foreground)
+                    Text("归档")
+                        .ccText(font: .cc.smBold, color: selectedIDs.isEmpty ? .cc.mutedForeground : .cc.foreground)
+                }
             }
             .disabled(selectedIDs.isEmpty)
 
             Button {
-                confirmBatchDelete = true
+                let ids = selectedIDs
+                AppHelper.shared.showBottomAlert(
+                    title: "删除选中的 \(ids.count) 个对话？",
+                    message: "删除后可在 5 秒内撤销。",
+                    actions: [
+                        CCAlertAction(title: "删除", role: .destructive) {
+                            store.batchDelete(ids)
+                            selectedIDs.removeAll()
+                            selectMode = false
+                        }
+                    ]
+                )
             } label: {
-                Label("删除", systemImage: "trash")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(selectedIDs.isEmpty ? Theme.textSecondary : Theme.danger)
+                HStack(spacing: 4) {
+                    PikaIcon(PikaIcon.Name.trash, size: 14, color: selectedIDs.isEmpty ? .cc.mutedForeground : .cc.destructive)
+                    Text("删除")
+                        .ccText(font: .cc.smBold, color: selectedIDs.isEmpty ? .cc.mutedForeground : .cc.destructive)
+                }
             }
             .disabled(selectedIDs.isEmpty)
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(Theme.card)
+        .background(Color.cc.card)
         .overlay(alignment: .top) {
-            Rectangle().fill(Theme.hairline).frame(height: 1)
+            Rectangle().fill(Color.cc.border).frame(height: 1)
         }
     }
 
     private func undoToast(_ undo: AppStore.UndoDeleteBanner) -> some View {
         HStack(spacing: 8) {
             Text(undo.message)
-                .font(.system(size: 12))
-                .foregroundStyle(Theme.textPrimary)
+                .ccText(font: .cc.sm, color: .cc.foreground)
                 .lineLimit(1)
             Spacer(minLength: 4)
             Button("撤销") {
                 store.undoLastDelete()
             }
-            .font(.system(size: 12.5, weight: .semibold))
-            .foregroundStyle(Theme.accent)
+            .font(.cc.smBold)
+            .foregroundStyle(Color.cc.primary)
             .buttonStyle(.plain)
             .accessibilityIdentifier("drawer.undoDelete")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Theme.hairline, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.cc.card))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
         .padding(.horizontal, 10)
         .padding(.bottom, 8)
     }
@@ -313,8 +293,7 @@ struct ConversationDrawer: View {
 
     private func sectionLabel(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(Theme.textSecondary.opacity(0.8))
+            .ccText(font: .cc.smBold, color: .cc.mutedForeground)
             .padding(.horizontal, 8)
             .padding(.top, 8)
             .padding(.bottom, 2)
@@ -326,12 +305,9 @@ struct ConversationDrawer: View {
     private var searchResultsContent: some View {
         if searchGroups.isEmpty {
             VStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(Theme.textSecondary.opacity(0.65))
+                PikaIcon(PikaIcon.Name.search, size: 20, color: .cc.mutedForeground)
                 Text("没有找到与“\(trimmedQuery)”相关的对话")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Theme.textSecondary)
+                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
                     .multilineTextAlignment(.center)
             }
             .frame(maxWidth: .infinity)
@@ -389,7 +365,7 @@ struct ConversationDrawer: View {
             }
             .onLongPressGesture(minimumDuration: 0.35) {
                 guard !selectMode else { return }
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                AppHelper.shared.mada(.medium)
                 if let frame = frames[conversation.id] {
                     onLongPress(conversation, frame)
                 }
@@ -400,12 +376,10 @@ struct ConversationDrawer: View {
 
     private var searchBar: some View {
         HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Theme.textSecondary)
+            PikaIcon(PikaIcon.Name.search, size: 14, color: .cc.mutedForeground)
             TextField("搜索对话标题或内容", text: $searchQuery)
-                .font(.system(size: 13))
-                .foregroundStyle(Theme.textPrimary)
+                .font(.cc.sm)
+                .foregroundStyle(Color.cc.foreground)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .accessibilityIdentifier("drawer.search")
@@ -414,9 +388,7 @@ struct ConversationDrawer: View {
                     searchQuery = ""
                     debouncedQuery = ""
                 } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 13))
-                        .foregroundStyle(Theme.textSecondary)
+                    PikaIcon(PikaIcon.Name.close, size: 13, color: .cc.mutedForeground)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清空搜索")
@@ -426,7 +398,10 @@ struct ConversationDrawer: View {
         .padding(.horizontal, 10)
         .frame(height: 36)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.inputBG)
+            RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.cc.input)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.cc.border, lineWidth: 1)
         )
     }
 
@@ -437,12 +412,12 @@ struct ConversationDrawer: View {
                     searchScope = scope
                 } label: {
                     Text(scope.label)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(searchScope == scope ? Color.white : Theme.textSecondary)
+                        .font(.cc.sm)
+                        .foregroundStyle(searchScope == scope ? Color.cc.primaryForeground : Color.cc.mutedForeground)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(
-                            Capsule().fill(searchScope == scope ? Theme.accent : Theme.inputBG)
+                            Capsule().fill(searchScope == scope ? Color.cc.primary : Color.cc.muted)
                         )
                 }
                 .buttonStyle(.plain)
@@ -452,25 +427,17 @@ struct ConversationDrawer: View {
                 includeArchived.toggle()
             } label: {
                 Text("含归档")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(includeArchived ? Color.white : Theme.textSecondary)
+                    .font(.cc.sm)
+                    .foregroundStyle(includeArchived ? Color.cc.primaryForeground : Color.cc.mutedForeground)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(
-                        Capsule().fill(includeArchived ? Theme.accent : Theme.inputBG)
+                        Capsule().fill(includeArchived ? Color.cc.primary : Color.cc.muted)
                     )
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("drawer.search.includeArchived")
         }
-    }
-
-    private var renameBinding: Binding<Bool> {
-        Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } })
-    }
-
-    private var deleteBinding: Binding<Bool> {
-        Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } })
     }
 
     // MARK: - Server sessions
@@ -480,11 +447,9 @@ struct ConversationDrawer: View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
                 Text("服务器会话")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Theme.textSecondary)
+                    .ccText(font: .cc.smBold, color: .cc.mutedForeground)
                 Text("与 Telegram / CLI 共用")
-                    .font(.system(size: 10))
-                    .foregroundStyle(Theme.textSecondary.opacity(0.65))
+                    .ccText(font: .cc.sm, color: .cc.mutedForeground.opacity(0.75))
                     .lineLimit(1)
                 Spacer(minLength: 0)
                 Button {
@@ -495,9 +460,7 @@ struct ConversationDrawer: View {
                             .controlSize(.mini)
                             .frame(width: 16, height: 16)
                     } else {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Theme.accent)
+                        PikaIcon(PikaIcon.Name.refresh, size: 14, color: .cc.primary)
                             .frame(width: 16, height: 16)
                     }
                 }
@@ -511,15 +474,13 @@ struct ConversationDrawer: View {
 
             if let error = store.serverSessionsError {
                 Text(error)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.danger)
+                    .ccText(font: .cc.sm, color: .cc.destructive)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 6)
                     .lineLimit(3)
             } else if store.serverSessions.isEmpty {
                 Text(store.serverSessionsLoading ? "正在读取…" : "服务器上还没有会话")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.textSecondary)
+                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 8)
             } else {
@@ -531,10 +492,16 @@ struct ConversationDrawer: View {
                         .onTapGesture { onOpenServer(session) }
                         .contextMenu {
                             Button {
-                                renameTarget = session
-                                renameText = session.title ?? session.displayTitle
+                                ChunUIBridge.presentTextPrompt(
+                                    title: "重命名会话",
+                                    placeholder: "会话标题",
+                                    initialText: session.title ?? session.displayTitle,
+                                    confirmTitle: "保存"
+                                ) { title in
+                                    Task { await store.renameServerSession(sessionID: session.id, title: title) }
+                                }
                             } label: {
-                                Label("重命名", systemImage: "pencil")
+                                Label("重命名", pika: PikaIcon.Name.edit)
                             }
                             Button {
                                 onForkServer(session)
@@ -542,9 +509,17 @@ struct ConversationDrawer: View {
                                 Label("创建分支", systemImage: "arrow.triangle.branch")
                             }
                             Button(role: .destructive) {
-                                deleteTarget = session
+                                AppHelper.shared.showBottomAlert(
+                                    title: "删除服务器会话？",
+                                    message: "会话会从服务器彻底删除，Telegram、CLI 和桌面端都将看不到它。",
+                                    actions: [
+                                        CCAlertAction(title: "删除", role: .destructive) {
+                                            Task { await store.deleteServerSession(sessionID: session.id) }
+                                        }
+                                    ]
+                                )
                             } label: {
-                                Label("删除", systemImage: "trash")
+                                Label("删除", pika: PikaIcon.Name.trash)
                             }
                         }
                 }
@@ -564,30 +539,26 @@ struct ServerSessionRow: View {
 
     var body: some View {
         HStack(spacing: 9) {
-            Image(systemName: "server.rack")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(bound ? Theme.accent : Theme.textSecondary)
+            PikaIcon(PikaIcon.Name.save, size: 15, color: bound ? .cc.primary : .cc.mutedForeground)
                 .frame(width: 16)
             VStack(alignment: .leading, spacing: 2) {
                 Text(session.displayTitle)
-                    .font(.system(size: 14, weight: selected ? .semibold : .regular))
-                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+                    .font(selected ? .cc.baseBold : .cc.base)
+                    .foregroundStyle(selected ? Color.cc.foreground : Color.cc.mutedForeground)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Text(subtitle)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.textSecondary.opacity(0.75))
+                    .ccText(font: .cc.sm, color: .cc.mutedForeground.opacity(0.8))
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
             Spacer(minLength: 0)
             if bound {
                 Text("已打开")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Theme.accent)
+                    .ccText(font: .cc.smBold, color: .cc.primary)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(Capsule().fill(Theme.accent.opacity(0.14)))
+                    .background(Capsule().fill(Color.cc.primary.opacity(0.14)))
             }
         }
         .padding(.horizontal, 9)
@@ -627,37 +598,36 @@ struct DrawerRow: View {
             if selectMode {
                 Image(systemName: checked ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 16))
-                    .foregroundStyle(checked ? Theme.accent : Theme.textSecondary)
+                    .foregroundStyle(checked ? Color.cc.primary : Color.cc.mutedForeground)
             }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     if conversation.isPinned {
                         Image(systemName: "pin.fill")
                             .font(.system(size: 9.5))
-                            .foregroundStyle(Theme.accent)
+                            .foregroundStyle(Color.cc.primary)
                     }
                     Text(Self.highlighted(conversation.title,
                                           query: highlightQuery,
-                                          fontSize: 14,
+                                          fontSize: 15,
                                           baseWeight: selected ? .semibold : .regular,
-                                          baseColor: selected ? Theme.textPrimary : Theme.textSecondary))
+                                          baseColor: selected ? Color.cc.foreground : Color.cc.mutedForeground))
                         .lineLimit(1)
                         .truncationMode(.tail)
                     if showArchivedBadge {
                         Text("已归档")
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(Theme.textSecondary)
+                            .ccText(font: .cc.sm, color: .cc.mutedForeground)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
-                            .background(Capsule().fill(Theme.stroke.opacity(0.1)))
+                            .background(Capsule().fill(Color.cc.muted))
                     }
                 }
                 if let snippet, !snippet.isEmpty {
                     Text(Self.highlighted(snippet,
                                           query: highlightQuery,
-                                          fontSize: 11.5,
+                                          fontSize: 12.5,
                                           baseWeight: .regular,
-                                          baseColor: Theme.textSecondary.opacity(0.8)))
+                                          baseColor: Color.cc.mutedForeground.opacity(0.85)))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -674,7 +644,7 @@ struct DrawerRow: View {
         .overlay(alignment: .leading) {
             if selected {
                 Capsule()
-                    .fill(Theme.accent)
+                    .fill(Color.cc.primary)
                     .frame(width: 3, height: 22)
             }
         }
@@ -697,7 +667,7 @@ struct DrawerRow: View {
               let range = text.range(of: query, options: .caseInsensitive, range: cursor..<text.endIndex) {
             if let lower = AttributedString.Index(range.lowerBound, within: result),
                let upper = AttributedString.Index(range.upperBound, within: result) {
-                result[lower..<upper].foregroundColor = Theme.accent
+                result[lower..<upper].foregroundColor = Color.cc.primary
                 result[lower..<upper].font = .system(size: fontSize, weight: .semibold)
             }
             cursor = range.upperBound
@@ -717,64 +687,80 @@ struct ConversationMenuCard: View {
     var body: some View {
         VStack(spacing: 0) {
             if let onTogglePin {
-                row(title: isPinned ? "取消置顶" : "置顶",
-                    icon: isPinned ? "pin.slash" : "pin",
-                    color: Theme.accent,
-                    action: onTogglePin)
+                sfRow(title: isPinned ? "取消置顶" : "置顶",
+                      icon: isPinned ? "pin.slash" : "pin",
+                      color: Color.cc.primary,
+                      action: onTogglePin)
                 divider
             }
 
-            row(title: "重命名",
-                icon: "pencil",
-                color: Theme.textPrimary,
-                action: onRename)
+            pikaRow(title: "重命名",
+                    icon: PikaIcon.Name.edit,
+                    color: Color.cc.foreground,
+                    action: onRename)
 
             divider
 
-            row(title: "归档",
-                icon: "archivebox",
-                color: Theme.textSecondary,
-                action: onArchive)
+            pikaRow(title: "归档",
+                    icon: PikaIcon.Name.folder,
+                    color: Color.cc.mutedForeground,
+                    action: onArchive)
 
             divider
 
-            row(title: "删除",
-                icon: "trash",
-                color: Theme.danger,
-                action: onDelete)
+            pikaRow(title: "删除",
+                    icon: PikaIcon.Name.trash,
+                    color: Color.cc.destructive,
+                    action: onDelete)
         }
-        .frame(width: 150)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
+        .frame(width: 156)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.cc.card))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Theme.stroke.opacity(0.08), lineWidth: 1)
+                .stroke(Color.cc.border, lineWidth: 1)
         )
-        .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
+        .shadow(color: Color.cc.shadow.opacity(0.24), radius: 18, y: 8)
     }
 
     private var divider: some View {
         Rectangle()
-            .fill(Theme.hairline)
+            .fill(Color.cc.border)
             .frame(height: 1)
             .padding(.leading, 12)
     }
 
-    private func row(title: String, icon: String, color: Color, action: @escaping () -> Void) -> some View {
+    private func pikaRow(title: String, icon: String, color: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 9) {
-                Image(systemName: icon)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(color)
+                PikaIcon(icon, size: 15, color: color)
                 Text(title)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(color)
+                    .ccText(font: .cc.base, color: color)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 12)
             .frame(height: 44)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CCListRowPressStyle())
+        .accessibilityIdentifier("menu.\(title)")
+    }
+
+    private func sfRow(title: String, icon: String, color: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 9) {
+                Image(systemName: icon)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(color)
+                    .frame(width: 15)
+                Text(title)
+                    .ccText(font: .cc.base, color: color)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(CCListRowPressStyle())
         .accessibilityIdentifier("menu.\(title)")
     }
 }

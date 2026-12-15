@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import ChunUI
 
 struct RootView: View {
     @EnvironmentObject private var store: AppStore
@@ -10,11 +11,9 @@ struct RootView: View {
 
     @State private var drawerOpen = false
     @State private var showSettings = false
+    @State private var settingsPresented = false
     @State private var menu: MenuTarget?
     @State private var frames: [String: CGRect] = [:]
-    @State private var pendingDelete: Conversation?
-    @State private var renameTarget: Conversation?
-    @State private var renameText = ""
 
     struct MenuTarget: Equatable {
         let conversationID: String
@@ -24,7 +23,7 @@ struct RootView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .topLeading) {
-                Theme.bg.ignoresSafeArea()
+                Color.cc.background.ignoresSafeArea()
 
                 if store.needsSetup {
                     ConnectView(isFirstRun: true)
@@ -83,13 +82,26 @@ struct RootView: View {
                 }
             }
             .coordinateSpace(name: "root")
-            .animation(.easeOut(duration: 0.22), value: drawerOpen)
+            .animation(CCMotion.reveal, value: drawerOpen)
         }
         .onChange(of: store.appearance) { _, value in
             Self.applyWindowAppearance(value)
         }
-        .onChange(of: showSettings) { _, _ in
-            Self.applyWindowAppearance(store.appearance)
+        .onChange(of: showSettings) { _, wantOpen in
+            if wantOpen {
+                presentSettingsSheet()
+            } else if settingsPresented {
+                settingsPresented = false
+                AppHelper.shared.dismissSheet()
+            }
+        }
+        .onChange(of: store.notice) { _, notice in
+            guard let notice, !notice.isEmpty else { return }
+            CCToastCenter.shared.show(.info, notice)
+        }
+        .onChange(of: store.recoveryAlert) { _, message in
+            guard let message, !message.isEmpty else { return }
+            presentRecoveryAlert(message)
         }
         .onChange(of: store.notificationRouteNonce) { _, _ in
             drawerOpen = false
@@ -98,20 +110,27 @@ struct RootView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
+                ChunUIBridge.attachActiveSceneIfNeeded()
                 Self.applyWindowAppearance(store.appearance)
             }
             store.handleScenePhase(phase)
         }
         .onPreferenceChange(CellFramePreferenceKey.self) { frames = $0 }
         .onAppear {
+            ChunUIBridge.attachActiveSceneIfNeeded()
             Self.applyWindowAppearance(store.appearance)
+            if let recovery = store.recoveryAlert, !recovery.isEmpty {
+                presentRecoveryAlert(recovery)
+            }
             let arguments = ProcessInfo.processInfo.arguments
-            if arguments.contains("-uiDemoSettings") { showSettings = true }
+            if arguments.contains("-uiDemoSettings") {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    showSettings = true
+                }
+            }
             if arguments.contains("-uiDemoDrawer") { drawerOpen = true }
             if arguments.contains("-uiDemoMenu") {
                 drawerOpen = true
-                // Rows have no measured frame yet on first appearance; a stable
-                // placeholder anchor keeps the screenshot deterministic.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
                     guard let first = store.activeConversations.first else { return }
                     menu = MenuTarget(conversationID: first.id,
@@ -119,39 +138,40 @@ struct RootView: View {
                 }
             }
         }
-        .sheet(isPresented: $showSettings) {
+    }
+
+    private func presentSettingsSheet() {
+        guard !settingsPresented else { return }
+        settingsPresented = true
+        AppHelper.shared.presentSheet(
+            .sheet,
+            onDismiss: {
+                settingsPresented = false
+                showSettings = false
+            },
+            onPresent: { _ in
+                Self.applyWindowAppearance(store.appearance)
+            }
+        ) {
             SettingsView()
                 .environmentObject(store)
         }
-        .alert("重命名对话", isPresented: renameBinding) {
-            TextField("对话标题", text: $renameText)
-            Button("保存") {
-                guard let target = renameTarget else { return }
-                let title = renameText
-                renameTarget = nil
-                store.rename(target, title: title)
-            }
-            Button("取消", role: .cancel) { renameTarget = nil }
-        }
-        .alert("删除这个对话？", isPresented: deleteBinding) {
-            Button("删除", role: .destructive) {
-                if let conversation = pendingDelete { store.delete(conversation) }
-                pendingDelete = nil
-            }
-            Button("取消", role: .cancel) { pendingDelete = nil }
-        } message: {
-            Text("删除后无法恢复。")
-        }
-        .alert("本地存档已备份", isPresented: recoveryBinding) {
-            Button("知道了", role: .cancel) { store.recoveryAlert = nil }
-        } message: {
-            Text(store.recoveryAlert ?? "")
-        }
+    }
+
+    private func presentRecoveryAlert(_ message: String) {
+        AppHelper.shared.showBottomAlert(
+            title: "本地存档已备份",
+            message: message,
+            actions: [
+                CCAlertAction(title: "知道了", role: .default) {
+                    store.recoveryAlert = nil
+                }
+            ]
+        )
     }
 
     /// Appearance changes are driven solely by window-level `overrideUserInterfaceStyle`
-    /// (avoiding conflicts with SwiftUI's `.preferredColorScheme` on sheets and when
-    /// returning to `.system`), plus keyboard appearance sync.
+    /// across all windows (including ChunUI Toast & BottomAlert overlay windows).
     static func applyWindowAppearance(_ appearance: AppAppearance) {
         let style: UIUserInterfaceStyle
         switch appearance {
@@ -177,24 +197,12 @@ struct RootView: View {
         }
     }
 
-    private var deleteBinding: Binding<Bool> {
-        Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })
-    }
-
-    private var renameBinding: Binding<Bool> {
-        Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } })
-    }
-
-    private var recoveryBinding: Binding<Bool> {
-        Binding(get: { store.recoveryAlert != nil }, set: { if !$0 { store.recoveryAlert = nil } })
-    }
-
     // MARK: - Drawer
 
     private func drawerLayer(size: CGSize) -> some View {
         let width = min(Theme.drawerWidth, size.width * 0.82)
         return ZStack(alignment: .topLeading) {
-            Color.black.opacity(0.42)
+            Color.cc.overlay
                 .ignoresSafeArea()
                 .onTapGesture { drawerOpen = false }
                 .transition(.opacity)
@@ -236,11 +244,9 @@ struct RootView: View {
     // MARK: - Long-press menu
 
     private func menuLayer(menu: MenuTarget, conversation: Conversation, size: CGSize) -> some View {
-        let cardWidth: CGFloat = 150
+        let cardWidth: CGFloat = 156
         let cardHeight: CGFloat = 180
         let drawerWidth = min(Theme.drawerWidth, size.width * 0.82)
-        // Sit beside the drawer when there is room, otherwise overlap the list so
-        // the card is never clipped by the screen edge.
         let outside = drawerWidth + 10
         let inside = max(8, drawerWidth - cardWidth - 12)
         let x = outside + cardWidth + 8 <= size.width ? outside : inside
@@ -248,7 +254,7 @@ struct RootView: View {
         let y = min(max(rawY, 8), max(size.height - cardHeight - 8, 8))
 
         return ZStack(alignment: .topLeading) {
-            Color.black.opacity(0.12)
+            Color.cc.overlay.opacity(0.35)
                 .ignoresSafeArea()
                 .onTapGesture { self.menu = nil }
 
@@ -259,13 +265,27 @@ struct RootView: View {
                     self.menu = nil
                 },
                 onRename: {
-                    renameTarget = conversation
-                    renameText = conversation.title
                     self.menu = nil
+                    ChunUIBridge.presentTextPrompt(
+                        title: "重命名对话",
+                        placeholder: "对话标题",
+                        initialText: conversation.title,
+                        confirmTitle: "保存"
+                    ) { title in
+                        store.rename(conversation, title: title)
+                    }
                 },
                 onDelete: {
-                    pendingDelete = conversation
                     self.menu = nil
+                    AppHelper.shared.showBottomAlert(
+                        title: "删除这个对话？",
+                        message: "删除后无法恢复。",
+                        actions: [
+                            CCAlertAction(title: "删除", role: .destructive) {
+                                store.delete(conversation)
+                            }
+                        ]
+                    )
                 },
                 onArchive: {
                     store.archive(conversation)

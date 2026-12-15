@@ -1,4 +1,5 @@
 import SwiftUI
+import ChunUI
 import UIKit
 
 private struct StepsHeightKey: PreferenceKey {
@@ -34,8 +35,6 @@ struct MessageBubble: View {
 
     /// nil = follow the default (open while running, collapsed once finished).
     @State private var expanded: Bool?
-    @State private var confirmChoice: String?
-    @State private var previewAttachment: ChatAttachment?
     /// Measured height of the expanded step list, clamped so it scrolls inside a
     /// bounded window instead of stretching the bubble without limit.
     @State private var stepsHeight: CGFloat = 0
@@ -119,27 +118,6 @@ struct MessageBubble: View {
             if !isUser { Spacer(minLength: 44) }
         }
         .padding(.bottom, isLastOfRun ? 2 : -3)
-        .confirmationDialog(
-            confirmTitle,
-            isPresented: Binding(
-                get: { confirmChoice != nil },
-                set: { if !$0 { confirmChoice = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let choice = confirmChoice {
-                Button(confirmActionTitle(choice)) {
-                    confirmChoice = nil
-                    onApproval?(choice)
-                }
-                Button("取消", role: .cancel) { confirmChoice = nil }
-            }
-        } message: {
-            Text(confirmMessage)
-        }
-        .sheet(item: $previewAttachment) { item in
-            ImageAttachmentPreviewSheet(attachment: item)
-        }
     }
 
     // MARK: - Activity steps
@@ -293,13 +271,8 @@ struct MessageBubble: View {
         }.map { $0.element }
     }
 
-    private var confirmTitle: String {
-        guard let choice = confirmChoice else { return "" }
-        return "确认\(approvalLabel(choice))？"
-    }
-
-    private var confirmMessage: String {
-        switch confirmChoice {
+    private func confirmMessage(for choice: String) -> String {
+        switch choice {
         case "always":
             return "选择“始终允许”后，该工具在之后不再询问。请确认你信任这项操作。"
         case "session":
@@ -307,10 +280,6 @@ struct MessageBubble: View {
         default:
             return "请确认你信任这项操作。"
         }
-    }
-
-    private func confirmActionTitle(_ choice: String) -> String {
-        "确认\(approvalLabel(choice))"
     }
 
     private func approvalLabel(_ choice: String) -> String {
@@ -387,7 +356,16 @@ struct MessageBubble: View {
         let tint: Color = isDeny ? Theme.danger : (isPrimary ? Theme.accent : Theme.textSecondary)
         return Button {
             if choice == "always" || choice == "session" {
-                confirmChoice = choice
+                AppHelper.shared.showBottomAlert(
+                    title: "确认\(approvalLabel(choice))？",
+                    message: confirmMessage(for: choice),
+                    actions: [
+                        CCAlertAction(title: "确认\(approvalLabel(choice))", role: .default) {
+                            onApproval?(choice)
+                        },
+                        CCAlertAction(title: "取消", role: .secondary)
+                    ]
+                )
             } else {
                 onApproval?(choice)
             }
@@ -506,7 +484,9 @@ struct MessageBubble: View {
             if attachment.kind == .image {
                 if let data = attachment.data, let image = UIImage(data: data) {
                     Button {
-                        previewAttachment = attachment
+                        AppHelper.shared.presentSheet(.sheet) {
+                            ImageAttachmentPreviewSheet(attachment: attachment)
+                        }
                     } label: {
                         Image(uiImage: image)
                             .resizable()
@@ -518,7 +498,9 @@ struct MessageBubble: View {
                     .accessibilityLabel("查看图片 \(attachment.name)")
                 } else if let rawURL = attachment.remoteURL, let url = URL(string: rawURL) {
                     Button {
-                        previewAttachment = attachment
+                        AppHelper.shared.presentSheet(.sheet) {
+                            ImageAttachmentPreviewSheet(attachment: attachment)
+                        }
                     } label: {
                         AsyncImage(url: url) { phase in
                             switch phase {
@@ -603,25 +585,21 @@ struct MessageBubble: View {
     }
 }
 
-/// Three-dot typing bubble, animated with a staggered scale.
+/// Three-dot typing bubble driven by TimelineView phase modulo (zero repeatForever).
 struct TypingBubble: View {
-    @State private var animating = false
-
     var body: some View {
         HStack {
-            HStack(spacing: 5) {
-                ForEach(0..<3, id: \.self) { index in
-                    Circle()
-                        .fill(Theme.textSecondary)
-                        .frame(width: 6, height: 6)
-                        .scaleEffect(animating ? 1 : 0.55)
-                        .opacity(animating ? 1 : 0.4)
-                        .animation(
-                            .easeInOut(duration: 0.55)
-                                .repeatForever()
-                                .delay(Double(index) * 0.16),
-                            value: animating
-                        )
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                let elapsed = context.date.timeIntervalSinceReferenceDate
+                HStack(spacing: 5) {
+                    ForEach(0..<3, id: \.self) { index in
+                        let wave = (sin(elapsed * 5.2 - Double(index) * 0.9) + 1) * 0.5
+                        Circle()
+                            .fill(Color.cc.mutedForeground)
+                            .frame(width: 6, height: 6)
+                            .scaleEffect(0.55 + 0.45 * wave)
+                            .opacity(0.4 + 0.6 * wave)
+                    }
                 }
             }
             .padding(.horizontal, 14)
@@ -634,7 +612,6 @@ struct TypingBubble: View {
             )
             Spacer(minLength: 44)
         }
-        .onAppear { animating = true }
         .accessibilityLabel("正在回复")
     }
 }
@@ -643,13 +620,12 @@ struct TypingBubble: View {
 /// Full-screen preview sheet for local or remote image attachments.
 private struct ImageAttachmentPreviewSheet: View {
     let attachment: ChatAttachment
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(spacing: 0) {
             DarkHeader(title: attachment.name.isEmpty ? "图片" : attachment.name,
                        leadingTitle: "关闭",
-                       onLeading: { dismiss() })
+                       onLeading: { AppHelper.shared.dismissSheet() })
             ZStack {
                 Theme.bg.ignoresSafeArea()
                 if let data = attachment.data, let uiImage = UIImage(data: data) {

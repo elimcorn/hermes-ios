@@ -1,4 +1,5 @@
 import SwiftUI
+import ChunUI
 
 struct ArchiveView: View {
     @EnvironmentObject private var store: AppStore
@@ -9,11 +10,11 @@ struct ArchiveView: View {
             DarkHeader(title: "归档", leadingTitle: "返回", onLeading: onBack)
 
             if store.archivedConversations.isEmpty {
-                VStack {
+                VStack(spacing: 10) {
                     Spacer()
+                    PikaIcon(PikaIcon.Name.folder, size: 28, color: .cc.mutedForeground)
                     Text("暂无归档的对话")
-                        .font(.system(size: 14))
-                        .foregroundStyle(Theme.textSecondary)
+                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
                     Spacer()
                 }
                 .frame(maxWidth: .infinity)
@@ -28,41 +29,43 @@ struct ArchiveView: View {
                 }
             }
         }
-        .background(Theme.bg)
+        .background(Color.cc.background)
     }
 
     private func row(_ conversation: Conversation) -> some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(conversation.title)
-                    .font(.system(size: 14.5, weight: .medium))
-                    .foregroundStyle(Theme.textPrimary)
+                    .ccText(font: .cc.baseBold, color: .cc.foreground)
                     .lineLimit(1)
                 Text(subtitle(conversation))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Theme.textSecondary)
+                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
                     .lineLimit(1)
             }
 
             Spacer(minLength: 8)
 
-            Button {
+            CCNeoButton("恢复", variant: .outline, size: .small) {
                 store.unarchive(conversation)
-            } label: {
-                Text("恢复")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Theme.accent)
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 14)
-        .frame(height: 58)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
+        .frame(height: 60)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
         .contextMenu {
             Button(role: .destructive) {
-                store.delete(conversation)
+                AppHelper.shared.showBottomAlert(
+                    title: "删除归档对话？",
+                    message: "删除后无法恢复。",
+                    actions: [
+                        CCAlertAction(title: "删除", role: .destructive) {
+                            store.delete(conversation)
+                        }
+                    ]
+                )
             } label: {
-                Label("删除", systemImage: "trash")
+                Label("删除", pika: PikaIcon.Name.trash)
             }
         }
     }

@@ -2,6 +2,7 @@ import AVFoundation
 import AVKit
 import SwiftUI
 import UIKit
+import ChunUI
 
 // MARK: - Inline Image Card (R-02)
 
@@ -143,8 +144,7 @@ struct FullScreenMediaImageViewer: View {
     @State private var scale: CGFloat = 1
     @State private var lastScale: CGFloat = 1
     @State private var dragOffset: CGFloat = 0
-    @State private var showShare = false
-    @State private var savedToast = false
+
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -206,7 +206,7 @@ struct FullScreenMediaImageViewer: View {
                 Button {
                     if let fullImage {
                         UIImageWriteToSavedPhotosAlbum(fullImage, nil, nil, nil)
-                        savedToast = true
+                        CCToastCenter.shared.show(.success, "已保存到相册")
                     }
                 } label: {
                     Image(systemName: "square.and.arrow.down")
@@ -217,7 +217,7 @@ struct FullScreenMediaImageViewer: View {
                 }
                 .accessibilityLabel("保存到相册")
                 Button {
-                    showShare = true
+                    ChunUIBridge.presentShareSheet(items: [fileURL])
                 } label: {
                     Image(systemName: "square.and.arrow.up")
                         .font(.system(size: 16, weight: .semibold))
@@ -230,27 +230,11 @@ struct FullScreenMediaImageViewer: View {
             .padding(.horizontal, 16)
             .padding(.top, 12)
 
-            if savedToast {
-                Text("已保存到相册")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Capsule().fill(Color.black.opacity(0.75)))
-                    .padding(.top, 60)
-                    .task {
-                        try? await Task.sleep(for: .seconds(2))
-                        savedToast = false
-                    }
-            }
         }
         .task {
             fullImage = await Task.detached(priority: .userInitiated) {
                 MediaCache.downsample(fileURL: fileURL, maxPixel: 2048)
             }.value
-        }
-        .sheet(isPresented: $showShare) {
-            FileShareSheet(fileURL: fileURL)
         }
     }
 }

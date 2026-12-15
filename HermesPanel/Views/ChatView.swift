@@ -2,6 +2,7 @@ import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
 import UIKit
+import ChunUI
 
 /// Reports how far the bottom sentinel sits below the viewport. Positive values
 /// mean the user has scrolled up, so streaming must not yank the list back down.
@@ -40,14 +41,6 @@ struct ChatView: View {
     @State private var photoItem: PhotosPickerItem?
     @State private var showPhotoPicker = false
     @State private var showFilePicker = false
-    @State private var showSteer = false
-    @State private var steerText = ""
-    @State private var steerError: String?
-    @State private var steering = false
-    @State private var editingMessage: ChatMessage?
-    @State private var editDraft = ""
-    @State private var sharePayload: SharePayload?
-    @State private var showContextBreakdown = false
     @StateObject private var voice = VoiceInputController()
     /// True while the list should follow new content. Only the user changes it:
     /// a growing message must not be mistaken for "scrolled up".
@@ -165,23 +158,28 @@ struct ChatView: View {
                 voice.errorMessage = nil
             }
         }
-        .alert("需要语音与麦克风权限", isPresented: $voice.showPermissionAlert) {
-            Button("去设置") {
-                if let url = URL(string: UIApplication.openSettingsURLString) {
-                    UIApplication.shared.open(url)
-                }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text(voice.permissionAlertMessage)
+        .onChange(of: voice.showPermissionAlert) { _, show in
+            guard show else { return }
+            let message = voice.permissionAlertMessage
+            voice.showPermissionAlert = false
+            AppHelper.shared.showBottomAlert(
+                title: "需要语音与麦克风权限",
+                message: message,
+                actions: [
+                    CCAlertAction(title: "去设置", role: .default) {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    },
+                    CCAlertAction(title: "取消", role: .secondary)
+                ]
+            )
         }
         .fileImporter(isPresented: $showFilePicker,
                       allowedContentTypes: [.data, .text, .image],
                       allowsMultipleSelection: true) { result in
             loadFiles(result)
         }
-        .sheet(isPresented: $showSteer) { steerSheet }
-        .sheet(isPresented: $showContextBreakdown) { contextBreakdownSheet }
         .onAppear {
             if let saved = store.draft(for: store.selectedID) {
                 draft = saved.text
@@ -201,134 +199,42 @@ struct ChatView: View {
                 store.setDraft(text: draft, for: store.selectedID)
             }
         }
-        .sheet(item: $editingMessage) { target in editMessageSheet(target) }
-        .sheet(item: $sharePayload) { payload in
-            ActivityShareSheet(text: payload.text)
-                .ignoresSafeArea()
+    }
+
+    // MARK: - ChunUI Imperative Sheets
+
+    private func presentSteerSheet() {
+        let convID = conversation?.id ?? ""
+        AppHelper.shared.presentSheet(.compact(276)) {
+            SteerInstructionSheet(conversationID: convID)
+                .environmentObject(store)
         }
     }
 
-    // MARK: - Steer
-
-    private var steerSheet: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("插入指令")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(Theme.textPrimary)
-            Text("模型会在下一步看到这句话，用来纠偏，不会中断当前回合。")
-                .font(.system(size: 12))
-                .foregroundStyle(Theme.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-            TextField("例如：先别改文件，只检查一下", text: $steerText, axis: .vertical)
-                .font(.system(size: 14))
-                .lineLimit(2...5)
-                .padding(10)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.inputBG)
-                )
-                .tint(Theme.accent)
-                .disabled(steering)
-            if let steerError, !steerError.isEmpty {
-                Text(steerError)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Theme.danger)
-            }
-            Spacer(minLength: 0)
-            HStack {
-                Button("取消") {
-                    showSteer = false
+    private func presentEditMessageSheet(_ target: ChatMessage) {
+        let convID = conversation?.id
+        AppHelper.shared.presentSheet(.compact(316)) {
+            EditMessageSheet(initialText: target.text) { updated in
+                if let convID {
+                    isNearBottom = true
+                    store.editAndResend(conversationID: convID,
+                                        messageID: target.id,
+                                        newText: updated)
                 }
-                .font(.system(size: 14))
-                .foregroundStyle(Theme.textSecondary)
-                .disabled(steering)
-                Spacer()
-                Button {
-                    let text = steerText
-                    steering = true
-                    steerError = nil
-                    Task {
-                        let error = await store.steer(conversationID: conversation?.id ?? "", text: text)
-                        steering = false
-                        if let error {
-                            steerError = error
-                        } else {
-                            steerText = ""
-                            showSteer = false
-                        }
-                    }
-                } label: {
-                    Text(steering ? "发送中…" : "发送")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 8)
-                        .background(Capsule().fill(Theme.accent))
-                }
-                .disabled(steering || steerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .opacity(steerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1)
             }
-        }
-        .padding(18)
-        .presentationDetents([.height(260)])
-        .presentationDragIndicator(.visible)
-        .onAppear {
-            steerText = ""
-            steerError = nil
         }
     }
 
-    private func editMessageSheet(_ target: ChatMessage) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("编辑并重发")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(Theme.textPrimary)
-            Text("修改后将重新发送这条消息，并清除它之后的回复。")
-                .font(.system(size: 12))
-                .foregroundStyle(Theme.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-            TextField("输入新内容", text: $editDraft, axis: .vertical)
-                .font(.system(size: 14))
-                .foregroundStyle(Theme.textPrimary)
-                .lineLimit(3...8)
-                .padding(10)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.inputBG)
-                )
-                .tint(Theme.accent)
-            Spacer(minLength: 0)
-            HStack {
-                Button("取消") {
-                    editingMessage = nil
-                }
-                .font(.system(size: 14))
-                .foregroundStyle(Theme.textSecondary)
-                Spacer()
-                Button {
-                    let updated = editDraft
-                    editingMessage = nil
-                    if let conversation {
-                        isNearBottom = true
-                        store.editAndResend(conversationID: conversation.id,
-                                            messageID: target.id,
-                                            newText: updated)
-                    }
-                } label: {
-                    Text("重新发送")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 8)
-                        .background(Capsule().fill(Theme.accent))
-                }
-                .disabled(editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .opacity(editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1)
-            }
-        }
-        .padding(18)
-        .presentationDetents([.height(300)])
-        .presentationDragIndicator(.visible)
-        .onAppear {
-            editDraft = target.text
+    private func presentContextBreakdownSheet() {
+        let info = ContextLimits.breakdown(
+            conversation: conversation,
+            draftText: draft,
+            draftAttachments: pending,
+            model: activeModel
+        )
+        let modelName = activeModel?.displayName ?? "当前模型"
+        AppHelper.shared.presentSheet(.half) {
+            ContextBreakdownSheet(modelName: modelName, info: info)
         }
     }
 
@@ -386,7 +292,7 @@ struct ChatView: View {
                     .truncationMode(.tail)
                     .accessibilityIdentifier("chat.title")
                 Button {
-                    showContextBreakdown = true
+                    presentContextBreakdownSheet()
                 } label: {
                     HStack(spacing: 3) {
                         Text(usageLine)
@@ -493,17 +399,16 @@ struct ChatView: View {
                                         : nil,
                                     onEdit: message.role == .user
                                         ? {
-                                            editDraft = message.text
-                                            editingMessage = message
+                                            presentEditMessageSheet(message)
                                         }
                                         : nil,
                                     onShareMessage: {
                                         let formatted = ConversationExport.markdown(for: message, textOverride: liveText)
-                                        sharePayload = SharePayload(text: formatted)
+                                        ChunUIBridge.presentShareSheet(items: [formatted])
                                     },
                                     onExportConversation: {
                                         let formatted = ConversationExport.markdown(for: conversation)
-                                        sharePayload = SharePayload(text: formatted)
+                                        ChunUIBridge.presentShareSheet(items: [formatted])
                                     },
                                     baseURL: store.serverURL,
                                     authToken: store.activeAuthToken,
@@ -658,7 +563,7 @@ struct ChatView: View {
                 HStack(spacing: 0) {
                     Button {
                         inputFocused = false
-                        showSteer = true
+                        presentSteerSheet()
                     } label: {
                         Label("插入指令", systemImage: "text.append")
                             .font(.system(size: 11, weight: .semibold))
@@ -1114,99 +1019,7 @@ struct ChatView: View {
     }
 
     /// ImagePrep can give up after six passes; say so instead of failing silently.
-    // MARK: - R-12 Context Usage Breakdown Sheet
 
-    private var contextBreakdownSheet: some View {
-        let info = ContextLimits.breakdown(
-            conversation: conversation,
-            draftText: draft,
-            draftAttachments: pending,
-            model: activeModel
-        )
-        return VStack(spacing: 0) {
-            DarkHeader(title: "上下文占用详情", trailingTitle: "完成", onTrailing: { showContextBreakdown = false })
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(activeModel?.displayName ?? "当前模型")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(Theme.textPrimary)
-                            Spacer()
-                            Text(String(format: "%.1f%%", info.usagePercent))
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(info.usagePercent > 80 ? Theme.warning : Theme.accent)
-                        }
-                        ProgressView(value: min(1.0, info.usagePercent / 100.0))
-                            .tint(info.usagePercent > 80 ? Theme.warning : Theme.accent)
-                        Text("窗口上限：\(ContextLimits.grouped(info.limit)) tokens（\(ContextLimits.kValue(info.limit))）")
-                            .font(.caption)
-                            .foregroundStyle(Theme.textSecondary)
-                    }
-                    .padding(14)
-                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
-
-                    if info.hasActualUsage {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("最近一轮服务端实际用量")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Theme.textSecondary)
-                            breakdownRow("输入（Prompt）", tokens: info.actualPromptTokens)
-                            breakdownRow("输出（Completion）", tokens: info.actualCompletionTokens)
-                            Divider().background(Theme.hairline)
-                            breakdownRow("合计", tokens: info.actualTotal, bold: true)
-                        }
-                        .padding(14)
-                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
-                    }
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("本地分项构成")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Theme.textSecondary)
-                            Spacer()
-                            Text("估算")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(Theme.accent)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Theme.accent.opacity(0.14)))
-                        }
-                        breakdownRow("系统提示与工具定义（估算）", tokens: info.systemEstimate)
-                        breakdownRow("历史消息（估算）", tokens: info.historyEstimate)
-                        breakdownRow("附件与图片（估算）", tokens: info.attachmentsEstimate)
-                        breakdownRow("当前输入草稿（估算）", tokens: info.draftEstimate)
-                        Divider().background(Theme.hairline)
-                        breakdownRow("估算总计", tokens: info.estimatedTotal, bold: true)
-                    }
-                    .padding(14)
-                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
-
-                    Text("本地分项基于字符数与图片规则粗略估算，仅供提前预估窗口占用；准确消耗以服务端实际返回的 usage 为准。")
-                        .font(.caption)
-                        .foregroundStyle(Theme.textSecondary)
-                        .padding(.horizontal, 4)
-                }
-                .padding(14)
-            }
-        }
-        .background(Theme.bg)
-        .presentationDetents([.medium, .large])
-    }
-
-    private func breakdownRow(_ label: String, tokens: Int, bold: Bool = false) -> some View {
-        HStack {
-            Text(label)
-                .font(bold ? .subheadline.weight(.semibold) : .subheadline)
-                .foregroundStyle(Theme.textPrimary)
-            Spacer()
-            Text("\(ContextLimits.grouped(tokens))")
-                .font(bold ? .subheadline.weight(.semibold) : .subheadline)
-                .foregroundStyle(bold ? Theme.textPrimary : Theme.textSecondary)
-        }
-    }
 
     private func warnIfOversized(_ data: Data) {
         guard data.count > 1_200_000 else { return }
@@ -1261,17 +1074,202 @@ enum ImagePrep {
 }
 
 
-private struct SharePayload: Identifiable {
-    let id = UUID()
-    let text: String
+private struct SteerInstructionSheet: View {
+    @EnvironmentObject private var store: AppStore
+    let conversationID: String
+
+    @State private var steerText = ""
+    @State private var steerError: String?
+    @State private var steering = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("插入指令")
+                .ccText(font: .cc.baseBold, color: .cc.foreground)
+            Text("模型会在下一步看到这句话，用来纠偏，不会中断当前回合。")
+                .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("例如：先别改文件，只检查一下", text: $steerText, axis: .vertical)
+                .font(.cc.base)
+                .foregroundStyle(Color.cc.foreground)
+                .lineLimit(2...5)
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.input)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cc.border, lineWidth: 1)
+                )
+                .tint(Color.cc.primary)
+                .disabled(steering)
+            if let steerError, !steerError.isEmpty {
+                Text(steerError)
+                    .ccText(font: .cc.sm, color: .cc.destructive)
+            }
+            Spacer(minLength: 0)
+            HStack(spacing: 10) {
+                CCNeoButton("取消", variant: .outline, size: .medium, fullWidth: true, disabled: steering) {
+                    AppHelper.shared.dismissSheet()
+                }
+                CCNeoButton(
+                    steering ? "发送中…" : "发送",
+                    variant: .primary,
+                    size: .medium,
+                    fullWidth: true,
+                    disabled: steering || steerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ) {
+                    let text = steerText
+                    steering = true
+                    steerError = nil
+                    let error = await store.steer(conversationID: conversationID, text: text)
+                    steering = false
+                    if let error {
+                        steerError = error
+                    } else {
+                        AppHelper.shared.dismissSheet()
+                    }
+                }
+            }
+        }
+        .padding(18)
+        .background(Color.cc.background.ignoresSafeArea())
+    }
 }
 
-private struct ActivityShareSheet: UIViewControllerRepresentable {
-    let text: String
+private struct EditMessageSheet: View {
+    let onSend: @MainActor (String) -> Void
+    @State private var editDraft: String
 
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [text], applicationActivities: nil)
+    init(initialText: String, onSend: @escaping @MainActor (String) -> Void) {
+        self.onSend = onSend
+        self._editDraft = State(initialValue: initialText)
     }
 
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("编辑并重发")
+                .ccText(font: .cc.baseBold, color: .cc.foreground)
+            Text("修改后将重新发送这条消息，并清除它之后的回复。")
+                .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("输入新内容", text: $editDraft, axis: .vertical)
+                .font(.cc.base)
+                .foregroundStyle(Color.cc.foreground)
+                .lineLimit(3...8)
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.input)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cc.border, lineWidth: 1)
+                )
+                .tint(Color.cc.primary)
+            Spacer(minLength: 0)
+            HStack(spacing: 10) {
+                CCNeoButton("取消", variant: .outline, size: .medium, fullWidth: true) {
+                    AppHelper.shared.dismissSheet()
+                }
+                CCNeoButton(
+                    "重新发送",
+                    variant: .primary,
+                    size: .medium,
+                    fullWidth: true,
+                    disabled: editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ) {
+                    let updated = editDraft
+                    AppHelper.shared.dismissSheet()
+                    onSend(updated)
+                }
+            }
+        }
+        .padding(18)
+        .background(Color.cc.background.ignoresSafeArea())
+    }
+}
+
+private struct ContextBreakdownSheet: View {
+    let modelName: String
+    let info: ContextBreakdown
+
+    var body: some View {
+        VStack(spacing: 0) {
+            DarkHeader(title: "上下文占用详情", trailingTitle: "完成", onTrailing: {
+                AppHelper.shared.dismissSheet()
+            })
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(modelName)
+                                .ccText(font: .cc.baseBold, color: .cc.foreground)
+                            Spacer()
+                            Text(String(format: "%.1f%%", info.usagePercent))
+                                .ccText(font: .cc.baseBold, color: info.usagePercent > 80 ? .cc.warning : .cc.primary)
+                        }
+                        ProgressView(value: min(1.0, info.usagePercent / 100.0))
+                            .tint(info.usagePercent > 80 ? Color.cc.warning : Color.cc.primary)
+                        Text("窗口上限：\(ContextLimits.grouped(info.limit)) tokens（\(ContextLimits.kValue(info.limit))）")
+                            .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                    }
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
+
+                    if info.hasActualUsage {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("最近一轮服务端实际用量")
+                                .ccText(font: .cc.smBold, color: .cc.mutedForeground)
+                            breakdownRow("输入（Prompt）", tokens: info.actualPromptTokens)
+                            breakdownRow("输出（Completion）", tokens: info.actualCompletionTokens)
+                            Rectangle().fill(Color.cc.border).frame(height: 0.5)
+                            breakdownRow("合计", tokens: info.actualTotal, bold: true)
+                        }
+                        .padding(14)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("本地分项构成")
+                                .ccText(font: .cc.smBold, color: .cc.mutedForeground)
+                            Spacer()
+                            Text("估算")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Color.cc.primary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.cc.primary.opacity(0.14)))
+                        }
+                        breakdownRow("系统提示与工具定义（估算）", tokens: info.systemEstimate)
+                        breakdownRow("历史消息（估算）", tokens: info.historyEstimate)
+                        breakdownRow("附件与图片（估算）", tokens: info.attachmentsEstimate)
+                        breakdownRow("当前输入草稿（估算）", tokens: info.draftEstimate)
+                        Rectangle().fill(Color.cc.border).frame(height: 0.5)
+                        breakdownRow("估算总计", tokens: info.estimatedTotal, bold: true)
+                    }
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
+
+                    Text("本地分项基于字符数与图片规则粗略估算，仅供提前预估窗口占用；准确消耗以服务端实际返回的 usage 为准。")
+                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                        .padding(.horizontal, 4)
+                }
+                .padding(14)
+            }
+        }
+        .background(Color.cc.background)
+    }
+
+    private func breakdownRow(_ label: String, tokens: Int, bold: Bool = false) -> some View {
+        HStack {
+            Text(label)
+                .ccText(font: bold ? .cc.smBold : .cc.sm, color: .cc.foreground)
+            Spacer()
+            Text("\(ContextLimits.grouped(tokens))")
+                .ccText(font: bold ? .cc.smBold : .cc.sm, color: bold ? .cc.foreground : .cc.mutedForeground)
+        }
+    }
 }

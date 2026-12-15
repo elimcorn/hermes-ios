@@ -1,4 +1,5 @@
 import SwiftUI
+import ChunUI
 
 /// 设置 → 技能与工具：浏览并按网关能力开关已安装的技能与工具集（R-07）。
 struct CapabilitiesView: View {
@@ -8,7 +9,6 @@ struct CapabilitiesView: View {
     @State private var tab: Tab = .skills
     @State private var query = ""
     @State private var expandedToolset: String?
-    @State private var selectedSkill: SkillInfo?
 
     enum Tab: String, CaseIterable, Identifiable {
         case skills = "技能"
@@ -48,8 +48,7 @@ struct CapabilitiesView: View {
                     } else {
                         if let error = store.capabilitiesError {
                             Text(error)
-                                .font(.system(size: 12))
-                                .foregroundStyle(Theme.danger)
+                                .ccText(font: .cc.sm, color: .cc.destructive)
                                 .padding(.horizontal, 4)
                         }
                         content
@@ -64,13 +63,10 @@ struct CapabilitiesView: View {
                 await store.refreshCapabilities(force: true)
             }
         }
-        .background(Theme.bg)
+        .background(Color.cc.background)
         .task {
             await store.probeRunsIfNeeded()
             await store.refreshCapabilities()
-        }
-        .sheet(item: $selectedSkill) { skill in
-            SkillDetailView(skill: skill)
         }
     }
 
@@ -80,17 +76,16 @@ struct CapabilitiesView: View {
         HStack(spacing: 4) {
             ForEach(Tab.allCases) { option in
                 Button {
-                    UISelectionFeedbackGenerator().selectionChanged()
-                    withAnimation(.easeInOut(duration: 0.15)) { tab = option }
+                    AppHelper.shared.mada(.selection)
+                    withAnimation(CCMotion.reveal) { tab = option }
                 } label: {
                     Text("\(option.rawValue) \(count(for: option))")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(tab == option ? Color.white : Theme.textPrimary)
+                        .ccText(font: .cc.smBold, color: tab == option ? .cc.primaryForeground : .cc.foreground)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 34)
+                        .frame(height: 36)
                         .background(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(tab == option ? Theme.accent : Color.clear)
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(tab == option ? Color.cc.primary : Color.clear)
                         )
                         .contentShape(Rectangle())
                 }
@@ -99,26 +94,23 @@ struct CapabilitiesView: View {
             }
         }
         .padding(4)
-        .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Theme.card))
+        .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Color.cc.card))
+        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
     }
 
     private var searchBar: some View {
         HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Theme.textSecondary)
+            PikaIcon(PikaIcon.Name.search, size: 15, color: .cc.mutedForeground)
             TextField("搜索名称或说明", text: $query)
-                .font(.system(size: 14))
-                .foregroundStyle(Theme.textPrimary)
+                .font(.cc.base)
+                .foregroundStyle(Color.cc.foreground)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             if !query.isEmpty {
                 Button {
                     query = ""
                 } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 14))
-                        .foregroundStyle(Theme.textSecondary)
+                    PikaIcon(PikaIcon.Name.close, size: 14, color: .cc.mutedForeground)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清除搜索")
@@ -126,7 +118,8 @@ struct CapabilitiesView: View {
         }
         .padding(.horizontal, 12)
         .frame(height: 40)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.inputBG))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.input))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
     }
 
     private func count(for tab: Tab) -> Int {
@@ -175,18 +168,18 @@ struct CapabilitiesView: View {
                         skillRow(item.element)
                         if item.offset != rows.count - 1 {
                             Rectangle()
-                                .fill(Theme.hairline)
+                                .fill(Color.cc.border)
                                 .frame(height: 1)
                                 .padding(.leading, 14)
                         }
                     }
                 }
-                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.cc.card))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
                 Text(canWriteSkills
                      ? "点开查看完整说明；切换开关会立即同步到服务器（必需技能不可关闭）。"
                      : "点开查看完整说明。当前网关版本暂不支持手机端切换技能，呈只读展示。")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.textSecondary)
+                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
                     .padding(.leading, 4)
             }
         case .toolsets:
@@ -203,18 +196,18 @@ struct CapabilitiesView: View {
                         toolsetRow(item.element)
                         if item.offset != rows.count - 1 {
                             Rectangle()
-                                .fill(Theme.hairline)
+                                .fill(Color.cc.border)
                                 .frame(height: 1)
                                 .padding(.leading, 14)
                         }
                     }
                 }
-                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.cc.card))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
                 Text(canWriteToolsets
                      ? "工具集开关修改后保存在网关配置中，需重启网关后完全生效。"
                      : "工具在服务器上执行；当前网关版本暂不支持手机端切换工具集。")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.textSecondary)
+                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
                     .padding(.leading, 4)
             }
         }
@@ -224,18 +217,15 @@ struct CapabilitiesView: View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 13))
-                .foregroundStyle(Theme.warning)
+                .foregroundStyle(Color.cc.warning)
             Text("已保存，需重启网关后完全生效")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(Theme.textPrimary)
+                .ccText(font: .cc.smBold, color: .cc.foreground)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
             Button {
                 store.toolsetRestartBannerVisible = false
             } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.textSecondary)
+                PikaIcon(PikaIcon.Name.close, size: 12, color: .cc.mutedForeground)
                     .frame(width: 24, height: 24)
             }
             .buttonStyle(.plain)
@@ -244,10 +234,10 @@ struct CapabilitiesView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.warning.opacity(0.14)))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.warning.opacity(0.14)))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Theme.warning.opacity(0.35), lineWidth: 1)
+                .stroke(Color.cc.warning.opacity(0.35), lineWidth: 1)
         )
     }
 
@@ -255,26 +245,26 @@ struct CapabilitiesView: View {
         let busy = store.skillBusy.contains(skill.name)
         return HStack(alignment: .center, spacing: 10) {
             Button {
-                selectedSkill = skill
+                AppHelper.shared.presentSheet(.sheet) {
+                    SkillDetailView(skill: skill)
+                }
             } label: {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Text(skill.name)
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(Theme.textPrimary)
+                            .ccText(font: .cc.baseBold, color: .cc.foreground)
                             .lineLimit(1)
                         if let category = skill.category, !category.isEmpty {
-                            statusPill(category, color: Theme.accent)
+                            statusPill(category, color: Color.cc.primary)
                         }
                         if skill.isEssential {
-                            statusPill("必需", color: Theme.warning)
+                            statusPill("必需", color: Color.cc.warning)
                         } else if skill.source != nil {
-                            statusPill(skill.sourceTitle, color: Theme.textSecondary)
+                            statusPill(skill.sourceTitle, color: Color.cc.mutedForeground)
                         }
                     }
                     Text(skill.summary)
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.textSecondary)
+                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
@@ -296,7 +286,7 @@ struct CapabilitiesView: View {
                         }
                     ))
                     .labelsHidden()
-                    .tint(Theme.accent)
+                    .tint(Color.cc.primary)
                     .disabled(skill.isEssential || AppStore.isDemoMode)
                     .accessibilityLabel(skill.isEssential ? "\(skill.name)（必需技能，不可关闭）" : "切换技能 \(skill.name)")
                     .accessibilityIdentifier("capability.skill.toggle.\(skill.name)")
@@ -304,11 +294,9 @@ struct CapabilitiesView: View {
             } else {
                 if skill.enabled != nil {
                     statusPill(skill.isEnabled ? "已启用" : "已停用",
-                               color: skill.isEnabled ? .green : Theme.textSecondary)
+                               color: skill.isEnabled ? Color.cc.success : Color.cc.mutedForeground)
                 }
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.textSecondary)
+                PikaIcon(PikaIcon.Name.chevronRight, size: 14, color: .cc.mutedForeground)
             }
         }
         .padding(.horizontal, 14)
@@ -322,34 +310,33 @@ struct CapabilitiesView: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 8) {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
+                    withAnimation(CCMotion.reveal) {
                         expandedToolset = expanded ? nil : toolset.id
                     }
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
                             Text(toolset.title)
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(Theme.textPrimary)
+                                .ccText(font: .cc.baseBold, color: .cc.foreground)
                                 .lineLimit(1)
                             if !canWriteToolsets {
                                 statusPill(toolset.isEnabled ? "已启用" : "未启用",
-                                           color: toolset.isEnabled ? .green : Theme.textSecondary)
+                                           color: toolset.isEnabled ? Color.cc.success : Color.cc.mutedForeground)
                             }
                             if !toolset.isConfigured {
-                                statusPill("未配置", color: Theme.warning)
+                                statusPill("未配置", color: Color.cc.warning)
                             }
                             if pendingRestart {
-                                statusPill("待重启生效", color: Theme.warning)
+                                statusPill("待重启生效", color: Color.cc.warning)
                             }
                             Image(systemName: expanded ? "chevron.up" : "chevron.down")
                                 .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(Theme.textSecondary)
+                                .foregroundStyle(Color.cc.mutedForeground)
                         }
                         if toolset.name != toolset.title {
                             Text(toolset.name)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(Theme.textSecondary)
+                                .font(.cc.mono(11))
+                                .foregroundStyle(Color.cc.mutedForeground)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -369,7 +356,7 @@ struct CapabilitiesView: View {
                             }
                         ))
                         .labelsHidden()
-                        .tint(Theme.accent)
+                        .tint(Color.cc.primary)
                         .disabled(AppStore.isDemoMode)
                         .accessibilityLabel("切换工具集 \(toolset.title)")
                         .accessibilityIdentifier("capability.toolset.toggle.\(toolset.name)")
@@ -379,38 +366,35 @@ struct CapabilitiesView: View {
 
             if let description = toolset.description, !description.isEmpty {
                 Text(description)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.textSecondary)
+                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             if !toolset.isConfigured && toolset.isEnabled {
                 Text("该工具集尚未完成服务器配置，启用后部分工具可能不可用。")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.warning)
+                    .ccText(font: .cc.sm, color: .cc.warning)
             }
 
             if expanded {
                 let tools = toolset.toolList
                 if tools.isEmpty {
                     Text("没有登记工具名")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.textSecondary)
+                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 108), spacing: 6, alignment: .leading)],
                               alignment: .leading, spacing: 6) {
                         ForEach(tools, id: \.self) { tool in
                             Text(tool)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(Theme.textPrimary)
+                                .font(.cc.mono(11.5))
+                                .foregroundStyle(Color.cc.foreground)
                                 .lineLimit(1)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .background(
                                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .fill(Theme.inputBG)
+                                        .fill(Color.cc.input)
                                 )
                         }
                     }
@@ -436,90 +420,81 @@ struct CapabilitiesView: View {
         HStack(spacing: 10) {
             ProgressView()
             Text("正在读取服务器能力…")
-                .font(.system(size: 13))
-                .foregroundStyle(Theme.textSecondary)
+                .ccText(font: .cc.sm, color: .cc.mutedForeground)
             Spacer(minLength: 0)
         }
         .padding(14)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.cc.card))
     }
 
     private func emptyCard(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 13))
-            .foregroundStyle(Theme.textSecondary)
+            .ccText(font: .cc.sm, color: .cc.mutedForeground)
             .frame(maxWidth: .infinity, alignment: .center)
             .padding(.vertical, 28)
-            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.cc.card))
     }
 
     private func errorCard(_ message: String) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("读取失败：\(message)")
-                .font(.system(size: 13))
-                .foregroundStyle(Theme.danger)
+                .ccText(font: .cc.sm, color: .cc.destructive)
                 .fixedSize(horizontal: false, vertical: true)
-            Button {
-                Task { await store.refreshCapabilities(force: true) }
-            } label: {
-                Text("重试")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Theme.accent)
+            CCNeoButton("重试", variant: .outline, size: .small) {
+                await store.refreshCapabilities(force: true)
             }
-            .buttonStyle(.plain)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.cc.card))
     }
 }
 
 /// Full description of one skill.
 private struct SkillDetailView: View {
     let skill: SkillInfo
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(spacing: 0) {
-            DarkHeader(title: skill.name, leadingTitle: "关闭", onLeading: { dismiss() })
+            DarkHeader(title: skill.name, leadingTitle: "关闭", onLeading: {
+                AppHelper.shared.dismissSheet()
+            })
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 6) {
                         if let category = skill.category, !category.isEmpty {
-                            pill(category, color: Theme.accent)
+                            pill(category, color: Color.cc.primary)
                         }
                         if skill.source != nil {
-                            pill("来源：\(skill.sourceTitle)", color: Theme.textSecondary)
+                            pill("来源：\(skill.sourceTitle)", color: Color.cc.mutedForeground)
                         }
                         if skill.enabledSource != nil {
-                            pill("状态来源：\(skill.enabledSourceTitle)", color: Theme.textSecondary)
+                            pill("状态来源：\(skill.enabledSourceTitle)", color: Color.cc.mutedForeground)
                         }
                         if skill.isEssential {
-                            pill("必需技能", color: Theme.warning)
+                            pill("必需技能", color: Color.cc.warning)
                         }
                     }
                     Text(skill.description.isEmpty ? "（无说明）" : skill.description)
-                        .font(.system(size: 14))
-                        .foregroundStyle(Theme.textPrimary)
+                        .ccText(font: .cc.base, color: .cc.foreground)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                     Text("名称：\(skill.name)")
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(Theme.textSecondary)
+                        .font(.cc.mono(12))
+                        .foregroundStyle(Color.cc.mutedForeground)
                         .textSelection(.enabled)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(16)
             }
         }
-        .background(Theme.bg)
+        .background(Color.cc.background)
     }
 
     private func pill(_ text: String, color: Color) -> some View {
         Text(text)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(color)
+            .ccText(font: .cc.sm, color: color)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(Capsule().fill(color.opacity(0.14)))
