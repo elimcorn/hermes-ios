@@ -51,7 +51,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO
 
       - name: Verify strict concurrency setting
-        run: grep -q 'SWIFT_STRICT_CONCURRENCY: complete' project.yml
+        run: "grep -q 'SWIFT_STRICT_CONCURRENCY: complete' project.yml"
 
       - name: Upload unit test results
         if: always()
@@ -102,7 +102,7 @@ jobs:
   build-ipa:
     runs-on: macos-15-intel
     timeout-minutes: 30
-    needs: [unit-tests, ui-tests]
+    needs: unit-tests
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
