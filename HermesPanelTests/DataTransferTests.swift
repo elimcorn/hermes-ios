@@ -18,7 +18,8 @@ final class DataTransferTests: XCTestCase {
         XCTAssertFalse(text.contains("secret-keychain-account"))
         XCTAssertFalse(text.contains("known-api-secret"))
         XCTAssertTrue(text.contains("Keep this chat"))
-        XCTAssertTrue(text.contains("https://example.com"))
+        let normalized = text.replacingOccurrences(of: "\\/", with: "/")
+        XCTAssertTrue(normalized.contains("https://example.com"))
     }
 
     func testImportRejectsCredentialBearingServerURL() throws {
