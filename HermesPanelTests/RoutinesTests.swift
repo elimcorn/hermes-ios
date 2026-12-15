@@ -96,4 +96,35 @@ final class RoutinesTests: XCTestCase {
         XCTAssertEqual(draft.prompt, "写日报")
         XCTAssertEqual(draft.deliver, "local")
     }
+
+    func testRepeatAndSkillsDisplay() throws {
+        let json = """
+        {"jobs":[
+          {"id":"r1","name":"a","prompt":"p","schedule":"0 9 * * *","repeat":{"times":5,"completed":2},"skills":["arxiv","weather"]},
+          {"id":"r2","name":"b","prompt":"p","schedule":"0 9 * * *","repeat":{"times":null,"completed":0}},
+          {"id":"r3","name":"c","prompt":"p","schedule":"0 9 * * *"}
+        ]}
+        """
+        let jobs = try decode(json)
+        XCTAssertEqual(jobs[0].repeatText, "已执行 2/5 次")
+        XCTAssertEqual(jobs[0].skillsText, "arxiv、weather")
+        XCTAssertNil(jobs[1].repeatText)
+        XCTAssertNil(jobs[1].skillsText)
+        XCTAssertNil(jobs[2].repeatText)
+    }
+
+    func testSortedForListPutsActiveFirstByNextRun() {
+        let paused = CronJob(id: "paused", name: "暂停", prompt: "", schedule: "* * * * *", enabled: false, state: "paused")
+        let late = CronJob(id: "late", name: "晚", prompt: "", schedule: "* * * * *", nextRunAt: "2026-12-16T00:00:00Z")
+        let soon = CronJob(id: "soon", name: "早", prompt: "", schedule: "* * * * *", nextRunAt: "2026-12-15T00:00:00Z")
+        let unscheduled = CronJob(id: "none", name: "未排程", prompt: "", schedule: "* * * * *")
+        let order = CronJob.sortedForList([paused, late, unscheduled, soon]).map(\.id)
+        XCTAssertEqual(order, ["soon", "late", "none", "paused"])
+    }
+
+    func testJobFilterTitles() {
+        XCTAssertEqual(JobFilter.all.title, "全部")
+        XCTAssertEqual(JobFilter.active.title, "启用")
+        XCTAssertEqual(JobFilter.paused.title, "已暂停")
+    }
 }

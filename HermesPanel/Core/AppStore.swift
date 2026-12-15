@@ -1801,7 +1801,7 @@ final class AppStore: ObservableObject {
         defer { jobsLoading = false }
         do {
             let loaded = try await client.listJobs(base: serverURL, token: token)
-            jobs = loaded.sorted { ($0.nextRunDate ?? .distantFuture) < ($1.nextRunDate ?? .distantFuture) }
+            jobs = CronJob.sortedForList(loaded)
             jobsError = nil
             jobsLoaded = true
         } catch is CancellationError {
@@ -1816,7 +1816,7 @@ final class AppStore: ObservableObject {
         } else {
             jobs.append(job)
         }
-        jobs = jobs.sorted { ($0.nextRunDate ?? .distantFuture) < ($1.nextRunDate ?? .distantFuture) }
+        jobs = CronJob.sortedForList(jobs)
     }
 
     /// Pauses or resumes a job. The gateway answers with the updated job, so the

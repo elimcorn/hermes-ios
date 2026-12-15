@@ -29,6 +29,18 @@ struct JobDraft: Identifiable {
     }
 }
 
+enum JobFilter: String, CaseIterable {
+    case all, active, paused
+
+    var title: String {
+        switch self {
+        case .all: return "全部"
+        case .active: return "启用"
+        case .paused: return "已暂停"
+        }
+    }
+}
+
 /// 设置 → 定时任务：查看、创建、暂停、立即运行与删除网关上的 cron 任务。
 struct RoutinesView: View {
     @EnvironmentObject private var store: AppStore
@@ -36,6 +48,25 @@ struct RoutinesView: View {
 
     @State private var editor: JobDraft?
     @State private var pendingDelete: CronJob?
+    @State private var filter: JobFilter = .all
+
+    private var activeCount: Int { store.jobs.filter { !$0.isPaused }.count }
+
+    private var visibleJobs: [CronJob] {
+        switch filter {
+        case .all: return store.jobs
+        case .active: return store.jobs.filter { !$0.isPaused }
+        case .paused: return store.jobs.filter { $0.isPaused }
+        }
+    }
+
+    private func count(for item: JobFilter) -> Int {
+        switch item {
+        case .all: return store.jobs.count
+        case .active: return activeCount
+        case .paused: return store.jobs.count - activeCount
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -57,8 +88,13 @@ struct RoutinesView: View {
                                 .foregroundStyle(Theme.danger)
                                 .padding(.horizontal, 4)
                         }
-                        ForEach(store.jobs) { job in
-                            jobCard(job)
+                        summaryCard
+                        if visibleJobs.isEmpty {
+                            filteredEmptyCard
+                        } else {
+                            ForEach(visibleJobs) { job in
+                                jobCard(job)
+                            }
                         }
                     }
                 }
@@ -95,6 +131,62 @@ struct RoutinesView: View {
     }
 
     // MARK: - Cards
+
+    private var summaryCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text("共 \(store.jobs.count) 个任务")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Theme.textPrimary)
+                Text("· \(activeCount) 启用 · \(store.jobs.count - activeCount) 已暂停")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Button {
+                    Task { await store.refreshJobs(force: true) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.accent)
+                        .frame(width: 32, height: 28)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.inputBG))
+                }
+                .buttonStyle(.plain)
+                .disabled(store.jobsLoading)
+                .accessibilityLabel("刷新任务")
+            }
+            HStack(spacing: 8) {
+                ForEach(JobFilter.allCases, id: \.self) { item in
+                    Button {
+                        filter = item
+                    } label: {
+                        Text("\(item.title) \(count(for: item))")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(filter == item ? Color.white : Theme.textPrimary)
+                            .padding(.horizontal, 11)
+                            .frame(height: 30)
+                            .background(
+                                Capsule().fill(filter == item ? Theme.accent : Theme.inputBG)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("routine.filter.\(item.rawValue)")
+                }
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
+    }
+
+    private var filteredEmptyCard: some View {
+        Text(filter == .paused ? "没有已暂停的任务" : "没有启用中的任务")
+            .font(.system(size: 13))
+            .foregroundStyle(Theme.textSecondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 28)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
+    }
 
     private var loadingCard: some View {
         HStack(spacing: 10) {
@@ -191,6 +283,20 @@ struct RoutinesView: View {
                 Text("投递：\(job.deliverText)")
                     .font(.system(size: 11.5))
                     .foregroundStyle(Theme.textSecondary)
+            }
+
+            if job.repeatText != nil || job.skillsText != nil {
+                HStack(spacing: 12) {
+                    if let repeatText = job.repeatText {
+                        Label(repeatText, systemImage: "repeat")
+                    }
+                    if let skillsText = job.skillsText {
+                        Label(skillsText, systemImage: "wrench.and.screwdriver")
+                    }
+                }
+                .font(.system(size: 11.5))
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(1)
             }
 
             if let reason = job.pausedReason, !reason.isEmpty, job.isPaused {

@@ -156,6 +156,34 @@ struct CronJob: Decodable, Identifiable, Hashable {
         return BeijingTime.short(date)
     }
 
+    /// Repeat progress, e.g. "已执行 2/5 次"; nil when the job never repeats.
+    var repeatText: String? {
+        guard let repeatRule else { return nil }
+        let completed = repeatRule.completed ?? 0
+        if let times = repeatRule.times, times > 0 {
+            return "已执行 \(completed)/\(times) 次"
+        }
+        return completed > 0 ? "已执行 \(completed) 次" : nil
+    }
+
+    /// Skills attached to the job, joined for the card row.
+    var skillsText: String? {
+        guard let skills, !skills.isEmpty else { return nil }
+        return skills.joined(separator: "、")
+    }
+
+    /// Active jobs first (soonest next run on top), paused/finished last,
+    /// with a stable title order for ties.
+    static func sortedForList(_ jobs: [CronJob]) -> [CronJob] {
+        jobs.sorted { lhs, rhs in
+            if lhs.isPaused != rhs.isPaused { return !lhs.isPaused }
+            let left = lhs.nextRunDate ?? .distantFuture
+            let right = rhs.nextRunDate ?? .distantFuture
+            if left != right { return left < right }
+            return lhs.title.localizedCompare(rhs.title) == .orderedAscending
+        }
+    }
+
     /// One-line subtitle for the list row: schedule + next run.
     var subtitle: String {
         if isPaused { return scheduleText }
