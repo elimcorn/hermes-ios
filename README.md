@@ -70,3 +70,9 @@ CI（GitHub Actions, macos-15）在 push 时运行单测和阻塞式 UI 测试�
 - 抽屉顶栏精简为整行“管理对话”入口，设置入口移至抽屉左下角固定，重做左上角抽屉按钮。
 - 输入区重构为全宽多行输入 + 紧凑模型胶囊；设置页二级化，“外观”置顶，“网关版本”改名“Hermes 版本”。
 - 补齐现有 `/v1` 能力：可折叠“思考过程”、实时子代理任务监控与可展开工具参数/长输出详情。详见 `docs/实施状态-1.25.md`。
+
+## 1.26 端点接入与界面修正（Build 41）
+
+- 能力探测扩展 `agents_api`、`mcp_api`、`memory_read_api`、`memory_write_api` 及 `endpoints` 路径映射，旧网关安全降级隐藏入口。
+- 接入 `GET /v1/agents`（`AgentsView.swift`，只读）、`GET /v1/mcp/servers`（`MCPServersView.swift`，只读）与 `GET/POST /v1/memory`（`MemoryView.swift`，支持 `§` 拆分展示与 `add`/`patch`/`remove` 写入）。
+- 更换可爱橘猫三套 App 图标（`scripts/gen-appicon.py`），完成设置页 24pt 图标与层级整改，统一抽屉「管理对话 / 新建对话」样式并将搜索框下移。详见 `docs/实施状态-1.26.md`。

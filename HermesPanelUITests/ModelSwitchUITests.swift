@@ -144,4 +144,38 @@ final class ModelSwitchUITests: XCTestCase {
         XCTAssertTrue(app.buttons["routine.filter.all"].waitForExistence(timeout: 15))
         XCTAssertTrue(app.buttons["jobruns.open.a1b2c3d4e5f6"].exists)
     }
+
+    func testSettingsOpensAgentsMCPAndMemory() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "1", "-uiDemoSettings"]
+        app.launch()
+
+        // Agents (N-02)
+        let agentsRow = app.buttons["settings.agents"]
+        XCTAssertTrue(agentsRow.waitForExistence(timeout: 15), "agents row missing")
+        agentsRow.tap()
+        XCTAssertTrue(app.scrollViews["agents.list"].waitForExistence(timeout: 5)
+                      || app.otherElements["agents.list"].exists,
+                      "agents list missing")
+        app.buttons["返回"].tap()
+
+        // MCP Servers (N-03)
+        let mcpRow = app.buttons["settings.mcp"]
+        XCTAssertTrue(mcpRow.waitForExistence(timeout: 5), "mcp row missing")
+        mcpRow.tap()
+        XCTAssertTrue(app.scrollViews["mcp.list"].waitForExistence(timeout: 5)
+                      || app.otherElements["mcp.list"].exists,
+                      "mcp list missing")
+        app.buttons["返回"].tap()
+
+        // Memory (N-04 / N-05)
+        let memoryRow = app.buttons["settings.memory"]
+        XCTAssertTrue(memoryRow.waitForExistence(timeout: 5), "memory row missing")
+        memoryRow.tap()
+        XCTAssertTrue(app.buttons["memory.tab.memory"].waitForExistence(timeout: 5), "memory tab missing")
+        XCTAssertTrue(app.buttons["memory.tab.user"].exists, "user profile tab missing")
+        XCTAssertTrue(app.buttons["memory.add"].exists, "memory add button missing")
+        app.buttons["memory.tab.user"].tap()
+        app.buttons["返回"].tap()
+    }
 }

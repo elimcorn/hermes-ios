@@ -276,6 +276,15 @@ final class AppStore: ObservableObject {
             toolsetsPendingRestart.removeAll()
             toolsetRestartBannerVisible = false
             capabilitiesLoaded = false
+        agents = []
+        agentsLoaded = false
+        agentsError = nil
+        mcpServers = []
+        mcpServersLoaded = false
+        mcpServersError = nil
+        memoryFiles = []
+        memoryLoaded = false
+        memoryError = nil
             capabilitiesError = nil
             runsProbed = false
             applyGatewayEntries(entries)
@@ -2459,6 +2468,154 @@ final class AppStore: ObservableObject {
         return (payload, omittedImages)
     }
 
+    // MARK: - 1.26 Endpoints (Agents / MCP Servers / Memory)
+
+    @Published private(set) var agents: [AgentInfo] = []
+    @Published private(set) var agentsLoading = false
+    @Published private(set) var agentsLoaded = false
+    @Published var agentsError: String?
+
+    @Published private(set) var mcpServers: [MCPServerInfo] = []
+    @Published private(set) var mcpServersLoading = false
+    @Published private(set) var mcpServersLoaded = false
+    @Published var mcpServersError: String?
+
+    @Published private(set) var memoryFiles: [MemoryFile] = []
+    @Published private(set) var memoryLoading = false
+    @Published private(set) var memoryLoaded = false
+    @Published var memoryError: String?
+    @Published private(set) var memorySaving = false
+
+    func memoryFile(for target: MemoryTarget) -> MemoryFile {
+        if let found = memoryFiles.first(where: { $0.target == target }) {
+            return found
+        }
+        return MemoryFile(target: target, filename: target.defaultFilename, content: "", updatedAt: nil, exists: false)
+    }
+
+    func refreshAgents(force: Bool = false) async {
+        guard !Self.isDemoMode, gatewayCapabilities.agentsAPI, !serverURL.isEmpty,
+              let token = Keychain.value(account: serverTokenAccount) else { return }
+        if agentsLoading { return }
+        if agentsLoaded && !force { return }
+        agentsLoading = true
+        defer { agentsLoading = false }
+        let path = gatewayCapabilities.endpointPath(for: "agents", default: "/v1/agents")
+        do {
+            agents = try await client.fetchAgents(base: serverURL, token: token, path: path)
+            agentsError = nil
+            agentsLoaded = true
+        } catch is CancellationError {
+        } catch {
+            agentsError = Self.friendly(error)
+        }
+    }
+
+    func refreshMCPServers(force: Bool = false) async {
+        guard !Self.isDemoMode, gatewayCapabilities.mcpAPI, !serverURL.isEmpty,
+              let token = Keychain.value(account: serverTokenAccount) else { return }
+        if mcpServersLoading { return }
+        if mcpServersLoaded && !force { return }
+        mcpServersLoading = true
+        defer { mcpServersLoading = false }
+        let path = gatewayCapabilities.endpointPath(for: "mcp_servers", default: "/v1/mcp/servers")
+        do {
+            mcpServers = try await client.fetchMCPServers(base: serverURL, token: token, path: path)
+            mcpServersError = nil
+            mcpServersLoaded = true
+        } catch is CancellationError {
+        } catch {
+            mcpServersError = Self.friendly(error)
+        }
+    }
+
+    func refreshMemory(force: Bool = false) async {
+        guard !Self.isDemoMode, gatewayCapabilities.memoryReadAPI, !serverURL.isEmpty,
+              let token = Keychain.value(account: serverTokenAccount) else { return }
+        if memoryLoading { return }
+        if memoryLoaded && !force { return }
+        memoryLoading = true
+        defer { memoryLoading = false }
+        let path = gatewayCapabilities.endpointPath(for: "memory", default: "/v1/memory")
+        do {
+            memoryFiles = try await client.fetchMemory(base: serverURL, token: token, path: path)
+            memoryError = nil
+            memoryLoaded = true
+        } catch is CancellationError {
+        } catch {
+            memoryError = Self.friendly(error)
+        }
+    }
+
+    /// Writes a single memory operation (`add`, `patch`, `remove`) and refreshes from `GET /v1/memory` on success.
+    /// Returns `nil` on success, or the server's error message on failure (so the caller preserves user input).
+    func writeMemory(target: MemoryTarget,
+                     action: MemoryWriteAction,
+                     content: String? = nil,
+                     oldText: String? = nil) async -> String? {
+        guard gatewayCapabilities.memoryWriteAPI else {
+            return "当前网关未开启记忆写入能力"
+        }
+        if Self.isDemoMode {
+            var file = memoryFile(for: target)
+            var entries = file.entries
+            switch action {
+            case .add:
+                if let c = content?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+                    entries.append(c)
+                }
+            case .patch:
+                if let old = oldText, let c = content?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   let idx = entries.firstIndex(of: old) {
+                    entries[idx] = c
+                }
+            case .remove:
+                if let old = oldText, let idx = entries.firstIndex(of: old) {
+                    entries.remove(at: idx)
+                }
+            }
+            file.content = MemoryEntryParser.join(entries)
+            file.exists = true
+            file.updatedAt = Date().timeIntervalSince1970
+            if let i = memoryFiles.firstIndex(where: { $0.target == target }) {
+                memoryFiles[i] = file
+            } else {
+                memoryFiles.append(file)
+            }
+            return nil
+        }
+        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else {
+            return "未连接到服务器或缺少访问密钥"
+        }
+        guard !memorySaving else { return "正在保存中，请稍候" }
+        memorySaving = true
+        defer { memorySaving = false }
+        let writePath = gatewayCapabilities.endpointPath(for: "memory_write",
+                                                         default: gatewayCapabilities.endpointPath(for: "memory", default: "/v1/memory"))
+        do {
+            _ = try await client.writeMemory(
+                base: serverURL,
+                token: token,
+                path: writePath,
+                target: target,
+                action: action,
+                content: content,
+                oldText: oldText
+            )
+            await refreshMemory(force: true)
+            return nil
+        } catch let err as HermesError {
+            switch err {
+            case let .server(_, message):
+                return message.isEmpty ? err.message : message
+            default:
+                return err.message
+            }
+        } catch {
+            return Self.friendly(error)
+        }
+    }
+
     // MARK: - Capabilities (skills / toolsets)
 
     @Published private(set) var skills: [SkillInfo] = []
@@ -2917,10 +3074,34 @@ final class AppStore: ObservableObject {
     }
 
     private func loadDemo() {
-        gatewayCapabilities = GatewayCapabilities(jobsRuns: true, skillsWrite: true, toolsetsWrite: true)
+        gatewayCapabilities = GatewayCapabilities(
+            jobsRuns: true,
+            skillsWrite: true,
+            toolsetsWrite: true,
+            agentsAPI: true,
+            mcpAPI: true,
+            memoryReadAPI: true,
+            memoryWriteAPI: true,
+            version: "1.0.0"
+        )
         skills = [SkillInfo(name: "weather", description: "Weather lookup", enabled: true)]
         jobs = [CronJob(id: "a1b2c3d4e5f6", name: "Demo task", prompt: "Local UI test fixture", schedule: "0 9 * * *")]
         jobsLoaded = true
+        agents = [
+            AgentInfo(name: "default", displayName: "Hermes 主助手", description: "日常研发与运维主力智能体", isDefault: true, model: "deepseek-v4-1-flash", provider: "deepseek", alias: "main", skillCount: 12, gatewayRunning: true, hasEnv: true),
+            AgentInfo(name: "research", displayName: "调研助手", description: "深度资料检索与总结", isDefault: false, model: "claude-sonnet-4", provider: "anthropic", alias: "res", skillCount: 6, gatewayRunning: false, hasEnv: false)
+        ]
+        agentsLoaded = true
+        mcpServers = [
+            MCPServerInfo(name: "github", enabled: true, enabledOverride: nil, transport: "http", url: "https://mcp.github.example.com/v1/sse", command: nil, hasEnv: false, hasHeaders: true, toolsInclude: ["list_issues", "get_pr"], toolsExclude: []),
+            MCPServerInfo(name: "filesystem", enabled: false, enabledOverride: false, transport: "stdio", url: nil, command: "npx -y @modelcontextprotocol/server-filesystem /workspace", hasEnv: true, hasHeaders: false, toolsInclude: [], toolsExclude: ["delete_file"])
+        ]
+        mcpServersLoaded = true
+        memoryFiles = [
+            MemoryFile(target: .memory, filename: "MEMORY.md", content: "项目仓库使用 SwiftUI + ChunUI 设计系统，目标版本 iOS 18.6+。\n§\n发布前需通过 unit-tests 与 ui-tests。", updatedAt: 1765771200, exists: true),
+            MemoryFile(target: .user, filename: "USER.md", content: "偏好简洁直接的中文回复，不省略技术细节。", updatedAt: 1765771200, exists: true)
+        ]
+        memoryLoaded = true
         models = [
             .seeded(provider: "alpha", model: "deepseek-v4-1-flash-1017", displayName: "DeepSeek V4.1"),
             .seeded(provider: "beta", model: "deepseek-v4-1-flash-1017", displayName: "DeepSeek V4.1"),
@@ -3162,6 +3343,15 @@ final class AppStore: ObservableObject {
         toolsetRestartBannerVisible = false
         capabilitiesLoading = false
         capabilitiesLoaded = false
+        agents = []
+        agentsLoaded = false
+        agentsError = nil
+        mcpServers = []
+        mcpServersLoaded = false
+        mcpServersError = nil
+        memoryFiles = []
+        memoryLoaded = false
+        memoryError = nil
         capabilitiesError = nil
         jobs = []
         jobsLoading = false

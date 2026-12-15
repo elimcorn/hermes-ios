@@ -606,3 +606,304 @@ enum ConversationExport {
         return blocks.joined(separator: "\n\n")
     }
 }
+
+// MARK: - 1.26 Gateway Endpoint Models (N-02 / N-03 / N-04 / N-05)
+
+/// One Hermes Agent profile returned by `GET /v1/agents` (N-02, read-only).
+struct AgentInfo: Identifiable, Codable, Equatable, Hashable {
+    var name: String
+    var displayName: String?
+    var description: String?
+    var isDefault: Bool
+    var model: String?
+    var provider: String?
+    var alias: String?
+    var skillCount: Int
+    var gatewayRunning: Bool
+    var hasEnv: Bool
+
+    var id: String { name }
+
+    var title: String {
+        let trimmed = displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? name : trimmed
+    }
+
+    var metaSummary: String {
+        let modelPart = (model?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "未指定模型"
+        let providerPart = (provider?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+        var parts = [modelPart]
+        if let providerPart { parts.append(providerPart) }
+        parts.append("\(skillCount) 个技能")
+        return parts.joined(separator: " · ")
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case displayName = "display_name"
+        case description
+        case isDefault = "is_default"
+        case model
+        case provider
+        case alias
+        case skillCount = "skill_count"
+        case gatewayRunning = "gateway_running"
+        case hasEnv = "has_env"
+    }
+
+    init(name: String,
+         displayName: String? = nil,
+         description: String? = nil,
+         isDefault: Bool = false,
+         model: String? = nil,
+         provider: String? = nil,
+         alias: String? = nil,
+         skillCount: Int = 0,
+         gatewayRunning: Bool = false,
+         hasEnv: Bool = false) {
+        self.name = name
+        self.displayName = displayName
+        self.description = description
+        self.isDefault = isDefault
+        self.model = model
+        self.provider = provider
+        self.alias = alias
+        self.skillCount = skillCount
+        self.gatewayRunning = gatewayRunning
+        self.hasEnv = hasEnv
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName)
+        description = try c.decodeIfPresent(String.self, forKey: .description)
+        isDefault = (try c.decodeIfPresent(Bool.self, forKey: .isDefault)) ?? false
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        provider = try c.decodeIfPresent(String.self, forKey: .provider)
+        alias = try c.decodeIfPresent(String.self, forKey: .alias)
+        skillCount = (try c.decodeIfPresent(Int.self, forKey: .skillCount)) ?? 0
+        gatewayRunning = (try c.decodeIfPresent(Bool.self, forKey: .gatewayRunning)) ?? false
+        hasEnv = (try c.decodeIfPresent(Bool.self, forKey: .hasEnv)) ?? false
+    }
+}
+
+/// One MCP server returned by `GET /v1/mcp/servers` (N-03, read-only).
+struct MCPServerInfo: Identifiable, Codable, Equatable, Hashable {
+    var name: String
+    var enabled: Bool
+    var enabledOverride: Bool?
+    var transport: String
+    var url: String?
+    var command: String?
+    var hasEnv: Bool
+    var hasHeaders: Bool
+    var toolsInclude: [String]
+    var toolsExclude: [String]
+
+    var id: String { name }
+
+    var connectionSummary: (text: String, isURL: Bool) {
+        if let u = url?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty {
+            return (u, true)
+        }
+        if let cmd = command?.trimmingCharacters(in: .whitespacesAndNewlines), !cmd.isEmpty {
+            return (cmd, false)
+        }
+        return ("未配置地址", false)
+    }
+
+    var toolsFilterSummary: String? {
+        let inc = toolsInclude.count
+        let exc = toolsExclude.count
+        if inc == 0 && exc == 0 { return nil }
+        if inc > 0 && exc > 0 { return "包含 \(inc) / 排除 \(exc) 个工具" }
+        if inc > 0 { return "包含 \(inc) 个工具" }
+        return "排除 \(exc) 个工具"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case enabled
+        case enabledOverride = "enabled_override"
+        case transport
+        case url
+        case command
+        case hasEnv = "has_env"
+        case hasHeaders = "has_headers"
+        case toolsInclude = "tools_include"
+        case toolsExclude = "tools_exclude"
+    }
+
+    init(name: String,
+         enabled: Bool = true,
+         enabledOverride: Bool? = nil,
+         transport: String = "stdio",
+         url: String? = nil,
+         command: String? = nil,
+         hasEnv: Bool = false,
+         hasHeaders: Bool = false,
+         toolsInclude: [String] = [],
+         toolsExclude: [String] = []) {
+        self.name = name
+        self.enabled = enabled
+        self.enabledOverride = enabledOverride
+        self.transport = transport
+        self.url = url
+        self.command = command
+        self.hasEnv = hasEnv
+        self.hasHeaders = hasHeaders
+        self.toolsInclude = toolsInclude
+        self.toolsExclude = toolsExclude
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        enabled = (try c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false
+        enabledOverride = try c.decodeIfPresent(Bool.self, forKey: .enabledOverride)
+        transport = (try c.decodeIfPresent(String.self, forKey: .transport)) ?? "unknown"
+        url = try c.decodeIfPresent(String.self, forKey: .url)
+        command = try c.decodeIfPresent(String.self, forKey: .command)
+        hasEnv = (try c.decodeIfPresent(Bool.self, forKey: .hasEnv)) ?? false
+        hasHeaders = (try c.decodeIfPresent(Bool.self, forKey: .hasHeaders)) ?? false
+        toolsInclude = (try c.decodeIfPresent([String].self, forKey: .toolsInclude)) ?? []
+        toolsExclude = (try c.decodeIfPresent([String].self, forKey: .toolsExclude)) ?? []
+    }
+}
+
+/// Target file for `/v1/memory` (N-04 / N-05).
+enum MemoryTarget: String, Codable, CaseIterable, Hashable {
+    case memory
+    case user
+
+    var title: String {
+        switch self {
+        case .memory: return "记忆"
+        case .user: return "用户画像"
+        }
+    }
+
+    var defaultFilename: String {
+        switch self {
+        case .memory: return "MEMORY.md"
+        case .user: return "USER.md"
+        }
+    }
+
+    /// Soft advisory character budget shown in UI (server enforces authoritative limit).
+    var softCharLimit: Int {
+        switch self {
+        case .memory: return 2200
+        case .user: return 1375
+        }
+    }
+}
+
+/// One memory file entry returned by `GET /v1/memory`.
+struct MemoryFile: Identifiable, Codable, Equatable, Hashable {
+    var target: MemoryTarget
+    var filename: String
+    var content: String
+    /// Epoch seconds (numeric, not RFC3339).
+    var updatedAt: Double?
+    var exists: Bool
+
+    var id: String { target.rawValue }
+
+    var entries: [String] {
+        MemoryEntryParser.split(content)
+    }
+
+    var charCount: Int {
+        content.count
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case target, filename, content, exists
+        case updatedAt = "updated_at"
+    }
+
+    init(target: MemoryTarget,
+         filename: String? = nil,
+         content: String = "",
+         updatedAt: Double? = nil,
+         exists: Bool = false) {
+        self.target = target
+        self.filename = filename ?? target.defaultFilename
+        self.content = content
+        self.updatedAt = updatedAt
+        self.exists = exists
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawTarget = (try c.decodeIfPresent(String.self, forKey: .target)) ?? "memory"
+        target = MemoryTarget(rawValue: rawTarget) ?? .memory
+        filename = (try c.decodeIfPresent(String.self, forKey: .filename)) ?? target.defaultFilename
+        content = (try c.decodeIfPresent(String.self, forKey: .content)) ?? ""
+        updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt)
+        exists = (try c.decodeIfPresent(Bool.self, forKey: .exists)) ?? !content.isEmpty
+    }
+}
+
+/// Utilities for `§`-delimited memory entries and Beijing time formatting (N-04 / N-05).
+enum MemoryEntryParser {
+    /// Splits a memory file's raw content on standalone `§` delimiter lines,
+    /// trimming leading/trailing whitespace on each entry and dropping empty entries.
+    static func split(_ content: String) -> [String] {
+        let normalized = content.replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+        var entries: [String] = []
+        var buffer: [String] = []
+
+        func flush() {
+            let joined = buffer.joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                entries.append(joined)
+            }
+            buffer.removeAll(keepingCapacity: true)
+        }
+
+        for line in lines {
+            if line.trimmingCharacters(in: .whitespaces) == "§" {
+                flush()
+            } else {
+                buffer.append(line)
+            }
+        }
+        flush()
+        return entries
+    }
+
+    /// Rejoins trimmed non-empty entries with a standalone `§` delimiter line,
+    /// with no leading or trailing blank lines.
+    static func join(_ entries: [String]) -> String {
+        entries
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n§\n")
+    }
+
+    /// Formats a Unix epoch-seconds timestamp in Beijing time (`Asia/Shanghai`).
+    static func formatBeijingTime(_ epochSeconds: Double) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? TimeZone(secondsFromGMT: 8 * 3600)
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter.string(from: Date(timeIntervalSince1970: epochSeconds))
+    }
+}
+
+/// Allowed write actions for `POST /v1/memory` (`replace` is deprecated and intentionally omitted).
+enum MemoryWriteAction: String, Codable, Equatable {
+    case add
+    case patch
+    case remove
+}
+
+struct MemoryWriteOutcome: Equatable {
+    var ok: Bool
+    var message: String?
+}

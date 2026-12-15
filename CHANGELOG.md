@@ -1,5 +1,18 @@
 # 更新记录
 
+## 1.26 (Build 41) - 2026-12-16
+
+### 端点接入（N-01 ～ N-06）
+- **能力探测与门控**：`GatewayCapabilities` 新增 `agents_api`、`mcp_api`、`memory_read_api`、`memory_write_api` 及 `endpoints` 路径解析，缺省降级为 `false` 并在设置页隐藏对应入口。
+- **智能体列表（只读）**：接入 `GET /v1/agents`（`Views/AgentsView.swift`），展示名称/别名/默认徽标/运行状态/独立环境锁图标与元信息。
+- **MCP 服务器列表（只读）**：接入 `GET /v1/mcp/servers`（`Views/MCPServersView.swift`），展示启用状态/手动覆盖/传输协议/地址或命令与工具过滤摘要，不展示任何环境变量或请求头值。
+- **记忆读取与写入**：接入 `GET/POST /v1/memory`（`Views/MemoryView.swift`），支持「记忆」与「用户画像」双标签、`§` 拆分展示、北京时间更新时间，以及 `add` / `patch` / `remove` 写入与服务端回拉刷新。
+
+### 图标与界面修正（N-07 ～ N-09）
+- **可爱橘猫 App 图标**：新增 `scripts/gen-appicon.py` 生成默认/深色/Tinted 三套 1024×1024 不透明橘猫图标替换 `AppIcon.appiconset/`。
+- **设置页视觉整改**：全量行补充 24pt 宽线性图标、统一 ≥ 52pt 行高与内缩分割线、20pt 分组节奏、主机名截断与「Hermes 版本」点击复制。
+- **对话抽屉优化**：统一「管理对话 / 新建对话」字体颜色与 42pt 高度，搜索框移至两按钮下方。
+
 ## 1.25 (Build 40) - 2026-12-15
 
 ### 界面与图标改版（P0）

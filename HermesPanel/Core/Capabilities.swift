@@ -1,5 +1,11 @@
 import Foundation
 
+/// Endpoint metadata advertised in `GET /v1/capabilities` under `endpoints`.
+struct EndpointSpec: Equatable, Hashable, Codable {
+    var method: String
+    var path: String
+}
+
 /// Feature flags advertised by `GET /v1/capabilities`. Any missing or malformed
 /// flag degrades safely to `false`.
 struct GatewayCapabilities: Equatable {
@@ -8,6 +14,13 @@ struct GatewayCapabilities: Equatable {
     var skillsWrite: Bool = false
     var toolsetsWrite: Bool = false
     var runsMultimodal: Bool = false
+    /// N-01: newly exposed v1 gateway capability switches (default false for older gateways).
+    var agentsAPI: Bool = false
+    var mcpAPI: Bool = false
+    var memoryReadAPI: Bool = false
+    var memoryWriteAPI: Bool = false
+    /// N-01: endpoint path mapping keyed by capability endpoint name (e.g. "agents", "mcp_servers", "memory").
+    var endpoints: [String: EndpointSpec] = [:]
     /// R-04: optional media endpoint path (e.g. `"/v1/media"`).
     var mediaEndpoint: String? = nil
     /// R-04: supported inline media types advertised by gateway (e.g. `["image", "audio", "video"]`).
@@ -23,6 +36,63 @@ struct GatewayCapabilities: Equatable {
     var supportsMediaEndpoint: Bool {
         if let mediaEndpoint, !mediaEndpoint.isEmpty { return true }
         return !inlineMedia.isEmpty
+    }
+
+    /// Resolves an advertised endpoint path by name, falling back to `defaultPath` when absent.
+    func endpointPath(for name: String, default defaultPath: String) -> String {
+        if let path = endpoints[name]?.path.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
+            return path
+        }
+        return defaultPath
+    }
+
+    /// Parses a raw `GET /v1/capabilities` JSON payload into capabilities + runs support.
+    /// Returns `nil` when the payload lacks a valid `features` dictionary.
+    static func parse(from data: Data) -> (capabilities: GatewayCapabilities, supportsRuns: Bool)? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let features = object["features"] as? [String: Any] else {
+            return nil
+        }
+        let mediaEndpoint = (object["media_endpoint"] as? String) ?? (features["media_endpoint"] as? String)
+        let inlineMedia = (object["inline_media"] as? [String]) ?? (features["inline_media"] as? [String]) ?? []
+        var mediaMaxBytes: [String: Int64] = [:]
+        if let rawMax = (object["media_max_bytes"] as? [String: Any]) ?? (features["media_max_bytes"] as? [String: Any]) {
+            for (k, v) in rawMax {
+                if let n = v as? NSNumber { mediaMaxBytes[k] = n.int64Value }
+            }
+        }
+        var endpoints: [String: EndpointSpec] = [:]
+        if let rawEndpoints = object["endpoints"] as? [String: Any] {
+            for (name, value) in rawEndpoints {
+                if let dict = value as? [String: Any],
+                   let path = dict["path"] as? String, !path.isEmpty {
+                    let method = (dict["method"] as? String) ?? "GET"
+                    endpoints[name] = EndpointSpec(method: method, path: path)
+                } else if let path = value as? String, !path.isEmpty {
+                    endpoints[name] = EndpointSpec(method: "GET", path: path)
+                }
+            }
+        }
+        let caps = GatewayCapabilities(
+            sessionResources: (features["session_resources"] as? Bool) == true,
+            jobsRuns: (features["jobs_runs"] as? Bool) == true,
+            skillsWrite: (features["skills_write"] as? Bool) == true,
+            toolsetsWrite: (features["toolsets_write"] as? Bool) == true,
+            runsMultimodal: (features["runs_multimodal"] as? Bool) == true,
+            agentsAPI: (features["agents_api"] as? Bool) == true,
+            mcpAPI: (features["mcp_api"] as? Bool) == true,
+            memoryReadAPI: (features["memory_read_api"] as? Bool) == true,
+            memoryWriteAPI: (features["memory_write_api"] as? Bool) == true,
+            endpoints: endpoints,
+            mediaEndpoint: mediaEndpoint,
+            inlineMedia: inlineMedia,
+            mediaMaxBytes: mediaMaxBytes,
+            version: (object["version"] as? String) ?? (object["gateway_version"] as? String),
+            missingFields: Set(["jobs_runs", "skills_write", "toolsets_write", "runs_multimodal"].filter { !(features[$0] is Bool) })
+        )
+        let runs = (features["run_submission"] as? Bool) == true
+            && (features["run_events_sse"] as? Bool) == true
+        return (caps, runs)
     }
 }
 

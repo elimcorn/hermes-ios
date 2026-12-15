@@ -367,33 +367,10 @@ final class HermesClient {
                 let message = status == 401 ? "401 密钥错误，请检查访问密钥" : "能力探测失败（HTTP \(status)）"
                 return (GatewayCapabilities(probeError: message), false)
             }
-            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let features = object["features"] as? [String: Any] else {
+            guard let parsed = GatewayCapabilities.parse(from: data) else {
                 return (GatewayCapabilities(probeError: "网关未提供能力字段，请升级网关"), false)
             }
-            let mediaEndpoint = (object["media_endpoint"] as? String) ?? (features["media_endpoint"] as? String)
-            let inlineMedia = (object["inline_media"] as? [String]) ?? (features["inline_media"] as? [String]) ?? []
-            var mediaMaxBytes: [String: Int64] = [:]
-            if let rawMax = (object["media_max_bytes"] as? [String: Any]) ?? (features["media_max_bytes"] as? [String: Any]) {
-                for (k, v) in rawMax {
-                    if let n = v as? NSNumber { mediaMaxBytes[k] = n.int64Value }
-                }
-            }
-            let caps = GatewayCapabilities(
-                sessionResources: (features["session_resources"] as? Bool) == true,
-                jobsRuns: (features["jobs_runs"] as? Bool) == true,
-                skillsWrite: (features["skills_write"] as? Bool) == true,
-                toolsetsWrite: (features["toolsets_write"] as? Bool) == true,
-                runsMultimodal: (features["runs_multimodal"] as? Bool) == true,
-                mediaEndpoint: mediaEndpoint,
-                inlineMedia: inlineMedia,
-                mediaMaxBytes: mediaMaxBytes,
-                version: (object["version"] as? String) ?? (object["gateway_version"] as? String),
-                missingFields: Set(["jobs_runs", "skills_write", "toolsets_write", "runs_multimodal"].filter { !(features[$0] is Bool) })
-            )
-            let runs = (features["run_submission"] as? Bool) == true
-                && (features["run_events_sse"] as? Bool) == true
-            return (caps, runs)
+            return parsed
         } catch {
             Diagnostics.shared.record(.transport, duration: Date().timeIntervalSince(start))
             return (GatewayCapabilities(probeError: "网络错误：" + Self.describe(error)), false)
@@ -841,6 +818,124 @@ final class HermesClient {
 
     private static func pathEscape(_ value: String) -> String {
         pathSegmentEscape(value)
+    }
+
+
+    // MARK: - 1.26 Endpoints (Agents / MCP Servers / Memory)
+
+    private struct AgentsEnvelope: Decodable {
+        var data: [AgentInfo]?
+        var agents: [AgentInfo]?
+    }
+
+    private struct MCPServersEnvelope: Decodable {
+        var data: [MCPServerInfo]?
+        var servers: [MCPServerInfo]?
+    }
+
+    private struct MemoryEnvelope: Decodable {
+        var files: [MemoryFile]?
+    }
+
+    func fetchAgents(base: String, token: String, path: String = "/v1/agents") async throws -> [AgentInfo] {
+        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
+        let data = try await sessionSend(request(url: url, token: token))
+        let envelope = try decode(AgentsEnvelope.self, from: data)
+        return envelope.data ?? envelope.agents ?? []
+    }
+
+    func fetchMCPServers(base: String, token: String, path: String = "/v1/mcp/servers") async throws -> [MCPServerInfo] {
+        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
+        let data = try await sessionSend(request(url: url, token: token))
+        let envelope = try decode(MCPServersEnvelope.self, from: data)
+        return envelope.data ?? envelope.servers ?? []
+    }
+
+    func fetchMemory(base: String, token: String, path: String = "/v1/memory") async throws -> [MemoryFile] {
+        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
+        let data = try await sessionSend(request(url: url, token: token))
+        let envelope = try decode(MemoryEnvelope.self, from: data)
+        return envelope.files ?? []
+    }
+
+    /// Encodes a single-operation `POST /v1/memory` body (`add` / `patch` / `remove`).
+    static func encodeMemoryWriteBody(target: MemoryTarget,
+                                      action: MemoryWriteAction,
+                                      content: String? = nil,
+                                      oldText: String? = nil) throws -> Data {
+        var payload: [String: Any] = [
+            "target": target.rawValue,
+            "action": action.rawValue
+        ]
+        if let content {
+            payload["content"] = content
+        }
+        if let oldText {
+            payload["old_text"] = oldText
+        }
+        return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+    }
+
+    /// Parses `POST /v1/memory` responses:
+    /// - 200 `{"ok":true,"result":{...}}`
+    /// - 400 business error `{"ok":false,"result":{"success":false,"error":"..."}}`
+    /// - 400 standard envelope `{"error":{"message":"...","type":"..."}}`
+    /// - 401 unauthorized
+    static func decodeMemoryWriteResponse(status: Int, data: Data) -> Result<MemoryWriteOutcome, HermesError> {
+        if status == 401 {
+            return .failure(.server(status: 401, message: "访问密钥无效或未鉴权"))
+        }
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let ok = obj["ok"] as? Bool {
+                let resultObj = obj["result"] as? [String: Any]
+                let resultSuccess = (resultObj?["success"] as? Bool) ?? ok
+                let resultError = (resultObj?["error"] as? String) ?? (obj["error"] as? String)
+                if (200...299).contains(status) && ok && resultSuccess {
+                    return .success(MemoryWriteOutcome(ok: true, message: resultObj?["message"] as? String))
+                }
+                let msg = (resultError?.isEmpty == false ? resultError : nil) ?? errorMessage(data)
+                return .failure(.server(status: status, message: msg))
+            }
+            if let errDict = obj["error"] as? [String: Any],
+               let msg = errDict["message"] as? String, !msg.isEmpty {
+                return .failure(.server(status: status, message: msg))
+            }
+        }
+        if (200...299).contains(status) {
+            return .success(MemoryWriteOutcome(ok: true, message: nil))
+        }
+        return .failure(.server(status: status, message: errorMessage(data)))
+    }
+
+    func writeMemory(base: String,
+                     token: String,
+                     path: String = "/v1/memory",
+                     target: MemoryTarget,
+                     action: MemoryWriteAction,
+                     content: String? = nil,
+                     oldText: String? = nil) async throws -> MemoryWriteOutcome {
+        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
+        var req = request(url: url, token: token, method: "POST")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try Self.encodeMemoryWriteBody(target: target, action: action, content: content, oldText: oldText)
+
+        let start = Date()
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: req)
+        } catch {
+            Diagnostics.shared.record(.transport, duration: Date().timeIntervalSince(start))
+            throw HermesError.transport(Self.describe(error))
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        Diagnostics.shared.record(.http, status: status, duration: Date().timeIntervalSince(start))
+        switch Self.decodeMemoryWriteResponse(status: status, data: data) {
+        case let .success(outcome):
+            return outcome
+        case let .failure(error):
+            throw error
+        }
     }
 
     static func errorMessage(_ data: Data) -> String {

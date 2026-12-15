@@ -4,8 +4,9 @@ import UniformTypeIdentifiers
 import UserNotifications
 import ChunUI
 
-/// Settings hub built with ChunUI CCFormSection / CCFormRow / CCSegmentedControl,
-/// two-level navigation sub-pages, imperative BottomAlert confirmations, and UIKit share sheets.
+/// Settings hub built with ChunUI CCFormSection / CCSegmentedControl, unified 24pt icon rows (N-08),
+/// capability-gated Agents / MCP / Memory routes (N-01 / N-06), two-level sub-pages,
+/// imperative BottomAlert confirmations, and UIKit share sheets.
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
 
@@ -33,6 +34,9 @@ struct SettingsView: View {
         case server
         case capabilities
         case routines
+        case agents
+        case mcpServers
+        case memory
         case servers
         case storage
         case notifications
@@ -62,6 +66,15 @@ struct SettingsView: View {
                     .environmentObject(store)
             case .routines:
                 RoutinesView(onBack: { route = .root })
+                    .environmentObject(store)
+            case .agents:
+                AgentsView(onBack: { route = .root })
+                    .environmentObject(store)
+            case .mcpServers:
+                MCPServersView(onBack: { route = .root })
+                    .environmentObject(store)
+            case .memory:
+                MemoryView(onBack: { route = .root })
                     .environmentObject(store)
             case .servers:
                 BackendsView(onBack: { route = .root })
@@ -103,6 +116,9 @@ struct SettingsView: View {
             if args.contains("-uiDemoConnect") { route = .server }
             if args.contains("-uiDemoCapabilities") { route = .capabilities }
             if args.contains("-uiDemoRoutines") { route = .routines }
+            if args.contains("-uiDemoAgents") { route = .agents }
+            if args.contains("-uiDemoMCP") { route = .mcpServers }
+            if args.contains("-uiDemoMemory") { route = .memory }
             if args.contains("-uiDemoArchive") { route = .archive }
             if args.contains("-uiDemoServers") { route = .servers }
             if args.contains("-uiDemoConversation") { route = .conversation }
@@ -134,7 +150,83 @@ struct SettingsView: View {
         return "已开启"
     }
 
-    // MARK: - Root Hub (One-Screen Compact IA)
+    private var mcpSummaryText: String? {
+        guard store.mcpServersLoaded else { return nil }
+        let enabledCount = store.mcpServers.filter(\.enabled).count
+        return "\(enabledCount)/\(store.mcpServers.count)"
+    }
+
+    // MARK: - Unified N-08 Row Component
+
+    private func settingsRow(
+        _ title: String,
+        systemImage: String,
+        iconTint: Color = .cc.mutedForeground,
+        subtitle: String? = nil,
+        value: String? = nil,
+        valueTruncation: Text.TruncationMode = .tail,
+        chevron: Bool = true,
+        destructive: Bool = false,
+        divider: Bool = true,
+        action: (() -> Void)? = nil
+    ) -> some View {
+        let rowContent = HStack(spacing: 12) {
+            Image(systemName: systemImage)
+                .font(.system(size: 18, weight: .regular))
+                .foregroundStyle(destructive ? Color.cc.destructive : iconTint)
+                .frame(width: 24, height: 24, alignment: .center)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .ccText(font: .cc.baseBold, color: destructive ? .cc.destructive : .cc.foreground)
+                    .lineLimit(1)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                        .lineLimit(2)
+                }
+            }
+            .layoutPriority(1)
+
+            Spacer(minLength: 8)
+
+            if let value, !value.isEmpty {
+                Text(value)
+                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                    .lineLimit(1)
+                    .truncationMode(valueTruncation)
+            }
+
+            if chevron {
+                PikaIcon(PikaIcon.Name.chevronRight, size: 16, color: .cc.mutedForeground.opacity(0.65))
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, subtitle == nil ? 0 : 10)
+        .frame(minHeight: 52)
+        .contentShape(Rectangle())
+        .overlay(alignment: .bottom) {
+            if divider {
+                Rectangle()
+                    .fill(Color.cc.border)
+                    .frame(height: 0.5)
+                    .padding(.leading, 52)
+            }
+        }
+
+        return Group {
+            if let action {
+                Button(action: action) {
+                    rowContent
+                }
+                .buttonStyle(CCFormRowPressStyle())
+            } else {
+                rowContent
+            }
+        }
+    }
+
+    // MARK: - Root Hub (N-08 Visual Polish + N-01/N-06 Capability-Gated Rows)
 
     private var rootView: some View {
         VStack(spacing: 0) {
@@ -143,8 +235,8 @@ struct SettingsView: View {
             })
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    // 1. 外观（置顶）
+                VStack(alignment: .leading, spacing: 20) {
+                    // 1. 外观（置顶，与卡片同宽同圆角，无多余外框）
                     VStack(alignment: .leading, spacing: 8) {
                         SectionTitle("外观")
                         CCSegmentedControl(
@@ -160,20 +252,27 @@ struct SettingsView: View {
                     // 2. 服务器
                     CCFormSection(
                         "服务器",
-                        footer: "客户端最低版本：\(GatewayCapabilities.minimumVersion) · 协议 \(GatewayCapabilities.requiredProtocol)"
+                        footer: "最低客户端版本：\(GatewayCapabilities.minimumVersion)\n协议要求：\(GatewayCapabilities.requiredProtocol)"
                     ) {
-                        CCFormRow(
+                        let versionValue = store.gatewayCapabilities.version ?? "未提供"
+                        settingsRow(
                             "Hermes 版本",
-                            icon: nil,
-                            value: store.gatewayCapabilities.version ?? "未提供",
+                            systemImage: "cpu",
+                            value: versionValue,
+                            valueTruncation: .middle,
                             chevron: false
-                        )
+                        ) {
+                            guard let v = store.gatewayCapabilities.version, !v.isEmpty else { return }
+                            UIPasteboard.general.string = v
+                            CCToastCenter.shared.show(.success, "已复制 Hermes 版本")
+                        }
                         .accessibilityIdentifier("settings.hermesVersion")
 
-                        CCFormRow(
+                        settingsRow(
                             "服务器",
-                            icon: nil,
+                            systemImage: "server.rack",
                             value: serverDetail,
+                            valueTruncation: .middle,
                             divider: false
                         ) {
                             route = .servers
@@ -183,18 +282,18 @@ struct SettingsView: View {
 
                     // 3. 对话与模型
                     CCFormSection("对话与模型") {
-                        CCFormRow(
+                        settingsRow(
                             "模型管理",
-                            icon: nil,
+                            systemImage: "sparkles",
                             value: "\(store.models.count)"
                         ) {
                             route = .models
                         }
                         .accessibilityIdentifier("settings.models")
 
-                        CCFormRow(
+                        settingsRow(
                             "对话设置",
-                            icon: nil,
+                            systemImage: "bubble.left.and.bubble.right",
                             value: "保留 \(store.imageTurnBudget) 轮图片",
                             divider: false
                         ) {
@@ -203,29 +302,62 @@ struct SettingsView: View {
                         .accessibilityIdentifier("settings.conversation")
                     }
 
-                    // 4. 功能
+                    // 4. 功能（智能体 / MCP / 记忆按 capabilities 门控显示）
                     CCFormSection("功能") {
-                        CCFormRow(
+                        if store.gatewayCapabilities.agentsAPI {
+                            settingsRow(
+                                "智能体",
+                                systemImage: "person.crop.circle",
+                                value: store.agentsLoaded ? "\(store.agents.count)" : nil
+                            ) {
+                                route = .agents
+                            }
+                            .accessibilityIdentifier("settings.agents")
+                        }
+
+                        if store.gatewayCapabilities.mcpAPI {
+                            settingsRow(
+                                "MCP 服务器",
+                                systemImage: "point.3.connected.trianglepath.dotted",
+                                value: mcpSummaryText
+                            ) {
+                                route = .mcpServers
+                            }
+                            .accessibilityIdentifier("settings.mcp")
+                        }
+
+                        if store.gatewayCapabilities.memoryReadAPI {
+                            settingsRow(
+                                "记忆",
+                                systemImage: "brain",
+                                value: "2 个文件"
+                            ) {
+                                route = .memory
+                            }
+                            .accessibilityIdentifier("settings.memory")
+                        }
+
+                        settingsRow(
                             "技能与工具",
-                            icon: nil,
+                            systemImage: "wrench.and.screwdriver",
                             value: store.capabilitiesLoaded ? "\(store.skills.count) / \(store.toolsets.count)" : nil
                         ) {
                             route = .capabilities
                         }
                         .accessibilityIdentifier("settings.capabilities")
 
-                        CCFormRow(
+                        settingsRow(
                             "定时任务",
-                            icon: nil,
+                            systemImage: "clock",
                             value: store.jobsLoaded ? "\(store.jobs.count)" : nil
                         ) {
                             route = .routines
                         }
                         .accessibilityIdentifier("settings.routines")
 
-                        CCFormRow(
+                        settingsRow(
                             "已归档的对话",
-                            icon: nil,
+                            systemImage: "archivebox",
                             value: "\(store.archivedConversations.count)",
                             divider: false
                         ) {
@@ -236,27 +368,28 @@ struct SettingsView: View {
 
                     // 5. 本机
                     CCFormSection("本机") {
-                        CCFormRow(
+                        settingsRow(
                             "存储",
-                            icon: nil,
+                            systemImage: "internaldrive",
                             value: mediaCacheSizeText
                         ) {
                             route = .storage
                         }
                         .accessibilityIdentifier("settings.storage")
 
-                        CCFormRow(
+                        settingsRow(
                             "通知",
-                            icon: nil,
+                            systemImage: "bell",
                             value: notificationSummaryText
                         ) {
                             route = .notifications
                         }
                         .accessibilityIdentifier("settings.notifications")
 
-                        CCFormRow(
+                        settingsRow(
                             "诊断与更新",
-                            icon: nil,
+                            systemImage: "stethoscope",
+                            iconTint: updates.available != nil ? .cc.primary : .cc.mutedForeground,
                             value: updates.available != nil ? "有新版本" : nil,
                             divider: false
                         ) {
@@ -270,9 +403,9 @@ struct SettingsView: View {
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 4)
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 14)
-                .padding(.bottom, 28)
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+                .padding(.bottom, 32)
             }
         }
     }
@@ -286,7 +419,7 @@ struct SettingsView: View {
             })
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 20) {
                     CCFormSection(
                         "图片上下文",
                         footer: "仅控制发送给模型的最近图片轮数，本地消息中的原图不会被删除。"
@@ -294,9 +427,9 @@ struct SettingsView: View {
                         imageBudgetRow
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 14)
-                .padding(.bottom, 28)
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+                .padding(.bottom, 32)
             }
         }
     }
@@ -310,15 +443,16 @@ struct SettingsView: View {
             })
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 20) {
                     CCFormSection(
                         "本机缓存与草稿",
                         footer: "清理缓存不会影响服务器会话与本地文字聊天记录。"
                     ) {
-                        CCFormRow(
+                        settingsRow(
                             "清理媒体缓存",
-                            icon: nil,
-                            value: mediaCacheSizeText
+                            systemImage: "photo.stack",
+                            value: mediaCacheSizeText,
+                            chevron: false
                         ) {
                             AppHelper.shared.showBottomAlert(
                                 title: "清理媒体缓存？",
@@ -334,10 +468,11 @@ struct SettingsView: View {
                         }
                         .accessibilityIdentifier("settings.storage.clearMedia")
 
-                        CCFormRow(
+                        settingsRow(
                             "清空未发送草稿",
-                            icon: nil,
+                            systemImage: "doc.text",
                             value: "\(store.drafts.count) 条",
+                            chevron: false,
                             divider: false
                         ) {
                             guard !store.drafts.isEmpty else { return }
@@ -356,9 +491,9 @@ struct SettingsView: View {
                         .accessibilityIdentifier("settings.storage.clearDrafts")
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 14)
-                .padding(.bottom, 28)
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+                .padding(.bottom, 32)
             }
         }
         .task {
@@ -375,12 +510,12 @@ struct SettingsView: View {
             })
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 20) {
                     notificationsSection
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 14)
-                .padding(.bottom, 28)
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+                .padding(.bottom, 32)
             }
         }
         .task {
@@ -397,7 +532,7 @@ struct SettingsView: View {
             })
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 20) {
                     if let update = updates.available {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("发现新版本 Build \(update.build)")
@@ -415,23 +550,40 @@ struct SettingsView: View {
                             }
                         }
                         .padding(14)
-                        .background(Color.cc.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
+                        .background(Color.cc.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
                         .accessibilityIdentifier("settings.update.available")
                     }
 
                     CCFormSection("诊断日志") {
-                        CCFormRow("导出诊断信息", icon: nil, subtitle: "最近 500 条脱敏事件") {
+                        settingsRow(
+                            "导出诊断信息",
+                            systemImage: "square.and.arrow.up",
+                            subtitle: "最近 500 条脱敏事件",
+                            chevron: false
+                        ) {
                             ChunUIBridge.presentShareSheet(items: [Diagnostics.shared.export()])
                         }
                         .accessibilityIdentifier("settings.diagnostics.export")
 
-                        CCFormRow("分享异常退出诊断", icon: nil, subtitle: "MetricKit 本机记录") {
+                        settingsRow(
+                            "分享异常退出诊断",
+                            systemImage: "exclamationmark.bubble",
+                            subtitle: "MetricKit 本机记录",
+                            chevron: false
+                        ) {
                             ChunUIBridge.presentShareSheet(items: [CrashDiagnostics.export()])
                         }
                         .accessibilityIdentifier("settings.crash.export")
 
-                        CCFormRow("清空诊断日志", icon: nil, subtitle: "仅清除本机日志", divider: false) {
+                        settingsRow(
+                            "清空诊断日志",
+                            systemImage: "trash",
+                            subtitle: "仅清除本机日志",
+                            chevron: false,
+                            destructive: true,
+                            divider: false
+                        ) {
                             AppHelper.shared.showBottomAlert(
                                 title: "清空本机诊断日志？",
                                 message: "仅删除本机诊断记录，不影响对话与设置。",
@@ -447,7 +599,12 @@ struct SettingsView: View {
                     }
 
                     CCFormSection("数据备份") {
-                        CCFormRow("导出完整备份", icon: nil, subtitle: "会话、设置和服务器信息，不含密钥") {
+                        settingsRow(
+                            "导出完整备份",
+                            systemImage: "externaldrive.badge.plus",
+                            subtitle: "会话、设置和服务器信息，不含密钥",
+                            chevron: false
+                        ) {
                             do {
                                 let data = try store.exportBackupData()
                                 let url = FileManager.default.temporaryDirectory.appendingPathComponent("HermesPanel-Backup.json")
@@ -459,7 +616,13 @@ struct SettingsView: View {
                         }
                         .accessibilityIdentifier("settings.backup.export")
 
-                        CCFormRow("导入备份", icon: nil, subtitle: "导入前自动备份现有数据", divider: false) {
+                        settingsRow(
+                            "导入备份",
+                            systemImage: "tray.and.arrow.down",
+                            subtitle: "导入前自动备份现有数据",
+                            chevron: false,
+                            divider: false
+                        ) {
                             showBackupPicker = true
                         }
                         .accessibilityIdentifier("settings.backup.import")
@@ -470,9 +633,9 @@ struct SettingsView: View {
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 4)
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 14)
-                .padding(.bottom, 28)
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+                .padding(.bottom, 32)
             }
         }
     }
@@ -485,7 +648,12 @@ struct SettingsView: View {
             footer: "免打扰时段内通知保持静音；同一对话 10 分钟内完成多次回复会自动合并提示。"
         ) {
             if notificationAuthStatus == .denied {
-                CCFormRow("系统通知权限已关闭", icon: nil, value: "去设置") {
+                settingsRow(
+                    "系统通知权限已关闭",
+                    systemImage: "bell.slash",
+                    iconTint: .cc.warning,
+                    value: "去设置"
+                ) {
                     if let url = URL(string: UIApplication.openSettingsURLString) {
                         UIApplication.shared.open(url)
                     }
@@ -493,9 +661,13 @@ struct SettingsView: View {
                 .accessibilityIdentifier("settings.notifications.denied")
             }
 
-            HStack {
+            HStack(spacing: 12) {
+                Image(systemName: "checkmark.circle")
+                    .font(.system(size: 18))
+                    .foregroundStyle(Color.cc.mutedForeground)
+                    .frame(width: 24, height: 24)
                 Text("后台任务完成通知")
-                    .ccText(font: .cc.base, color: .cc.foreground)
+                    .ccText(font: .cc.baseBold, color: .cc.foreground)
                 Spacer()
                 Toggle("", isOn: $notificationsEnabled)
                     .labelsHidden()
@@ -504,13 +676,17 @@ struct SettingsView: View {
             .padding(.horizontal, 16)
             .frame(minHeight: 52)
             .overlay(alignment: .bottom) {
-                Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
+                Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 52)
             }
             .accessibilityIdentifier("settings.notifications.completion")
 
-            HStack {
+            HStack(spacing: 12) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 18))
+                    .foregroundStyle(Color.cc.mutedForeground)
+                    .frame(width: 24, height: 24)
                 Text("定时任务失败通知")
-                    .ccText(font: .cc.base, color: .cc.foreground)
+                    .ccText(font: .cc.baseBold, color: .cc.foreground)
                 Spacer()
                 Toggle("", isOn: $jobFailureNotifications)
                     .labelsHidden()
@@ -519,14 +695,18 @@ struct SettingsView: View {
             .padding(.horizontal, 16)
             .frame(minHeight: 52)
             .overlay(alignment: .bottom) {
-                Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
+                Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 52)
             }
             .accessibilityIdentifier("settings.notifications.jobFailure")
 
             VStack(spacing: 10) {
-                HStack {
+                HStack(spacing: 12) {
+                    Image(systemName: "moon")
+                        .font(.system(size: 18))
+                        .foregroundStyle(Color.cc.mutedForeground)
+                        .frame(width: 24, height: 24)
                     Text("免打扰时段")
-                        .ccText(font: .cc.base, color: .cc.foreground)
+                        .ccText(font: .cc.baseBold, color: .cc.foreground)
                     Spacer()
                     Toggle("", isOn: $quietEnabled)
                         .labelsHidden()
@@ -535,7 +715,7 @@ struct SettingsView: View {
                 .accessibilityIdentifier("settings.notifications.quiet")
 
                 if quietEnabled {
-                    Rectangle().fill(Color.cc.border).frame(height: 0.5)
+                    Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 36)
                     HStack {
                         Text("开始时间")
                             .ccText(font: .cc.base, color: .cc.foreground)
@@ -543,6 +723,7 @@ struct SettingsView: View {
                         DatePicker("", selection: timeBinding(for: $quietStart), displayedComponents: .hourAndMinute)
                             .labelsHidden()
                     }
+                    .padding(.leading, 36)
                     HStack {
                         Text("结束时间")
                             .ccText(font: .cc.base, color: .cc.foreground)
@@ -550,6 +731,7 @@ struct SettingsView: View {
                         DatePicker("", selection: timeBinding(for: $quietEnd), displayedComponents: .hourAndMinute)
                             .labelsHidden()
                     }
+                    .padding(.leading, 36)
                 }
             }
             .padding(.horizontal, 16)
@@ -574,19 +756,32 @@ struct SettingsView: View {
         )
     }
 
-    /// Shows the active server's name, or the bare address before names exist.
+    /// Shows the active server's name, or the bare host name when falling back to URL (N-08).
     private var serverDetail: String {
         if let active = store.activeBackend {
-            return active.name.isEmpty ? active.url : active.name
+            let name = active.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty { return name }
+            return Self.hostOnly(active.url)
         }
-        return store.serverURL.isEmpty ? "未连接" : store.serverURL
+        return store.serverURL.isEmpty ? "未连接" : Self.hostOnly(store.serverURL)
+    }
+
+    private static func hostOnly(_ raw: String) -> String {
+        if let host = URL(string: raw)?.host, !host.isEmpty {
+            return host
+        }
+        return raw
     }
 
     private var imageBudgetRow: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
+            Image(systemName: "photo.on.rectangle.angled")
+                .font(.system(size: 18))
+                .foregroundStyle(Color.cc.mutedForeground)
+                .frame(width: 24, height: 24)
             VStack(alignment: .leading, spacing: 3) {
                 Text("历史图片保留轮数")
-                    .ccText(font: .cc.base, color: .cc.foreground)
+                    .ccText(font: .cc.baseBold, color: .cc.foreground)
                 Text("更早的图片发送时以文字占位替代，原图仍保留在本地")
                     .ccText(font: .cc.sm, color: .cc.mutedForeground)
             }
@@ -599,7 +794,7 @@ struct SettingsView: View {
                 in: 1...12
             ) {
                 Text("\(store.imageTurnBudget) 轮")
-                    .ccText(font: .cc.base, color: .cc.mutedForeground)
+                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
             }
             .fixedSize()
             .accessibilityIdentifier("settings.imageBudget")

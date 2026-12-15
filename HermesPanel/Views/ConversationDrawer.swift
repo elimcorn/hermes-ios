@@ -74,21 +74,11 @@ struct ConversationDrawer: View {
             headerBar
 
             if !selectMode {
-                searchBar
-                    .padding(.horizontal, 12)
-                    .padding(.top, 8)
-
-                if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    searchControls
-                        .padding(.horizontal, 12)
-                        .padding(.top, 6)
-                }
-
                 Button(action: onNew) {
                     HStack(spacing: 8) {
-                        PikaIcon(PikaIcon.Name.plus, size: 15, color: .cc.primary)
+                        PikaIcon(PikaIcon.Name.plus, size: 15, color: .cc.foreground)
                         Text("新建对话")
-                            .ccText(font: .cc.baseBold, color: .cc.primary)
+                            .ccText(font: .cc.baseBold, color: .cc.foreground)
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 12)
@@ -107,6 +97,16 @@ struct ConversationDrawer: View {
                 .padding(.top, 8)
                 .accessibilityIdentifier("drawer.new")
                 .accessibilityLabel("新建对话")
+
+                searchBar
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+
+                if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    searchControls
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+                }
             }
 
             Rectangle()
@@ -204,7 +204,7 @@ struct ConversationDrawer: View {
                         }
                     }
                     .padding(.horizontal, 12)
-                    .frame(height: 40)
+                    .frame(height: 42)
                     .background(
                         RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card)
                     )
