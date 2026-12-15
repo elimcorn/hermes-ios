@@ -666,7 +666,7 @@ final class JobRunsAndCapabilitiesTests: XCTestCase {
         XCTAssertEqual(page.nextBefore, "2026-04-19T00:00:00Z")
 
         XCTAssertEqual(page.runs[0].statusTitle, "成功")
-        XCTAssertEqual(page.runs[0].durationText, "<1 秒")
+        XCTAssertEqual(page.runs[0].durationText, "不到 1 秒")
         XCTAssertEqual(page.runs[1].statusTitle, "失败")
         XCTAssertEqual(page.runs[1].durationText, "2.4 秒")
         XCTAssertTrue(page.runs[1].isFailure)
