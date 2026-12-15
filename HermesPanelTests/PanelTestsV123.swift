@@ -18,7 +18,7 @@ final class PanelTestsV123: XCTestCase {
         XCTAssertEqual(imageBlocks.count, 1)
         if case let .image(source, alt) = imageBlocks[0].kind {
             XCTAssertEqual(alt, "架构图")
-            if case let .remote(url) = source {
+            if case let .url(url) = source {
                 XCTAssertEqual(url, "/v1/media/abc123.png")
             } else {
                 XCTFail("Expected remote media source")
@@ -33,7 +33,7 @@ final class PanelTestsV123: XCTestCase {
         let blocks = MarkdownBlocks.parse(text)
         XCTAssertEqual(blocks.count, 1)
         if case let .image(source, _) = blocks[0].kind {
-            if case let .base64(payload, mime) = source {
+            if case let .base64Image(mime, payload) = source {
                 XCTAssertEqual(mime, "image/png")
                 XCTAssertEqual(payload, b64)
             } else {
@@ -83,7 +83,7 @@ final class PanelTestsV123: XCTestCase {
     func testMediaCacheStoreAndClear() {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("HermesMediaTest-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
-        let cache = MediaCache(directory: tempDir, maxBytes: 1024 * 1024)
+        let cache = MediaCache(directory: tempDir)
         let b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
         let dataURL = "data:image/png;base64,\(b64)"
         let saved = cache.cacheDataURL(dataURL)
