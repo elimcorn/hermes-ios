@@ -539,3 +539,97 @@ final class ConversationExportTests: XCTestCase {
         XCTAssertTrue(md.contains("前半段+后半段"))
     }
 }
+
+
+@MainActor
+final class PayloadBudgetAndRetryTests: XCTestCase {
+    private func imageAttachment(_ name: String) -> ChatAttachment {
+        ChatAttachment(name: name, kind: .image, data: Data([0xFF, 0xD8, 0xFF, 0x00]))
+    }
+
+    func testKeepsOnlyNewestNImageTurnsAndReplacesOlderWithPlaceholder() {
+        var messages: [ChatMessage] = []
+        for i in 1...6 {
+            messages.append(ChatMessage(role: .user, text: "第 \(i) 张图", attachments: [imageAttachment("p\(i).jpg")]))
+            messages.append(ChatMessage(role: .assistant, text: "收到 \(i)"))
+        }
+
+        let result = AppStore.buildPayloadMessages(messages, imageTurnBudget: 4)
+        XCTAssertEqual(result.omittedImages, 2)
+
+        let imagePayloadCount = result.payload.filter { ($0["content"] as? [[String: Any]]) != nil }.count
+        XCTAssertEqual(imagePayloadCount, 4)
+
+        let firstContent = result.payload.first?["content"] as? String ?? ""
+        XCTAssertTrue(firstContent.contains("[早期图片已省略：p1.jpg]"))
+    }
+
+    func testContinuationStripsAllAttachments() {
+        let messages = [
+            ChatMessage(role: .user,
+                        text: "看图并读文件",
+                        attachments: [
+                            imageAttachment("a.jpg"),
+                            ChatAttachment(name: "note.txt", kind: .file, data: nil, textBody: "secret body")
+                        ]),
+            ChatMessage(role: .assistant, text: "写了一半"),
+            ChatMessage(role: .user, text: "请接着上一条回复继续写，不要重复已经输出的内容。")
+        ]
+
+        let result = AppStore.buildPayloadMessages(messages, imageTurnBudget: 4, includeAttachments: false)
+        XCTAssertEqual(result.omittedImages, 0)
+        XCTAssertTrue(AppStore.isPlainText(history: result.payload))
+        let firstText = result.payload.first?["content"] as? String ?? ""
+        XCTAssertTrue(firstText.contains("续写不重发"))
+        XCTAssertFalse(firstText.contains("secret body"))
+    }
+}
+
+final class PersistenceRecoveryTests: XCTestCase {
+    func testCorruptFileIsBackedUpWithCorruptSuffix() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hermes-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let stateFile = dir.appendingPathComponent("state.json")
+        try Data("{corrupt json".utf8).write(to: stateFile)
+
+        XCTAssertNil(Persistence.decode(try Data(contentsOf: stateFile)))
+        let backup = Persistence.backupUnreadable(file: stateFile, directory: dir)
+        XCTAssertNotNil(backup)
+        XCTAssertTrue(backup?.lastPathComponent.contains(".corrupt-") == true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stateFile.path))
+        if let backup {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: backup.path))
+        }
+    }
+
+    func testLegacyV1StateMigratesCleanly() throws {
+        let legacyJSON = """
+        {"conversations":[],"models":[],"serverURL":"https://api.example.com:8443"}
+        """
+        let state = try XCTUnwrap(Persistence.decode(Data(legacyJSON.utf8)))
+        XCTAssertEqual(state.schemaVersion, 1)
+        XCTAssertEqual(state.serverURL, "https://api.example.com:8443")
+        XCTAssertNil(state.imageTurnBudget)
+    }
+}
+
+final class RoutineValidationAndBackendHealthTests: XCTestCase {
+    func testRepeatValidation() {
+        XCTAssertNil(CronJob.parseRepeatTimes("").value)
+        XCTAssertNil(CronJob.parseRepeatTimes("").error)
+        XCTAssertEqual(CronJob.parseRepeatTimes("5").value, 5)
+        XCTAssertNil(CronJob.parseRepeatTimes("5").error)
+        XCTAssertNotNil(CronJob.parseRepeatTimes("0").error)
+        XCTAssertNotNil(CronJob.parseRepeatTimes("-2").error)
+        XCTAssertNotNil(CronJob.parseRepeatTimes("abc").error)
+    }
+
+    func testBackendHealthStatusText() {
+        XCTAssertEqual(BackendHealth(state: .unknown).statusText, "未知")
+        XCTAssertEqual(BackendHealth(state: .checking).statusText, "检测中…")
+        XCTAssertEqual(BackendHealth(state: .online, latencyMs: 42).statusText, "在线 · 42ms")
+        XCTAssertEqual(BackendHealth(state: .offline).statusText, "离线")
+    }
+}

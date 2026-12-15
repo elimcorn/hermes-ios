@@ -37,9 +37,10 @@ struct CronJob: Decodable, Identifiable, Hashable {
     var skills: [String]?
     var pausedReason: String?
     var repeatRule: Repeat?
+    var timezone: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, prompt, schedule, enabled, state, deliver, skills
+        case id, name, prompt, schedule, enabled, state, deliver, skills, timezone
         case scheduleDisplay = "schedule_display"
         case nextRunAt = "next_run_at"
         case lastRunAt = "last_run_at"
@@ -72,6 +73,7 @@ struct CronJob: Decodable, Identifiable, Hashable {
         skills = try? container.decodeIfPresent([String].self, forKey: .skills)
         pausedReason = try? container.decodeIfPresent(String.self, forKey: .pausedReason)
         repeatRule = try? container.decodeIfPresent(Repeat.self, forKey: .repeatRule)
+        timezone = try? container.decodeIfPresent(String.self, forKey: .timezone)
     }
 
     /// Memberwise init for previews and tests.
@@ -79,7 +81,7 @@ struct CronJob: Decodable, Identifiable, Hashable {
          scheduleDisplay: String? = nil, enabled: Bool = true, state: String? = nil,
          nextRunAt: String? = nil, lastRunAt: String? = nil, lastStatus: String? = nil,
          lastError: String? = nil, deliver: String? = nil, skills: [String]? = nil,
-         pausedReason: String? = nil, repeatRule: Repeat? = nil) {
+         pausedReason: String? = nil, repeatRule: Repeat? = nil, timezone: String? = nil) {
         self.id = id
         self.name = name
         self.prompt = prompt
@@ -95,6 +97,17 @@ struct CronJob: Decodable, Identifiable, Hashable {
         self.skills = skills
         self.pausedReason = pausedReason
         self.repeatRule = repeatRule
+        self.timezone = timezone
+    }
+
+    /// Validates optional repeat count text. Empty means unlimited; otherwise must be a positive integer.
+    static func parseRepeatTimes(_ raw: String) -> (value: Int?, error: String?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (nil, nil) }
+        guard let count = Int(trimmed), count > 0 else {
+            return (nil, "重复次数需为正整数（留空表示不限次数）")
+        }
+        return (count, nil)
     }
 
     var title: String { name.isEmpty ? "未命名任务" : name }

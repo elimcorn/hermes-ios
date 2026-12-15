@@ -61,3 +61,32 @@ enum BackendStore {
         }
     }
 }
+
+
+/// Live reachability and RTT probe result for a saved server row.
+struct BackendHealth: Equatable {
+    enum State: Equatable {
+        case unknown
+        case checking
+        case online
+        case offline
+    }
+
+    var state: State = .unknown
+    var latencyMs: Int? = nil
+    var checkedAt: Date? = nil
+
+    var statusText: String {
+        switch state {
+        case .unknown:
+            return "未知"
+        case .checking:
+            return "检测中…"
+        case .online:
+            if let latencyMs { return "在线 · \(latencyMs)ms" }
+            return "在线"
+        case .offline:
+            return "离线"
+        }
+    }
+}

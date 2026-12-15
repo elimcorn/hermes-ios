@@ -15,7 +15,12 @@ struct BackendsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            DarkHeader(title: "服务器", leadingTitle: "返回", onLeading: onBack)
+            DarkHeader(title: "服务器",
+                       leadingTitle: "返回", onLeading: onBack,
+                       trailingTitle: store.probingBackends ? "检测中…" : "刷新",
+                       onTrailing: {
+                           Task { await store.probeAllBackends() }
+                       })
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
@@ -64,8 +69,14 @@ struct BackendsView: View {
                 }
                 .padding(14)
             }
+            .refreshable {
+                await store.probeAllBackends()
+            }
         }
         .background(Theme.bg)
+        .task {
+            await store.probeAllBackends()
+        }
         .sheet(isPresented: $showAdd) {
             AddBackendView().environmentObject(store)
         }
@@ -91,6 +102,7 @@ struct BackendsView: View {
     private func row(_ backend: Backend) -> some View {
         let active = backend.id == store.activeBackendID
         let isDefault = backend.id == store.defaultBackendID
+        let health = store.backendHealth[backend.id] ?? BackendHealth()
         return HStack(spacing: 4) {
             Button {
                 guard !active else { return }
@@ -118,6 +130,14 @@ struct BackendsView: View {
                             .font(.system(size: 11.5))
                             .foregroundStyle(Theme.textSecondary)
                             .lineLimit(1)
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(statusColor(health.state))
+                                .frame(width: 6, height: 6)
+                            Text(health.statusText)
+                                .font(.system(size: 11))
+                                .foregroundStyle(health.state == .offline ? Theme.danger : Theme.textSecondary)
+                        }
                     }
                     Spacer(minLength: 8)
                     if active {
@@ -127,7 +147,8 @@ struct BackendsView: View {
                     }
                 }
                 .padding(.leading, 14)
-                .frame(height: 60)
+                .padding(.vertical, 10)
+                .frame(minHeight: 68)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -161,6 +182,15 @@ struct BackendsView: View {
             .padding(.trailing, 4)
         }
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
+    }
+
+    private func statusColor(_ state: BackendHealth.State) -> Color {
+        switch state {
+        case .online: return Theme.online
+        case .offline: return Theme.danger
+        case .checking: return Theme.accent
+        case .unknown: return Theme.textSecondary.opacity(0.6)
+        }
     }
 }
 

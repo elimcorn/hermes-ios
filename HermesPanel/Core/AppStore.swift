@@ -23,9 +23,16 @@ final class AppStore: ObservableObject {
     @Published private(set) var approvalSubmitting: Set<String> = []
     @Published var lastError: String?
     @Published var notice: String?
+    /// Shown as a blocking alert when a corrupt state file had to be backed up on launch.
+    @Published var recoveryAlert: String?
     @Published private(set) var appearance: AppAppearance = .system
     @Published private(set) var modelHealth: [String: ModelHealth] = [:]
     @Published private(set) var defaultModelID: String?
+    /// Configurable number of recent user turns whose images are sent with the request.
+    @Published private(set) var imageTurnBudget: Int = AppStore.defaultImageTurnBudget
+    /// Per-server reachability and latency measured by `probeAllBackends()`.
+    @Published private(set) var backendHealth: [String: BackendHealth] = [:]
+    @Published private(set) var probingBackends = false
 
     var preferredScheme: ColorScheme? {
         switch appearance {
@@ -37,6 +44,13 @@ final class AppStore: ObservableObject {
 
     func setAppearance(_ value: AppAppearance) {
         appearance = value
+        persist()
+    }
+
+    func setImageTurnBudget(_ value: Int) {
+        let clamped = min(max(value, 1), 12)
+        guard clamped != imageTurnBudget else { return }
+        imageTurnBudget = clamped
         persist()
     }
 
@@ -64,8 +78,8 @@ final class AppStore: ObservableObject {
     /// Chunks arrive far faster than the screen can use them; 20 fps is plenty.
     private static let flushInterval: TimeInterval = 0.05
 
-    /// How many of the newest user turns keep their images in the request body.
-    private static let imageTurnBudget = 3
+    /// Default number of newest user turns that keep their images in the request body.
+    static let defaultImageTurnBudget = 4
 
     /// Total characters of attached file bodies in one request. Allocated newest
     /// first, so a long conversation keeps the freshest files instead of the oldest.
@@ -468,13 +482,27 @@ final class AppStore: ObservableObject {
         // keep the partial text and ask the model to carry on from it instead.
         if let last = conversations[index].messages.last, last.role == .assistant,
            last.failed, !last.text.isEmpty {
+            // If the interrupted reply already invoked tools, continuing could repeat
+            // tool side effects; degrade cleanly to regenerating the whole answer.
+            if !last.steps.isEmpty {
+                streamingText.removeValue(forKey: last.id)
+                conversations[index].messages.removeLast()
+                guard conversations[index].messages.last?.role == .user else {
+                    persist()
+                    return
+                }
+                notice = "该回复包含工具步骤，已改为重新生成整条回答"
+                startStream(conversationID: conversationID, includeAttachments: true)
+                return
+            }
             let tail = conversations[index].messages.count - 1
             conversations[index].messages[tail].failed = false
             conversations[index].messages[tail].failureReason = nil
             conversations[index].messages.append(
                 ChatMessage(role: .user, text: "请接着上一条回复继续写，不要重复已经输出的内容。")
             )
-            startStream(conversationID: conversationID)
+            // Continuation only carries text context so earlier attachments are never re-sent.
+            startStream(conversationID: conversationID, includeAttachments: false)
             return
         }
         while let last = conversations[index].messages.last, last.role == .assistant,
@@ -503,6 +531,11 @@ final class AppStore: ObservableObject {
             return
         }
         conversations[index].updatedAt = Date()
+        let check = Self.buildPayloadMessages(conversations[index].messages,
+                                              imageTurnBudget: imageTurnBudget)
+        if check.omittedImages > 0 {
+            notice = "部分早期图片超出保留轮数（最近 \(imageTurnBudget) 轮），将以文字占位替代"
+        }
         startStream(conversationID: conversationID)
     }
 
@@ -529,10 +562,15 @@ final class AppStore: ObservableObject {
             conversations[index].title = String(trimmed.prefix(14))
         }
         conversations[index].updatedAt = Date()
+        let check = Self.buildPayloadMessages(conversations[index].messages,
+                                              imageTurnBudget: imageTurnBudget)
+        if check.omittedImages > 0 {
+            notice = "部分早期图片超出保留轮数（最近 \(imageTurnBudget) 轮），将以文字占位替代"
+        }
         startStream(conversationID: conversationID)
     }
 
-    private func startStream(conversationID: String) {
+    private func startStream(conversationID: String, includeAttachments: Bool = true) {
         guard let index = conversations.firstIndex(where: { $0.id == conversationID }),
               !streaming.contains(conversationID) else { return }
 
@@ -571,7 +609,7 @@ final class AppStore: ObservableObject {
             notice = "\(selected.displayName) 暂不可用，本次改用 \(first.displayName)"
         }
 
-        let history = payloadMessages(conversations[index].messages)
+        let history = payloadMessages(conversations[index].messages, includeAttachments: includeAttachments)
         let assistant = ChatMessage(role: .assistant, text: "")
         conversations[index].messages.append(assistant)
         streaming.insert(conversationID)
@@ -1632,38 +1670,57 @@ final class AppStore: ObservableObject {
                             sessionKey: conversation.sessionKey(for: entry.id))
     }
 
-    private func payloadMessages(_ messages: [ChatMessage]) -> [[String: Any]] {
-        // Only the newest few user turns keep their images: base64 history grows
-        // fast and most gateways reject a very large body outright.
-        var remainingImageTurns = Self.imageTurnBudget
+    private func payloadMessages(_ messages: [ChatMessage],
+                                 includeAttachments: Bool = true) -> [[String: Any]] {
+        Self.buildPayloadMessages(messages,
+                                  imageTurnBudget: imageTurnBudget,
+                                  fileCharBudget: Self.fileCharBudget,
+                                  includeAttachments: includeAttachments).payload
+    }
+
+    /// Pure request-body builder: keeps images only for the newest `imageTurnBudget`
+    /// user turns (replacing older images with text placeholders), and omits all
+    /// attachment payloads when `includeAttachments` is false (continuation retries).
+    static func buildPayloadMessages(_ messages: [ChatMessage],
+                                     imageTurnBudget: Int = defaultImageTurnBudget,
+                                     fileCharBudget: Int = fileCharBudget,
+                                     includeAttachments: Bool = true) -> (payload: [[String: Any]], omittedImages: Int) {
+        var remainingImageTurns = includeAttachments ? max(imageTurnBudget, 0) : 0
         var keepImages = Set<String>()
-        for message in messages.reversed() where message.role == .user {
-            guard message.attachments.contains(where: { $0.kind == .image }) else { continue }
-            if remainingImageTurns > 0 {
-                keepImages.insert(message.id)
-                remainingImageTurns -= 1
+        if includeAttachments {
+            for message in messages.reversed() where message.role == .user {
+                guard message.attachments.contains(where: { $0.kind == .image }) else { continue }
+                if remainingImageTurns > 0 {
+                    keepImages.insert(message.id)
+                    remainingImageTurns -= 1
+                }
             }
         }
 
-        var fileBudget = Self.fileCharBudget
+        var fileBudget = includeAttachments ? fileCharBudget : 0
         var keepFileBody = Set<String>()
-        for message in messages.reversed() where message.role == .user {
-            let files = message.attachments.filter { $0.kind == .file }
-            guard !files.isEmpty else { continue }
-            let cost = files.reduce(0) { $0 + ($1.textBody?.count ?? 0) }
-            if cost <= fileBudget {
-                keepFileBody.insert(message.id)
-                fileBudget -= cost
+        if includeAttachments {
+            for message in messages.reversed() where message.role == .user {
+                let files = message.attachments.filter { $0.kind == .file }
+                guard !files.isEmpty else { continue }
+                let cost = files.reduce(0) { $0 + ($1.textBody?.count ?? 0) }
+                if cost <= fileBudget {
+                    keepFileBody.insert(message.id)
+                    fileBudget -= cost
+                }
             }
         }
 
-        return messages.compactMap { message -> [String: Any]? in
+        var omittedImages = 0
+        let payload: [[String: Any]] = messages.compactMap { message -> [String: Any]? in
             // Failed turns carry UI-only text; sending them back would poison the context.
             if message.role == .assistant, message.failed { return nil }
 
             var text = message.text
             for attachment in message.attachments where attachment.kind == .file {
-                if let body = attachment.textBody, !body.isEmpty {
+                if !includeAttachments {
+                    text += "\n\n[文件 \(attachment.name)（续写不重发）]"
+                } else if let body = attachment.textBody, !body.isEmpty {
                     if keepFileBody.contains(message.id) {
                         text += "\n\n[文件 \(attachment.name)]\n\(body)"
                     } else {
@@ -1675,8 +1732,13 @@ final class AppStore: ObservableObject {
             }
             var imageParts: [[String: Any]] = []
             for attachment in message.attachments where attachment.kind == .image {
+                if !includeAttachments {
+                    text += "\n\n[图片 \(attachment.name)（续写不重发）]"
+                    continue
+                }
                 guard keepImages.contains(message.id) else {
-                    text += "\n\n[图片 \(attachment.name) 已省略]"
+                    omittedImages += 1
+                    text += "\n\n[早期图片已省略：\(attachment.name)]"
                     continue
                 }
                 guard let data = attachment.data else { continue }
@@ -1692,6 +1754,7 @@ final class AppStore: ObservableObject {
             parts.append(contentsOf: imageParts)
             return ["role": message.role.rawValue, "content": parts]
         }
+        return (payload, omittedImages)
     }
 
     // MARK: - Capabilities (skills / toolsets)
@@ -1966,32 +2029,49 @@ final class AppStore: ObservableObject {
         }
     }
 
-    /// Creates a job when `id` is nil, otherwise patches name/schedule/prompt/deliver.
+    /// Creates a job when `id` is nil, otherwise patches name/schedule/prompt/deliver/skills/repeat/timezone.
     /// Returns true on success so the editor sheet knows to close.
     func saveJob(id: String?, name: String, schedule: String,
-                 prompt: String, deliver: String) async -> Bool {
+                 prompt: String, deliver: String,
+                 skills: [String] = [],
+                 repeatTimes: Int? = nil,
+                 timezone: String = "Asia/Shanghai") async -> Bool {
         guard !Self.isDemoMode, !serverURL.isEmpty,
               let token = Keychain.value(account: serverTokenAccount) else { return false }
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedSchedule = schedule.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tz = timezone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "Asia/Shanghai"
+            : timezone.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty, !trimmedSchedule.isEmpty else {
             jobsError = "名称和计划时间不能为空"
+            return false
+        }
+        if let repeatTimes, repeatTimes <= 0 {
+            jobsError = "重复次数需为正整数"
             return false
         }
         do {
             let saved: CronJob
             if let id, !id.isEmpty {
-                saved = try await client.updateJob(base: serverURL, token: token, jobID: id, fields: [
+                var fields: [String: Any] = [
                     "name": trimmedName,
                     "schedule": trimmedSchedule,
                     "prompt": prompt,
                     "deliver": deliver,
-                    "timezone": "Asia/Shanghai"
-                ])
+                    "skills": skills,
+                    "timezone": tz
+                ]
+                if let repeatTimes {
+                    fields["repeat"] = repeatTimes
+                }
+                saved = try await client.updateJob(base: serverURL, token: token, jobID: id, fields: fields)
             } else {
                 saved = try await client.createJob(base: serverURL, token: token,
                                                    name: trimmedName, schedule: trimmedSchedule,
-                                                   prompt: prompt, deliver: deliver)
+                                                   prompt: prompt, deliver: deliver,
+                                                   skills: skills, repeatTimes: repeatTimes,
+                                                   timezone: tz)
             }
             merge(saved)
             jobsError = nil
@@ -2059,7 +2139,8 @@ final class AppStore: ObservableObject {
                                    appearance: appearance.rawValue,
                                    modelHealth: modelHealth,
                                    defaultModelID: defaultModelID,
-                                   modelOrder: modelOrder)
+                                   modelOrder: modelOrder,
+                                   imageTurnBudget: imageTurnBudget)
         do {
             try Persistence.save(state, backendID: activeBackendID)
         } catch {
@@ -2096,12 +2177,23 @@ final class AppStore: ObservableObject {
             modelHealth = state.modelHealth ?? [:]
             defaultModelID = state.defaultModelID
             modelOrder = state.modelOrder ?? state.models.map { $0.id }
+            if let savedBudget = state.imageTurnBudget {
+                imageTurnBudget = min(max(savedBudget, 1), 12)
+            }
             hasToken = Keychain.value(account: serverTokenAccount) != nil
             adoptLegacyBackendIfNeeded()
         } catch {
             if let backup = Persistence.backupUnreadable(backendID: activeBackendID) {
-                lastError = "本地数据无法读取，已备份为 \(backup.lastPathComponent)"
+                let message = "本地存档已损坏，原文件已备份为 \(backup.lastPathComponent)，不会覆盖你的旧数据。"
+                lastError = message
+                recoveryAlert = message
+            } else {
+                let message = "本地存档无法读取，请检查设备存储空间。"
+                lastError = message
+                recoveryAlert = message
             }
+            hasToken = Keychain.value(account: serverTokenAccount) != nil
+            adoptLegacyBackendIfNeeded()
         }
     }
 
@@ -2119,6 +2211,53 @@ final class AppStore: ObservableObject {
 
     var activeBackend: Backend? {
         backends.first { $0.id == activeBackendID }
+    }
+
+    /// Probes every saved server concurrently and independently so one offline host
+    /// never delays or hides the status of the others.
+    func probeAllBackends() async {
+        if Self.isDemoMode {
+            for (offset, backend) in backends.enumerated() {
+                backendHealth[backend.id] = BackendHealth(state: offset == 0 ? .online : .offline,
+                                                          latencyMs: offset == 0 ? 38 : nil,
+                                                          checkedAt: Date())
+            }
+            return
+        }
+        guard !probingBackends else { return }
+        probingBackends = true
+        defer { probingBackends = false }
+        let snapshot = backends
+        for backend in snapshot {
+            backendHealth[backend.id] = BackendHealth(state: .checking,
+                                                      latencyMs: backendHealth[backend.id]?.latencyMs,
+                                                      checkedAt: backendHealth[backend.id]?.checkedAt)
+        }
+        let client = self.client
+        await withTaskGroup(of: (String, BackendHealth).self) { group in
+            for backend in snapshot {
+                let account = BackendStore.tokenAccount(for: backend.id)
+                let token = Keychain.value(account: account) ?? ""
+                let url = backend.url
+                let id = backend.id
+                group.addTask {
+                    guard !url.isEmpty, !token.isEmpty else {
+                        return (id, BackendHealth(state: .unknown, latencyMs: nil, checkedAt: Date()))
+                    }
+                    let start = Date()
+                    do {
+                        _ = try await client.probeConnection(base: url, token: token)
+                        let ms = max(1, Int((Date().timeIntervalSince(start) * 1000).rounded()))
+                        return (id, BackendHealth(state: .online, latencyMs: ms, checkedAt: Date()))
+                    } catch {
+                        return (id, BackendHealth(state: .offline, latencyMs: nil, checkedAt: Date()))
+                    }
+                }
+            }
+            for await (id, health) in group {
+                backendHealth[id] = health
+            }
+        }
     }
 
     private func persistBackends() {

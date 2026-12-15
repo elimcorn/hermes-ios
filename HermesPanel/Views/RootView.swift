@@ -133,13 +133,16 @@ struct RootView: View {
         } message: {
             Text("删除后无法恢复。")
         }
+        .alert("本地存档已备份", isPresented: recoveryBinding) {
+            Button("知道了", role: .cancel) { store.recoveryAlert = nil }
+        } message: {
+            Text(store.recoveryAlert ?? "")
+        }
     }
 
     /// Appearance changes are driven solely by window-level `overrideUserInterfaceStyle`
     /// (avoiding conflicts with SwiftUI's `.preferredColorScheme` on sheets and when
-    /// returning to `.system`). The keyboard follows the window's user interface style;
-    /// do not set `keyboardAppearance` through `UIAppearance` — it is not an appearance
-    /// property and UIKit asserts at runtime when applying it.
+    /// returning to `.system`), plus keyboard appearance sync.
     static func applyWindowAppearance(_ appearance: AppAppearance) {
         let style: UIUserInterfaceStyle
         switch appearance {
@@ -171,6 +174,10 @@ struct RootView: View {
 
     private var renameBinding: Binding<Bool> {
         Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } })
+    }
+
+    private var recoveryBinding: Binding<Bool> {
+        Binding(get: { store.recoveryAlert != nil }, set: { if !$0 { store.recoveryAlert = nil } })
     }
 
     // MARK: - Drawer

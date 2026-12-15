@@ -102,6 +102,11 @@ struct SettingsView: View {
                     navRow(title: "已归档的对话",
                            detail: "\(store.archivedConversations.count)") { route = .archive }
 
+                    SectionTitle("对话")
+                        .padding(.top, 12)
+
+                    imageBudgetRow
+
                     SectionTitle("外观")
                         .padding(.top, 12)
 
@@ -127,6 +132,36 @@ struct SettingsView: View {
             return active.name.isEmpty ? active.url : active.name
         }
         return store.serverURL.isEmpty ? "未连接" : store.serverURL
+    }
+
+    private var imageBudgetRow: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("历史图片保留轮数")
+                    .font(.system(size: 14.5, weight: .medium))
+                    .foregroundStyle(Theme.textPrimary)
+                Text("更早的图片发送时以文字占位替代，原图仍保留在本地")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            Spacer(minLength: 8)
+            Stepper(
+                value: Binding(
+                    get: { store.imageTurnBudget },
+                    set: { store.setImageTurnBudget($0) }
+                ),
+                in: 1...12
+            ) {
+                Text("\(store.imageTurnBudget) 轮")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+            }
+            .fixedSize()
+            .accessibilityIdentifier("settings.imageBudget")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
     }
 
     private var appearancePicker: some View {

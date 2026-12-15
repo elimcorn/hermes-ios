@@ -9,6 +9,9 @@ struct JobDraft: Identifiable {
     var schedule: String
     var prompt: String
     var deliver: String
+    var skills: [String]
+    var repeatTimesText: String
+    var timezone: String
 
     init(job: CronJob?) {
         if let job {
@@ -18,6 +21,9 @@ struct JobDraft: Identifiable {
             schedule = job.schedule
             prompt = job.prompt
             deliver = job.deliver ?? "telegram"
+            skills = job.skills ?? []
+            repeatTimesText = job.repeatRule?.times.map(String.init) ?? ""
+            timezone = (job.timezone?.isEmpty == false) ? (job.timezone ?? "Asia/Shanghai") : "Asia/Shanghai"
         } else {
             id = "new-\(UUID().uuidString)"
             jobID = nil
@@ -25,6 +31,9 @@ struct JobDraft: Identifiable {
             schedule = "0 9 * * *"
             prompt = ""
             deliver = "telegram"
+            skills = []
+            repeatTimesText = ""
+            timezone = "Asia/Shanghai"
         }
     }
 }
@@ -374,8 +383,18 @@ struct JobEditorView: View {
     @State private var schedule: String
     @State private var prompt: String
     @State private var deliver: String
+    @State private var selectedSkills: Set<String>
+    @State private var repeatTimesText: String
+    @State private var timezone: String
     @State private var saving = false
     @State private var localError: String?
+
+    private static let timezonePresets: [(String, String)] = [
+        ("北京时间", "Asia/Shanghai"),
+        ("UTC", "UTC"),
+        ("美西", "America/Los_Angeles"),
+        ("美东", "America/New_York")
+    ]
 
     private static let presets: [(String, String)] = [
         ("每天 08:00", "0 8 * * *"),
@@ -397,6 +416,17 @@ struct JobEditorView: View {
         _schedule = State(initialValue: draft.schedule)
         _prompt = State(initialValue: draft.prompt)
         _deliver = State(initialValue: draft.deliver)
+        _selectedSkills = State(initialValue: Set(draft.skills))
+        _repeatTimesText = State(initialValue: draft.repeatTimesText)
+        _timezone = State(initialValue: draft.timezone)
+    }
+
+    private var availableSkillNames: [String] {
+        var names = store.skills.map(\.name)
+        for existing in selectedSkills where !names.contains(existing) {
+            names.append(existing)
+        }
+        return names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
     var body: some View {
@@ -500,6 +530,87 @@ struct JobEditorView: View {
                             .foregroundStyle(Theme.textSecondary)
                     }
 
+                    DarkField(title: "重复次数（可选）",
+                              placeholder: "留空表示不限次数，例如 5",
+                              text: $repeatTimesText,
+                              keyboard: .numberPad)
+
+                    VStack(alignment: .leading, spacing: 7) {
+                        DarkField(title: "时区",
+                                  placeholder: "Asia/Shanghai",
+                                  text: $timezone)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(Self.timezonePresets, id: \.1) { preset in
+                                    Button {
+                                        timezone = preset.1
+                                    } label: {
+                                        Text(preset.0)
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(timezone == preset.1 ? Color.white : Theme.textPrimary)
+                                            .padding(.horizontal, 11)
+                                            .frame(height: 30)
+                                            .background(
+                                                Capsule().fill(timezone == preset.1 ? Theme.accent : Theme.inputBG)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack {
+                            Text("绑定技能（可选，多选）")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Theme.textSecondary)
+                            Spacer()
+                            if !selectedSkills.isEmpty {
+                                Text("已选 \(selectedSkills.count)")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Theme.accent)
+                            }
+                        }
+                        if availableSkillNames.isEmpty {
+                            Text(store.capabilitiesLoading ? "正在加载可用技能…" : "服务器未返回可选技能")
+                                .font(.system(size: 12))
+                                .foregroundStyle(Theme.textSecondary)
+                                .padding(.vertical, 6)
+                        } else {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(availableSkillNames, id: \.self) { skill in
+                                        let picked = selectedSkills.contains(skill)
+                                        Button {
+                                            if picked {
+                                                selectedSkills.remove(skill)
+                                            } else {
+                                                selectedSkills.insert(skill)
+                                            }
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                if picked {
+                                                    Image(systemName: "checkmark")
+                                                        .font(.system(size: 10, weight: .bold))
+                                                }
+                                                Text(skill)
+                                                    .font(.system(size: 12, weight: .medium))
+                                            }
+                                            .foregroundStyle(picked ? Color.white : Theme.textPrimary)
+                                            .padding(.horizontal, 11)
+                                            .frame(height: 32)
+                                            .background(
+                                                Capsule().fill(picked ? Theme.accent : Theme.inputBG)
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if let message = localError ?? store.jobsError, !message.isEmpty {
                         Text(message)
                             .font(.system(size: 12.5))
@@ -512,6 +623,9 @@ struct JobEditorView: View {
             }
         }
         .background(Theme.bg)
+        .task {
+            await store.refreshCapabilities()
+        }
     }
 
     private func save() {
@@ -521,11 +635,23 @@ struct JobEditorView: View {
             localError = "名称和计划时间不能为空"
             return
         }
+        let parsedRepeat = CronJob.parseRepeatTimes(repeatTimesText)
+        if let repeatError = parsedRepeat.error {
+            localError = repeatError
+            return
+        }
         localError = nil
         saving = true
+        let orderedSkills = selectedSkills.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         Task {
-            let ok = await store.saveJob(id: draft.jobID, name: trimmedName,
-                                         schedule: trimmedSchedule, prompt: prompt, deliver: deliver)
+            let ok = await store.saveJob(id: draft.jobID,
+                                         name: trimmedName,
+                                         schedule: trimmedSchedule,
+                                         prompt: prompt,
+                                         deliver: deliver,
+                                         skills: orderedSkills,
+                                         repeatTimes: parsedRepeat.value,
+                                         timezone: timezone)
             saving = false
             if ok { dismiss() }
         }

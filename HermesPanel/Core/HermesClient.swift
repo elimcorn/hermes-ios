@@ -662,15 +662,24 @@ final class HermesClient {
     }
 
     func createJob(base: String, token: String, name: String, schedule: String,
-                   prompt: String, deliver: String) async throws -> CronJob {
+                   prompt: String, deliver: String,
+                   skills: [String] = [],
+                   repeatTimes: Int? = nil,
+                   timezone: String = "Asia/Shanghai") async throws -> CronJob {
         guard let url = Self.endpointURL(base: base, path: "/api/jobs") else { throw HermesError.badURL }
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "name": name,
             "schedule": schedule,
             "prompt": prompt,
             "deliver": deliver,
-            "timezone": "Asia/Shanghai"
+            "timezone": timezone.isEmpty ? "Asia/Shanghai" : timezone
         ]
+        if !skills.isEmpty {
+            payload["skills"] = skills
+        }
+        if let repeatTimes, repeatTimes > 0 {
+            payload["repeat"] = repeatTimes
+        }
         let body = try JSONSerialization.data(withJSONObject: payload)
         let data = try await sessionSend(request(url: url, token: token, method: "POST", body: body))
         return try decode(JobEnvelope.self, from: data).job

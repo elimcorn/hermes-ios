@@ -14,6 +14,7 @@ struct PersistedState: Codable {
     var modelHealth: [String: ModelHealth]?
     var defaultModelID: String?
     var modelOrder: [String]?
+    var imageTurnBudget: Int?
 
     init(conversations: [Conversation],
          models: [ModelEntry],
@@ -22,7 +23,8 @@ struct PersistedState: Codable {
          appearance: String?,
          modelHealth: [String: ModelHealth]?,
          defaultModelID: String?,
-         modelOrder: [String]?) {
+         modelOrder: [String]?,
+         imageTurnBudget: Int? = nil) {
         self.schemaVersion = Self.currentVersion
         self.conversations = conversations
         self.models = models
@@ -32,6 +34,7 @@ struct PersistedState: Codable {
         self.modelHealth = modelHealth
         self.defaultModelID = defaultModelID
         self.modelOrder = modelOrder
+        self.imageTurnBudget = imageTurnBudget
     }
 
     enum CodingKeys: String, CodingKey {
@@ -44,6 +47,7 @@ struct PersistedState: Codable {
         case modelHealth
         case defaultModelID
         case modelOrder
+        case imageTurnBudget
     }
 
     init(from decoder: Decoder) throws {
@@ -57,6 +61,7 @@ struct PersistedState: Codable {
         modelHealth = try container.decodeIfPresent([String: ModelHealth].self, forKey: .modelHealth)
         defaultModelID = try container.decodeIfPresent(String.self, forKey: .defaultModelID)
         modelOrder = try container.decodeIfPresent([String].self, forKey: .modelOrder)
+        imageTurnBudget = try container.decodeIfPresent(Int.self, forKey: .imageTurnBudget)
     }
 }
 
@@ -120,16 +125,22 @@ enum Persistence {
         try? FileManager.default.removeItem(at: file(for: backendID))
     }
 
-    /// Moves an unreadable state file aside instead of overwriting it, so a failed
-    /// migration never destroys the only copy of the user's history.
+    /// Moves an unreadable state file aside as `.corrupt-<timestamp>` instead of
+    /// overwriting it, so a failed decode never silently destroys the user's history.
     @discardableResult
     static func backupUnreadable(backendID: String = BackendStore.legacyID) -> URL? {
-        let source = file(for: backendID)
+        backupUnreadable(file: file(for: backendID), directory: directory, backendID: backendID)
+    }
+
+    @discardableResult
+    static func backupUnreadable(file source: URL,
+                                 directory dir: URL,
+                                 backendID: String = BackendStore.legacyID) -> URL? {
         guard FileManager.default.fileExists(atPath: source.path) else { return nil }
         let stamp = ISO8601DateFormatter().string(from: Date())
             .replacingOccurrences(of: ":", with: "-")
         let suffix = backendID == BackendStore.legacyID ? "" : "-\(backendID)"
-        let target = directory.appendingPathComponent("state\(suffix).bak-\(stamp).json")
+        let target = dir.appendingPathComponent("state\(suffix).corrupt-\(stamp).json")
         do {
             try FileManager.default.moveItem(at: source, to: target)
             return target
