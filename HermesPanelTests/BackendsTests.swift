@@ -15,7 +15,7 @@ final class BackendsTests: XCTestCase {
 
     func testDefaultNameUsesHost() {
         XCTAssertEqual(BackendStore.defaultName(for: "https://api.example.com:8443"), "api.example.com")
-        XCTAssertEqual(BackendStore.defaultName(for: "http://192.168.1.9:8080/v1"), "192.168.1.9")
+        XCTAssertEqual(BackendStore.defaultName(for: "http://203.0.113.9:8080/v1"), "203.0.113.9")
         XCTAssertEqual(BackendStore.defaultName(for: ""), "Hermes")
     }
 
