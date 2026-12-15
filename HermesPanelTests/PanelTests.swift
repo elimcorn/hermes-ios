@@ -662,7 +662,7 @@ final class JobRunsAndCapabilitiesTests: XCTestCase {
         """
         let page = try JSONDecoder().decode(JobRunsPage.self, from: Data(json.utf8))
         XCTAssertEqual(page.runs.count, 7)
-        XCTAssertTrue(page.hasMore)
+        XCTAssertEqual(page.hasMore, true)
         XCTAssertEqual(page.nextBefore, "2026-04-19T00:00:00Z")
 
         XCTAssertEqual(page.runs[0].statusTitle, "成功")
@@ -728,16 +728,16 @@ final class MultiServerNotificationAndAttachmentTests: XCTestCase {
     }
 
     func testAttachmentClassificationAndPayloadPlaceholders() {
-        let empty = AttachmentPrep.classifyFile(name: "empty.txt", data: Data())
+        let empty = AttachmentPrep.classifyFile(name: "empty.txt", data: Data()).attachment
         XCTAssertEqual(empty.placeholderNote, "空文件")
         XCTAssertNil(empty.textBody)
 
-        let binary = AttachmentPrep.classifyFile(name: "app.bin", data: Data([0xFF, 0xFE, 0x00, 0x01]))
+        let binary = AttachmentPrep.classifyFile(name: "app.bin", data: Data([0xFF, 0xFE, 0x00, 0x01])).attachment
         XCTAssertEqual(binary.placeholderNote, "不支持预览，仅保留文件名")
         XCTAssertNil(binary.textBody)
 
         let longText = String(repeating: "a", count: 25_000)
-        let truncated = AttachmentPrep.classifyFile(name: "big.log", data: Data(longText.utf8))
+        let truncated = AttachmentPrep.classifyFile(name: "big.log", data: Data(longText.utf8)).attachment
         XCTAssertEqual(truncated.isTruncated, true)
         XCTAssertEqual(truncated.textBody?.count, 20_000)
 
@@ -760,7 +760,7 @@ final class MultiServerNotificationAndAttachmentTests: XCTestCase {
         }
         """
         let serverMsg = try JSONDecoder().decode(ServerMessage.self, from: Data(json.utf8))
-        XCTAssertEqual(serverMsg.text, "看看这张图")
+        XCTAssertEqual(serverMsg.content, "看看这张图")
         XCTAssertEqual(serverMsg.imageURLs, ["https://example.com/pic.png"])
 
         let chatMsgs = ServerTranscript.messages(from: [serverMsg])
