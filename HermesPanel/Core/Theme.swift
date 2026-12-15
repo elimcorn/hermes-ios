@@ -53,6 +53,13 @@ enum Theme {
     /// The gear above the plus button: a deep grey circle in both schemes.
     static let gearBG = Color.adaptive(light: 0x5A6774, dark: 0x2B3745)
 
+    /// Frosted-glass picker: the old white tints washed out in light mode and
+    /// turned the whole panel milky in dark mode. Resolve per scheme instead.
+    static let glassTint = Color.adaptive(light: 0xFFFFFF, dark: 0x0C141D)
+    static let glassStroke = Color.adaptive(light: 0x0F2233, dark: 0xFFFFFF)
+    static let glassDivider = Color.adaptive(light: 0x0F2233, dark: 0xFFFFFF)
+    static let glassField = Color.adaptive(light: 0x0F2233, dark: 0xFFFFFF)
+
     static let drawerWidth: CGFloat = 304
 
     static var bubbleStroke: Color { stroke.opacity(0.07) }

@@ -648,7 +648,7 @@ struct ChatView: View {
                 searchField
             }
 
-            Rectangle().fill(Color.white.opacity(0.18)).frame(height: 1)
+            Rectangle().fill(Theme.glassDivider.opacity(0.12)).frame(height: 1)
 
             ScrollView {
                 LazyVStack(spacing: 0) {
@@ -668,18 +668,18 @@ struct ChatView: View {
             }
             .frame(height: pickerContentHeight)
         }
-        // Frosted glass: white at 22% over a thin blur, hairline white edge, soft shadow.
+        // Frosted glass with scheme-aware tints so light and dark both stay readable.
         .background(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(.ultraThinMaterial)
                 .overlay(
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(Color.white.opacity(0.22))
+                        .fill(Theme.glassTint.opacity(0.22))
                 )
         )
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(Color.white.opacity(0.35), lineWidth: 1)
+                .stroke(Theme.glassStroke.opacity(0.25), lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .shadow(color: .black.opacity(0.16), radius: 12, y: 4)
@@ -712,7 +712,7 @@ struct ChatView: View {
         .frame(height: 28)
         .background(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(Color.white.opacity(0.28))
+                .fill(Theme.glassField.opacity(0.12))
         )
         .padding(.horizontal, 8)
         .padding(.bottom, 6)
