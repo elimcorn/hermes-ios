@@ -172,9 +172,9 @@ struct BackendsView: View {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
-                            if let tagColor = Theme.tagColor(hex: backend.tagColorHex) {
+                            if backend.tagColorHex?.isEmpty == false {
                                 Circle()
-                                    .fill(tagColor)
+                                    .fill(Theme.tagColor(hex: backend.tagColorHex))
                                     .frame(width: 8, height: 8)
                             }
                             Text(backend.name.isEmpty ? "未命名服务器" : backend.name)
@@ -430,7 +430,7 @@ struct EditBackendView: View {
                             .buttonStyle(.plain)
 
                             ForEach(Backend.tagColorPalette, id: \.self) { hex in
-                                let swatch = Theme.tagColor(hex: hex) ?? Color.cc.primary
+                                let swatch = Theme.tagColor(hex: hex)
                                 let isSelected = selectedTagColorHex == hex
                                 Button {
                                     selectedTagColorHex = hex
