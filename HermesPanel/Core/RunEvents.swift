@@ -13,6 +13,8 @@ struct ToolActivityEvent: Equatable {
     let preview: String?
     let duration: Double?
     let failed: Bool
+    var arguments: String? = nil
+    var output: String? = nil
 }
 
 /// A pending authorization request from the gateway (`approval.request` event or the
@@ -90,17 +92,31 @@ struct RunUsage: Decodable, Equatable {
     let inputTokens: Int?
     let outputTokens: Int?
     let totalTokens: Int?
+    let cacheReadTokens: Int?
+    let cacheWriteTokens: Int?
+    let reasoningTokens: Int?
 
     enum CodingKeys: String, CodingKey {
         case inputTokens = "input_tokens"
         case outputTokens = "output_tokens"
         case totalTokens = "total_tokens"
+        case cacheReadTokens = "cache_read_tokens"
+        case cacheWriteTokens = "cache_write_tokens"
+        case reasoningTokens = "reasoning_tokens"
     }
 
-    init(inputTokens: Int?, outputTokens: Int?, totalTokens: Int? = nil) {
+    init(inputTokens: Int?,
+         outputTokens: Int?,
+         totalTokens: Int? = nil,
+         cacheReadTokens: Int? = nil,
+         cacheWriteTokens: Int? = nil,
+         reasoningTokens: Int? = nil) {
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
         self.totalTokens = totalTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.reasoningTokens = reasoningTokens
     }
 
     init(from decoder: Decoder) throws {
@@ -108,6 +124,9 @@ struct RunUsage: Decodable, Equatable {
         inputTokens = Self.int(container, .inputTokens)
         outputTokens = Self.int(container, .outputTokens)
         totalTokens = Self.int(container, .totalTokens)
+        cacheReadTokens = Self.int(container, .cacheReadTokens)
+        cacheWriteTokens = Self.int(container, .cacheWriteTokens)
+        reasoningTokens = Self.int(container, .reasoningTokens)
     }
 
     private static func int(_ container: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> Int? {
@@ -376,11 +395,29 @@ struct RunEventParser {
         let tool = (object["tool"] as? String) ?? (object["name"] as? String) ?? "tool"
         let callID = (object["tool_call_id"] as? String) ?? (object["call_id"] as? String)
         let preview = object["preview"] as? String
+        let arguments = stringifyField(object["arguments"] ?? object["args"] ?? object["input"])
+        let output = stringifyField(object["output"] ?? object["result"] ?? object["content"])
         var duration: Double?
         if let value = object["duration"] as? NSNumber { duration = value.doubleValue }
         else if let value = object["duration"] as? Double { duration = value }
         return ToolActivityEvent(callID: callID, tool: tool, preview: preview,
-                                 duration: duration, failed: failed)
+                                 duration: duration, failed: failed,
+                                 arguments: arguments, output: output)
+    }
+
+    private func stringifyField(_ value: Any?) -> String? {
+        guard let value else { return nil }
+        if let str = value as? String {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if JSONSerialization.isValidJSONObject(value),
+           let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]),
+           let str = String(data: data, encoding: .utf8) {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return nil
     }
 
     /// Lenient: missing fields fall back to sensible defaults so a gateway that

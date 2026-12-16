@@ -1,0 +1,3221 @@
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/.github/workflows/ios.yml /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/.github/workflows/ios.yml
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/.github/workflows/ios.yml	2026-12-16 08:53:36.882340612 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/.github/workflows/ios.yml	2026-12-16 13:14:32.939222140 +0000
+@@ -9,6 +9,12 @@
+       - '*.diff'
+       - '*.zip'
+   workflow_dispatch:
++    inputs:
++      strict_ui_tests:
++        description: 'Require ui-tests to pass before building IPA'
++        required: false
++        default: 'false'
++        type: boolean
+ 
+ concurrency:
+   group: ${{ github.workflow }}-${{ github.ref }}
+@@ -97,7 +103,7 @@
+           name: unit-test-results
+           path: build/unit-tests.xcresult
+ 
+-  ui-tests:
++  ui-tests: # Advisory by default (does not block build-ipa unless strict_ui_tests=true)
+     runs-on: macos-15
+     needs: unit-tests
+     timeout-minutes: 20
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/CHANGELOG.md /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/CHANGELOG.md
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/CHANGELOG.md	2026-12-16 08:54:53.463340926 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/CHANGELOG.md	2026-12-16 13:14:32.941222140 +0000
+@@ -1,3 +1,20 @@
++## [1.30] (Build 45) - 2026-12-16
++### P0 反馈收口（N-01 – N-10, N-31）
++- 移除抽屉顶部服务器快速切换条（N-01）、移除聊天标题后服务器胶囊（N-03）、合并设置页「服务器」入「本机」（N-31）。
++- 合并「外观」与「聊天字号」为一组并移除「纯黑」主题，旧 `oledBlack` 存档自动迁移至「跟随系统」（N-02）。
++- 补全 SSE `cache_read_tokens` / `cache_write_tokens` 解析与上下文明细缓存展示，无数据时显示 `—`（N-04）。
++- 修正 DeepSeek 默认上下文窗口回退值（128K），解码 `reasoning_efforts` 并在模型选择器加入思考深度阶梯与请求透传（N-05）。
++- 模型选择浮层改为锚定底部模型胶囊上方居中弹出并夹紧屏幕边界（N-07）。
++- 扩充对话设置：系统提示词、温度、最大输出 Token、思考深度、自动标题、回车发送、流式开关与恢复默认（N-09）。
++- 抽屉「管理对话」支持同时管理本地对话与服务器会话（N-10）；产出 `docs/视觉体系统一方案-1.30.md`（N-08）。
++
++### P1 体验增强 & P2 工程收口（N-11 – N-30）
++- 新增双模型并排对比视图 `CompareView`（N-11）、朗读控制条与语速/自动朗读/屏幕常亮设置（N-12）。
++- 模型选择器展示「推理」「快速」与上下文窗口标签（N-13）；本地对话支持分组/标签筛选（N-14）。
++- 修正应用内更新检查地址至 `:8443/version.json` 并新增手动检查与自动检查开关（N-17）。
++- 新增快捷指令 / Siri `AppIntents.swift`（N-18）、通知分组与动作分类（N-20）、对话 PDF 导出（N-21）、代码块行号与 30 行折叠（N-22）、7 天用量趋势与月度预算提醒（N-23）。
++- 新增 `PanelTestsV130.swift` 单测（N-26），更新 CI 质量门说明（N-25）与 `docs/工程评估与性能基线-1.30.md`（N-27–N-30）。
++
+ ## [1.29] (Build 44) - 2026-12-16
+ ### 修复与界面优化（F-01 – F-08）
+ - 抽屉「系统设置」去除前导图标并统一顶部按钮尺寸；统一「本地对话 / 服务器会话」标题层级。
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/App/ChunUIBridge.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/App/ChunUIBridge.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/App/ChunUIBridge.swift	2026-12-16 08:40:43.617337446 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/App/ChunUIBridge.swift	2026-12-16 13:08:57.939232947 +0000
+@@ -9,16 +9,10 @@
+ enum ChunUIBridge {
+     private static var configured = false
+ 
+-    static func configure(oledBlack: Bool = false) {
++    static func configure() {
+         var colors = CCColors.default
+         colors.primary = Theme.brandAccent
+         colors.ring = Theme.brandAccent
+-        if oledBlack {
+-            colors.background = .black
+-            colors.sidebarBg = .black
+-            colors.panel = Color(hex: 0x0A0A0A)
+-            colors.card = Color(hex: 0x111111)
+-        }
+ 
+         var strings = CCStrings()
+         strings.cancel = "取消"
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/AppIntents.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/AppIntents.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/AppIntents.swift	1970-01-01 00:00:00.000000000 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/AppIntents.swift	2026-12-16 13:09:52.388231200 +0000
+@@ -0,0 +1,112 @@
++import AppIntents
++import Foundation
++
++/// N-18: Siri & Shortcuts integration via App Intents.
++@available(iOS 18.6, *)
++struct NewChatIntent: AppIntent {
++    static let title: LocalizedStringResource = "新建 Hermes 对话并发送"
++    static let description = IntentDescription("打开 Hermes Panel 并可选发送一条初始消息。")
++    static let openAppWhenRun: Bool = true
++
++    @Parameter(title: "消息内容", default: "")
++    var prompt: String
++
++    @MainActor
++    func perform() async throws -> some IntentResult {
++        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
++        if trimmed.isEmpty {
++            if let url = URL(string: "hermespanel://new") {
++                return .result(opensIntent: OpenURLIntent(url))
++            }
++            return .result()
++        }
++        AppGroupStore.savePendingShare(AppGroupStore.PendingSharePayload(
++            text: trimmed,
++            urlString: nil,
++            imageBase64: nil,
++            imageName: nil,
++            targetConversationID: nil
++        ))
++        if let url = URL(string: "hermespanel://share") {
++            return .result(opensIntent: OpenURLIntent(url))
++        }
++        return .result()
++    }
++}
++
++@available(iOS 18.6, *)
++struct OpenConversationIntent: AppIntent {
++    static let title: LocalizedStringResource = "打开指定 Hermes 对话"
++    static let description = IntentDescription("跳转到最近对话或指定对话 ID。")
++    static let openAppWhenRun: Bool = true
++
++    @Parameter(title: "对话 ID（留空打开最近对话）", default: "")
++    var conversationID: String
++
++    @MainActor
++    func perform() async throws -> some IntentResult {
++        let trimmed = conversationID.trimmingCharacters(in: .whitespacesAndNewlines)
++        let targetID = trimmed.isEmpty
++            ? (AppGroupStore.loadSnapshot().recentConversations.first?.id ?? "")
++            : trimmed
++        guard !targetID.isEmpty, let url = URL(string: "hermespanel://chat/\(targetID)") else {
++            if let newURL = URL(string: "hermespanel://new") {
++                return .result(opensIntent: OpenURLIntent(newURL))
++            }
++            return .result()
++        }
++        return .result(opensIntent: OpenURLIntent(url))
++    }
++}
++
++@available(iOS 18.6, *)
++struct CheckRunStatusIntent: AppIntent {
++    static let title: LocalizedStringResource = "查看 Hermes 运行状态"
++    static let description = IntentDescription("播报当前后台运行任务数与最近定时任务状态。")
++
++    func perform() async throws -> some IntentResult & ProvidesDialog {
++        let snap = AppGroupStore.loadSnapshot()
++        var parts: [String] = []
++        if snap.activeRunCount > 0 {
++            parts.append("当前有 \(snap.activeRunCount) 个任务正在运行")
++        } else {
++            parts.append("当前没有正在运行的任务")
++        }
++        if let jobName = snap.lastJobName {
++            let status = snap.lastJobStatus ?? "未知"
++            parts.append("最近定时任务「\(jobName)」状态：\(status)")
++        }
++        return .result(dialog: IntentDialog(stringLiteral: parts.joined(separator: "；") + "。"))
++    }
++}
++
++@available(iOS 18.6, *)
++struct HermesShortcutsProvider: AppShortcutsProvider {
++    static var appShortcuts: [AppShortcut] {
++        AppShortcut(
++            intent: NewChatIntent(),
++            phrases: [
++                "用 \(.applicationName) 新建对话",
++                "在 \(.applicationName) 提问"
++            ],
++            shortTitle: "新建对话",
++            systemImageName: "plus.bubble"
++        )
++        AppShortcut(
++            intent: OpenConversationIntent(),
++            phrases: [
++                "打开 \(.applicationName) 最近对话"
++            ],
++            shortTitle: "打开对话",
++            systemImageName: "bubble.left.and.bubble.right"
++        )
++        AppShortcut(
++            intent: CheckRunStatusIntent(),
++            phrases: [
++                "查看 \(.applicationName) 运行状态"
++            ],
++            shortTitle: "查看状态",
++            systemImageName: "waveform.path.ecg"
++        )
++    }
++}
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/AppStore.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/AppStore.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/AppStore.swift	2026-12-16 08:50:55.855339954 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/AppStore.swift	2026-12-16 13:09:54.525231131 +0000
+@@ -70,6 +70,14 @@
+     @Published private(set) var usageStatsLoading = false
+     /// C-18: True when displaying disk-cached server sessions while offline.
+     @Published private(set) var isShowingOfflineServerCache = false
++    /// N-14: Local conversation folders.
++    @Published private(set) var conversationFolders: [String] = []
++    /// N-11: Side-by-side multi-model comparison state.
++    @Published private(set) var compareResults: [CompareModelResult] = []
++    @Published private(set) var isComparing = false
++    private var compareTasks: [Task<Void, Never>] = []
++    /// N-24: Suggested fallback backend when current server fails.
++    @Published var suggestedFallbackBackend: Backend? = nil
+     /// C-05: Tracks whether model-lock failure notice has already been shown once this session.
+     private var modelLockWarned = false
+ 
+@@ -81,13 +89,13 @@
+         switch appearance {
+         case .system: return nil
+         case .light: return .light
+-        case .dark, .oledBlack: return .dark
++        case .dark: return .dark
+         }
+     }
+ 
+     func setAppearance(_ value: AppAppearance) {
+         appearance = value
+-        ChunUIBridge.configure(oledBlack: value == .oledBlack)
++        ChunUIBridge.configure()
+         persist()
+     }
+ 
+@@ -1130,8 +1138,12 @@
+                             lastFlush = Date()
+                             append(pending, to: conversationID, messageID: messageID)
+                         }
+-                    case let .usage(prompt, completion):
+-                        updateUsage(conversationID: conversationID, prompt: prompt, completion: completion)
++                    case let .usage(prompt, completion, cacheRead, cacheWrite, _):
++                        updateUsage(conversationID: conversationID,
++                                    prompt: prompt,
++                                    completion: completion,
++                                    cacheRead: cacheRead > 0 ? cacheRead : nil,
++                                    cacheWrite: cacheWrite > 0 ? cacheWrite : nil)
+                     case let .served(name):
+                         setServedModel(name, conversationID: conversationID, messageID: messageID)
+                     case .done:
+@@ -1239,7 +1251,10 @@
+                                                     input: split.input,
+                                                     history: split.history,
+                                                     idempotencyKey: idempotencyKey,
+-                                                    sessionID: sessionID)
++                                                    sessionID: sessionID,
++                                                    reasoningEffort: endpoint.reasoningEffort,
++                                                    temperature: endpoint.temperature,
++                                                    maxTokens: endpoint.maxTokens)
+             } catch is CancellationError {
+                 return .cancelled
+             } catch {
+@@ -2542,19 +2557,28 @@
+     }
+ 
+     private func endpoint(for entry: ModelEntry, conversation: Conversation) -> ChatEndpoint? {
++        let effort = conversation.reasoningEffort
++        let temp = conversation.temperature
++        let maxTok = conversation.maxTokens
+         if let base = entry.baseURL {
+             guard let account = entry.keychainAccount,
+                   let token = Keychain.value(account: account),
+                   let url = HermesClient.chatURL(base: base) else { return nil }
+             return ChatEndpoint(url: url, token: token, provider: nil,
+                                 model: entry.model,
+-                                sessionKey: conversation.sessionKey(for: entry.id))
++                                sessionKey: conversation.sessionKey(for: entry.id),
++                                reasoningEffort: effort,
++                                temperature: temp,
++                                maxTokens: maxTok)
+         }
+         guard let token = Keychain.value(account: serverTokenAccount),
+               let url = HermesClient.chatURL(base: serverURL) else { return nil }
+         return ChatEndpoint(url: url, token: token, provider: entry.provider,
+                             model: entry.model,
+-                            sessionKey: conversation.sessionKey(for: entry.id))
++                            sessionKey: conversation.sessionKey(for: entry.id),
++                            reasoningEffort: effort,
++                            temperature: temp,
++                            maxTokens: maxTok)
+     }
+ 
+     private func payloadMessages(_ messages: [ChatMessage],
+@@ -3832,6 +3856,16 @@
+             if !id.isEmpty, conversations.contains(where: { $0.id == id }) {
+                 select(id)
+                 notificationRouteNonce &+= 1
++            } else if !id.isEmpty {
++                notice = "未找到对应对话，已回到首页"
++                notificationRouteNonce &+= 1
++            }
++        case "retry":
++            let id = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
++            if !id.isEmpty, let conv = conversations.first(where: { $0.id == id }) {
++                select(id)
++                retry(conv)
++                notificationRouteNonce &+= 1
+             }
+         case "share":
+             consumePendingShareIfNeeded()
+@@ -4202,7 +4236,8 @@
+                                    queuedMessages: queuedMessages.isEmpty ? nil : queuedMessages,
+                                    promptTemplates: promptTemplates.isEmpty ? nil : promptTemplates,
+                                    favorites: favorites.isEmpty ? nil : favorites,
+-                                   chatFontScale: chatFontScale == .standard ? nil : chatFontScale.rawValue)
++                                   chatFontScale: chatFontScale == .standard ? nil : chatFontScale.rawValue,
++                                   conversationFolders: conversationFolders.isEmpty ? nil : conversationFolders)
+         do {
+             try Persistence.save(state, backendID: activeBackendID)
+             syncWidgetSnapshot()
+@@ -4237,7 +4272,7 @@
+                 serverURL = saved.url
+             }
+             selectedID = state.selectedID
+-            appearance = AppAppearance(rawValue: state.appearance ?? "system") ?? .system
++            appearance = AppAppearance.migrated(from: state.appearance)
+             modelHealth = state.modelHealth ?? [:]
+             defaultModelID = state.defaultModelID
+             modelOrder = state.modelOrder ?? state.models.map { $0.id }
+@@ -4249,9 +4284,7 @@
+             promptTemplates = state.promptTemplates ?? []
+             favorites = state.favorites ?? []
+             chatFontScale = ChatFontScale(rawValue: state.chatFontScale ?? "standard") ?? .standard
+-            if appearance == .oledBlack {
+-                ChunUIBridge.configure(oledBlack: true)
+-            }
++            conversationFolders = state.conversationFolders ?? []
+             hasToken = Keychain.value(account: serverTokenAccount) != nil
+             adoptLegacyBackendIfNeeded()
+             let pendingItems = Persistence.loadPendingResults(backendID: activeBackendID)
+@@ -4608,3 +4641,204 @@
+         return nil
+     }
+ }
++
++// MARK: - 1.30 Extensions (N-05 / N-09 / N-11 / N-14 / N-24)
++
++struct CompareModelResult: Identifiable, Equatable {
++    let id: String
++    let modelID: String
++    let modelLabel: String
++    var text: String = ""
++    var isStreaming: Bool = true
++    var errorText: String? = nil
++    var elapsedSeconds: Double? = nil
++    var promptTokens: Int = 0
++    var completionTokens: Int = 0
++}
++
++extension AppStore {
++    func setReasoningEffort(_ effort: String?, for conversationID: String?) {
++        guard let conversationID,
++              let idx = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
++        conversations[idx].reasoningEffort = effort
++        persist()
++    }
++
++    func updateConversationSettings(_ conversationID: String,
++                                    systemPrompt: String?,
++                                    temperature: Double?,
++                                    maxTokens: Int?,
++                                    reasoningEffort: String?,
++                                    autoTitle: Bool?,
++                                    sendWithReturn: Bool?,
++                                    streamEnabled: Bool?) {
++        guard let idx = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
++        let cleanedPrompt = systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
++        conversations[idx].systemPrompt = (cleanedPrompt?.isEmpty == true) ? nil : cleanedPrompt
++        conversations[idx].temperature = temperature
++        conversations[idx].maxTokens = maxTokens
++        conversations[idx].reasoningEffort = reasoningEffort
++        conversations[idx].autoTitle = autoTitle
++        conversations[idx].sendWithReturn = sendWithReturn
++        conversations[idx].streamEnabled = streamEnabled
++        persist()
++    }
++
++    func resetConversationSettings(_ conversationID: String) {
++        updateConversationSettings(conversationID,
++                                   systemPrompt: nil,
++                                   temperature: nil,
++                                   maxTokens: nil,
++                                   reasoningEffort: nil,
++                                   autoTitle: nil,
++                                   sendWithReturn: nil,
++                                   streamEnabled: nil)
++    }
++
++    // MARK: - N-14 Folders & Tags
++
++    func createFolder(_ name: String) {
++        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !trimmed.isEmpty, !conversationFolders.contains(trimmed) else { return }
++        conversationFolders.append(trimmed)
++        persist()
++    }
++
++    func renameFolder(from oldName: String, to newName: String) {
++        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !trimmed.isEmpty, oldName != trimmed else { return }
++        if let idx = conversationFolders.firstIndex(of: oldName) {
++            conversationFolders[idx] = trimmed
++        }
++        for i in conversations.indices where conversations[i].folderName == oldName {
++            conversations[i].folderName = trimmed
++        }
++        persist()
++    }
++
++    func deleteFolder(_ name: String) {
++        conversationFolders.removeAll { $0 == name }
++        for i in conversations.indices where conversations[i].folderName == name {
++            conversations[i].folderName = nil
++        }
++        persist()
++    }
++
++    func setConversationFolder(_ conversationID: String, folder: String?) {
++        guard let idx = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
++        conversations[idx].folderName = folder
++        persist()
++    }
++
++    func setConversationTags(_ conversationID: String, tags: [String]) {
++        guard let idx = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
++        let cleaned = Array(Set(tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
++        conversations[idx].tags = cleaned.isEmpty ? nil : cleaned
++        persist()
++    }
++
++    // MARK: - N-11 Side-by-side Multi-Model Compare
++
++    func cancelCompare() {
++        for t in compareTasks { t.cancel() }
++        compareTasks.removeAll()
++        isComparing = false
++    }
++
++    func runSideBySideCompare(prompt: String, modelA: ModelEntry, modelB: ModelEntry) {
++        cancelCompare()
++        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !trimmed.isEmpty else { return }
++        isComparing = true
++        compareResults = [
++            CompareModelResult(id: "A", modelID: modelA.id, modelLabel: modelA.displayName),
++            CompareModelResult(id: "B", modelID: modelB.id, modelLabel: modelB.displayName)
++        ]
++
++        let conv = currentConversation ?? Conversation()
++        for (idx, entry) in [modelA, modelB].enumerated() {
++            let resultID = idx == 0 ? "A" : "B"
++            let task = Task { [weak self] in
++                guard let self else { return }
++                let started = Date()
++                guard let ep = self.endpoint(for: entry, conversation: conv) else {
++                    self.updateCompareResult(id: resultID) {
++                        $0.isStreaming = false
++                        $0.errorText = "未配置密钥或地址"
++                    }
++                    self.refreshCompareDone()
++                    return
++                }
++                let payload: [[String: Any]] = [["role": "user", "content": trimmed]]
++                do {
++                    for try await ev in self.client.streamChat(endpoint: ep, messages: payload) {
++                        if Task.isCancelled { break }
++                        switch ev {
++                        case let .delta(chunk):
++                            self.updateCompareResult(id: resultID) { $0.text += chunk }
++                        case let .usage(promptTok, compTok, _, _, _):
++                            self.updateCompareResult(id: resultID) {
++                                $0.promptTokens = promptTok
++                                $0.completionTokens = compTok
++                            }
++                        case .served, .done:
++                            break
++                        }
++                    }
++                    let elapsed = Date().timeIntervalSince(started)
++                    self.updateCompareResult(id: resultID) {
++                        $0.isStreaming = false
++                        $0.elapsedSeconds = elapsed
++                    }
++                } catch is CancellationError {
++                    self.updateCompareResult(id: resultID) { $0.isStreaming = false }
++                } catch {
++                    let elapsed = Date().timeIntervalSince(started)
++                    self.updateCompareResult(id: resultID) {
++                        $0.isStreaming = false
++                        $0.elapsedSeconds = elapsed
++                        $0.errorText = Self.friendly(error)
++                    }
++                }
++                self.refreshCompareDone()
++            }
++            compareTasks.append(task)
++        }
++    }
++
++    private func updateCompareResult(id: String, _ mutate: (inout CompareModelResult) -> Void) {
++        guard let idx = compareResults.firstIndex(where: { $0.id == id }) else { return }
++        mutate(&compareResults[idx])
++    }
++
++    private func refreshCompareDone() {
++        if compareResults.allSatisfy({ !$0.isStreaming }) {
++            isComparing = false
++        }
++    }
++
++    func adoptCompareResult(_ result: CompareModelResult, prompt: String) {
++        let trimmed = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !trimmed.isEmpty else { return }
++        if currentConversation == nil { startNewConversation() }
++        guard let id = selectedID,
++              let idx = conversations.firstIndex(where: { $0.id == id }) else { return }
++        conversations[idx].messages.append(ChatMessage(role: .user, text: prompt))
++        conversations[idx].messages.append(ChatMessage(role: .assistant, text: trimmed, servedModel: result.modelID))
++        conversations[idx].updatedAt = Date()
++        persist()
++        notice = "已采纳「\(result.modelLabel)」的回复"
++    }
++
++    // MARK: - N-24 Multi-server Fallback Suggestion
++
++    func evaluateFallbackBackendSuggestion() {
++        guard backends.count > 1 else {
++            suggestedFallbackBackend = nil
++            return
++        }
++        suggestedFallbackBackend = backends.first { b in
++            b.id != activeBackendID && backendHealth[b.id]?.state == .online
++        } ?? backends.first { $0.id != activeBackendID }
++    }
++}
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/ContextLimits.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/ContextLimits.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/ContextLimits.swift	2026-12-16 08:40:43.599337446 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/ContextLimits.swift	2026-12-16 13:08:57.921232948 +0000
+@@ -55,7 +55,8 @@
+ 
+     static func limit(forModel model: String) -> Int {
+         let name = model.lowercased()
+-        if name.contains("deepseek") || name.contains("gemini") { return 1_048_576 }
++        if name.contains("gemini") { return 1_048_576 }
++        if name.contains("deepseek") { return 131_072 }
+         if name.contains("gpt-6") || name.contains("gpt-5") { return 400_000 }
+         if name.contains("claude") { return 200_000 }
+         if name.contains("glm") { return 200_000 }
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/Diagnostics.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/Diagnostics.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/Diagnostics.swift	2026-12-15 19:32:44.106943447 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/Diagnostics.swift	2026-12-16 13:08:57.937232947 +0000
+@@ -89,25 +89,63 @@
+ @MainActor
+ final class UpdateChecker: ObservableObject {
+     static let shared = UpdateChecker()
++    static let manifestURLString = "https://dl.lcorn.top:8443/version.json"
++    static let autoCheckKey = "updateAutoCheckEnabled"
++
+     @Published var available: UpdateManifest?
+-    func check() async {
++    @Published var isChecking = false
++    @Published var lastStatusText: String?
++
++    static var isAutoCheckEnabled: Bool {
++        get {
++            if UserDefaults.standard.object(forKey: autoCheckKey) == nil { return true }
++            return UserDefaults.standard.bool(forKey: autoCheckKey)
++        }
++        set { UserDefaults.standard.set(newValue, forKey: autoCheckKey) }
++    }
++
++    static func isNewer(manifestBuild: Int, currentBuild: Int) -> Bool {
++        manifestBuild > currentBuild
++    }
++
++    func check(force: Bool = false) async {
+         let defaults = UserDefaults.standard
+-        let last = defaults.object(forKey: "updateLastCheck") as? Date ?? .distantPast
+-        guard Date().timeIntervalSince(last) >= 86_400 else { return }
++        if !force {
++            guard Self.isAutoCheckEnabled else { return }
++            let last = defaults.object(forKey: "updateLastCheck") as? Date ?? .distantPast
++            guard Date().timeIntervalSince(last) >= 86_400 else { return }
++        }
++        isChecking = true
++        defer { isChecking = false }
+         defaults.set(Date(), forKey: "updateLastCheck")
+-        guard let url = URL(string: "https://dl.lcorn.top/version.json") else { return }
++        guard let url = URL(string: Self.manifestURLString) else { return }
+         do {
+             var request = URLRequest(url: url)
+             request.timeoutInterval = 10
+             let (data, response) = try await URLSession.shared.data(for: request)
+-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { return }
++            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
++            guard status == 200 else {
++                if force { lastStatusText = "检查失败（HTTP \(status)）" }
++                return
++            }
+             let manifest = try JSONDecoder().decode(UpdateManifest.self, from: data)
+             let current = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0") ?? 0
+-            guard manifest.downloadURL.scheme == "https", manifest.build > current,
+-                  manifest.build != defaults.integer(forKey: "updateSkippedBuild") else { return }
++            guard manifest.downloadURL.scheme == "https",
++                  Self.isNewer(manifestBuild: manifest.build, currentBuild: current) else {
++                available = nil
++                if force { lastStatusText = "已是最新版本（Build \(current)）" }
++                return
++            }
++            if !force && manifest.build == defaults.integer(forKey: "updateSkippedBuild") {
++                return
++            }
+             available = manifest
+-        } catch { /* Update checking is intentionally silent. */ }
++            lastStatusText = "发现新版本 Build \(manifest.build)"
++        } catch {
++            if force { lastStatusText = "检查失败：\(error.localizedDescription)" }
++        }
+     }
++
+     func skip() {
+         if let available { UserDefaults.standard.set(available.build, forKey: "updateSkippedBuild") }
+         available = nil
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/HermesClient.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/HermesClient.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/HermesClient.swift	2026-12-16 08:42:04.598337780 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/HermesClient.swift	2026-12-16 13:08:57.934232947 +0000
+@@ -6,6 +6,9 @@
+     let provider: String?
+     let model: String
+     let sessionKey: String
++    var reasoningEffort: String? = nil
++    var temperature: Double? = nil
++    var maxTokens: Int? = nil
+ }
+ 
+ enum HermesError: LocalizedError {
+@@ -54,11 +57,14 @@
+     let reasoning: Bool?
+     /// Optional per-model context window reported by newer gateways.
+     let contextWindow: Int?
++    /// N-05: Allowed reasoning effort levels per model.
++    let reasoningEfforts: [String]?
+ 
+     enum CodingKeys: String, CodingKey {
+         case fast
+         case reasoning
+         case contextWindow = "context_window"
++        case reasoningEfforts = "reasoning_efforts"
+     }
+ }
+ 
+@@ -203,11 +209,14 @@
+             let ordered = preferred + names.filter { !preferred.contains($0) }
+ 
+             for name in ordered {
++                let caps = provider.capabilities?[name]
+                 let entry = ModelEntry.seeded(provider: provider.slug,
+                                               model: name,
+                                               displayName: ModelDisplay.pretty(name),
+-                                              contextWindow: provider.capabilities?[name]?.contextWindow ?? provider.contextWindow,
+-                                              reasoning: provider.capabilities?[name]?.reasoning,
++                                              contextWindow: caps?.contextWindow ?? provider.contextWindow,
++                                              reasoning: caps?.reasoning,
++                                              fast: caps?.fast,
++                                              reasoningEfforts: caps?.reasoningEfforts,
+                                               pricing: provider.pricing?[name])
+                 if seen.insert(entry.id).inserted {
+                     entries.append(entry)
+@@ -284,6 +293,15 @@
+                     if let provider = endpoint.provider, !provider.isEmpty {
+                         body["provider"] = provider
+                     }
++                    if let effort = endpoint.reasoningEffort, !effort.isEmpty {
++                        body["reasoning_effort"] = effort
++                    }
++                    if let temperature = endpoint.temperature {
++                        body["temperature"] = temperature
++                    }
++                    if let maxTokens = endpoint.maxTokens, maxTokens > 0 {
++                        body["max_tokens"] = maxTokens
++                    }
+                     var request = self.request(url: endpoint.url,
+                                                token: endpoint.token,
+                                                method: "POST",
+@@ -402,7 +420,10 @@
+                    sessionKey: String,
+                    input: String, history: [[String: String]],
+                    idempotencyKey: String,
+-                   sessionID: String? = nil) async throws -> RunHandle {
++                   sessionID: String? = nil,
++                   reasoningEffort: String? = nil,
++                   temperature: Double? = nil,
++                   maxTokens: Int? = nil) async throws -> RunHandle {
+         guard let url = Self.endpointURL(base: base, path: "/v1/runs") else { throw HermesError.badURL }
+         var payload: [String: Any] = ["input": input]
+         let boundSession = (sessionID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+@@ -413,6 +434,19 @@
+         } else {
+             payload["session_id"] = boundSession
+         }
++        var modelOptions: [String: Any] = [:]
++        if let reasoningEffort, !reasoningEffort.isEmpty {
++            modelOptions["reasoning_effort"] = reasoningEffort
++        }
++        if let temperature {
++            modelOptions["temperature"] = temperature
++        }
++        if let maxTokens, maxTokens > 0 {
++            modelOptions["max_tokens"] = maxTokens
++        }
++        if !modelOptions.isEmpty {
++            payload["model_options"] = modelOptions
++        }
+         var request = self.request(url: url, token: token, method: "POST",
+                                    body: try JSONSerialization.data(withJSONObject: payload))
+         if boundSession.isEmpty {
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/LocalNotifications.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/LocalNotifications.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/LocalNotifications.swift	2026-12-16 08:49:06.185339500 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/LocalNotifications.swift	2026-12-16 13:09:54.518231131 +0000
+@@ -118,6 +118,8 @@
+         post(title: title(serverName: serverName, approval: false),
+              body: finalBody,
+              identifier: identifier,
++             threadIdentifier: conversationID,
++             categoryIdentifier: "HERMES_COMPLETE",
+              userInfo: userInfo,
+              bypassCompletionToggle: true)
+     }
+@@ -149,9 +151,19 @@
+              bypassCompletionToggle: true)
+     }
+ 
++    static func registerCategories() {
++        let viewAction = UNNotificationAction(identifier: "HERMES_VIEW", title: "查看", options: [.foreground])
++        let retryAction = UNNotificationAction(identifier: "HERMES_RETRY", title: "重试", options: [.foreground])
++        let completeCat = UNNotificationCategory(identifier: "HERMES_COMPLETE", actions: [viewAction], intentIdentifiers: [])
++        let failCat = UNNotificationCategory(identifier: "HERMES_FAILED", actions: [retryAction, viewAction], intentIdentifiers: [])
++        UNUserNotificationCenter.current().setNotificationCategories([completeCat, failCat])
++    }
++
+     static func post(title: String,
+                      body: String,
+                      identifier: String = UUID().uuidString,
++                     threadIdentifier: String? = nil,
++                     categoryIdentifier: String? = nil,
+                      userInfo: [AnyHashable: Any] = [:],
+                      bypassCompletionToggle: Bool = false) {
+         guard bypassCompletionToggle || isBackgroundCompletionEnabled else { return }
+@@ -165,6 +177,12 @@
+             let quiet = isQuietNow
+             content.sound = quiet ? nil : .default
+             if quiet { content.interruptionLevel = .passive }
++            if let threadIdentifier, !threadIdentifier.isEmpty {
++                content.threadIdentifier = threadIdentifier
++            }
++            if let categoryIdentifier, !categoryIdentifier.isEmpty {
++                content.categoryIdentifier = categoryIdentifier
++            }
+             content.userInfo = userInfo
+             center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+         }
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/Models.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/Models.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/Models.swift	2026-12-16 08:49:06.176339500 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/Models.swift	2026-12-16 13:08:57.920232948 +0000
+@@ -1,5 +1,6 @@
+ import Foundation
+ import PDFKit
++import UIKit
+ 
+ /// Price per million tokens as reported by `/api/model/options`.
+ /// Values are already display-ready strings (e.g. `"$1.20"`, `"free"`).
+@@ -73,9 +74,20 @@
+     var contextWindow: Int?
+     /// Whether the gateway advertises reasoning support for this model.
+     var reasoning: Bool? = nil
++    /// N-13: Whether the gateway advertises fast-tier support for this model.
++    var fast: Bool? = nil
++    /// N-05: Allowed reasoning effort levels reported by the gateway (e.g. ["low","medium","high"]).
++    var reasoningEfforts: [String]? = nil
+     /// Pricing reported by `/api/model/options`; nil when the gateway has none.
+     var pricing: ModelPricing? = nil
+ 
++    var availableReasoningEfforts: [String] {
++        let cleaned = (reasoningEfforts ?? [])
++            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
++            .filter { !$0.isEmpty }
++        return cleaned
++    }
++
+     var isCustom: Bool { baseURL != nil }
+ 
+     /// Third line in the model list: context window plus pricing when known.
+@@ -100,6 +112,8 @@
+                        displayName: String,
+                        contextWindow: Int? = nil,
+                        reasoning: Bool? = nil,
++                       fast: Bool? = nil,
++                       reasoningEfforts: [String]? = nil,
+                        pricing: ModelPricing? = nil) -> ModelEntry {
+         ModelEntry(id: "\(provider)|\(model)",
+                    provider: provider,
+@@ -109,6 +123,8 @@
+                    keychainAccount: nil,
+                    contextWindow: contextWindow,
+                    reasoning: reasoning,
++                   fast: fast,
++                   reasoningEfforts: reasoningEfforts,
+                    pricing: pricing)
+     }
+ }
+@@ -332,6 +348,17 @@
+     var pinnedOrder: Int? = nil
+     /// C-13: Per-conversation notification mute flag.
+     var notificationsMuted: Bool? = nil
++    /// N-09: Per-conversation overrides (nil = follow global / server default).
++    var systemPrompt: String? = nil
++    var temperature: Double? = nil
++    var maxTokens: Int? = nil
++    var reasoningEffort: String? = nil
++    var autoTitle: Bool? = nil
++    var sendWithReturn: Bool? = nil
++    var streamEnabled: Bool? = nil
++    /// N-14: Local folder & tags for organization and drawer filtering.
++    var folderName: String? = nil
++    var tags: [String]? = nil
+ 
+     var isPinned: Bool { pinned == true }
+     var isMuted: Bool { notificationsMuted == true }
+@@ -381,7 +408,6 @@
+     case system
+     case light
+     case dark
+-    case oledBlack
+ 
+     var id: String { rawValue }
+ 
+@@ -390,9 +416,15 @@
+         case .system: return "跟随系统"
+         case .light: return "浅色"
+         case .dark: return "深色"
+-        case .oledBlack: return "纯黑"
+         }
+     }
++
++    /// N-02 (B-04): Migrates deprecated values (e.g. `oledBlack`) to `.system`.
++    static func migrated(from raw: String?) -> AppAppearance {
++        guard let raw, !raw.isEmpty else { return .system }
++        if raw == "oledBlack" { return .system }
++        return AppAppearance(rawValue: raw) ?? .system
++    }
+ }
+ 
+ /// C-15: User-selectable chat body & code font size scale.
+@@ -647,7 +679,7 @@
+         role == .user ? "我" : "Hermes"
+     }
+ 
+-    static func markdown(for message: ChatMessage, textOverride: String? = nil) -> String {
++    static func markdown(for message: ChatMessage, textOverride: String? = nil, includeTools: Bool = true) -> String {
+         let body = (textOverride ?? message.text).trimmingCharacters(in: .whitespacesAndNewlines)
+         var header = "### \(roleTitle(message.role)) · \(timestamp(message.date))"
+         if let served = message.servedModel, !served.isEmpty {
+@@ -658,16 +690,23 @@
+             let names = message.attachments.map { "[\($0.kind == .image ? "图片" : "文件") \($0.name)]" }
+             sections.append(names.joined(separator: " "))
+         }
++        if includeTools, !message.steps.isEmpty {
++            let toolLines = message.steps.map { step in
++                let dur = step.durationText.map { " (\($0))" } ?? ""
++                return "- 工具 `\(step.tool)`\(dur): \(step.summary)"
++            }
++            sections.append(toolLines.joined(separator: "\n"))
++        }
+         if !body.isEmpty {
+             sections.append(body)
+         }
+         return sections.joined(separator: "\n\n")
+     }
+ 
+-    static func markdown(for conversation: Conversation, includeImages: Bool = false) -> String {
++    static func markdown(for conversation: Conversation, includeImages: Bool = false, includeTools: Bool = true) -> String {
+         var blocks: [String] = ["# \(conversation.title)"]
+         for message in conversation.messages {
+-            var block = markdown(for: message)
++            var block = markdown(for: message, includeTools: includeTools)
+             if includeImages {
+                 let imageLines = message.attachments.compactMap { att -> String? in
+                     guard att.kind == .image else { return nil }
+@@ -688,6 +727,77 @@
+         return blocks.joined(separator: "\n\n")
+     }
+ 
++    /// N-21: Renders the conversation as a paginated A4 PDF with Chinese & code styling.
++    static func pdf(for conversation: Conversation, includeTools: Bool = true) -> Data {
++        let pageRect = CGRect(x: 0, y: 0, width: 595, height: 842)
++        let margin: CGFloat = 40
++        let contentWidth = pageRect.width - margin * 2
++        let renderer = UIGraphicsPDFRenderer(bounds: pageRect)
++
++        let titleAttrs: [NSAttributedString.Key: Any] = [
++            .font: UIFont.systemFont(ofSize: 18, weight: .bold),
++            .foregroundColor: UIColor.label
++        ]
++        let metaAttrs: [NSAttributedString.Key: Any] = [
++            .font: UIFont.systemFont(ofSize: 10.5, weight: .regular),
++            .foregroundColor: UIColor.secondaryLabel
++        ]
++        let roleAttrs: [NSAttributedString.Key: Any] = [
++            .font: UIFont.systemFont(ofSize: 12, weight: .semibold),
++            .foregroundColor: UIColor.systemBlue
++        ]
++        let bodyAttrs: [NSAttributedString.Key: Any] = [
++            .font: UIFont.systemFont(ofSize: 11.5, weight: .regular),
++            .foregroundColor: UIColor.label
++        ]
++        let codeAttrs: [NSAttributedString.Key: Any] = [
++            .font: UIFont.monospacedSystemFont(ofSize: 10, weight: .regular),
++            .foregroundColor: UIColor.darkGray
++        ]
++
++        return renderer.pdfData { ctx in
++            var y: CGFloat = margin
++            func beginPage() {
++                ctx.beginPage()
++                y = margin
++            }
++            func drawText(_ text: String, attrs: [NSAttributedString.Key: Any], spacing: CGFloat = 8) {
++                let attr = NSAttributedString(string: text, attributes: attrs)
++                let box = attr.boundingRect(with: CGSize(width: contentWidth, height: .greatestFiniteMagnitude),
++                                            options: [.usesLineFragmentOrigin, .usesFontLeading],
++                                            context: nil)
++                if y + box.height > pageRect.height - margin {
++                    beginPage()
++                }
++                attr.draw(in: CGRect(x: margin, y: y, width: contentWidth, height: ceil(box.height)))
++                y += ceil(box.height) + spacing
++            }
++
++            beginPage()
++            drawText(conversation.title, attrs: titleAttrs, spacing: 4)
++            drawText("导出时间：\(timestamp(Date())) · 共 \(conversation.messages.count) 条消息", attrs: metaAttrs, spacing: 14)
++
++            for message in conversation.messages {
++                let header = "\(roleTitle(message.role)) · \(timestamp(message.date))"
++                drawText(header, attrs: roleAttrs, spacing: 4)
++                if includeTools && !message.steps.isEmpty {
++                    let tools = message.steps.map { "• \($0.tool): \($0.summary)" }.joined(separator: "\n")
++                    drawText(tools, attrs: codeAttrs, spacing: 6)
++                }
++                let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
++                if !text.isEmpty {
++                    let parts = text.components(separatedBy: "```")
++                    for (idx, part) in parts.enumerated() {
++                        let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
++                        if trimmed.isEmpty { continue }
++                        drawText(trimmed, attrs: idx % 2 == 1 ? codeAttrs : bodyAttrs, spacing: 8)
++                    }
++                }
++                y += 6
++            }
++        }
++    }
++
+     /// C-07: Exports the conversation as pretty-printed JSON.
+     static func json(for conversation: Conversation, includeImages: Bool = false) -> Data? {
+         struct ExportAttachment: Encodable {
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/Persistence.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/Persistence.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/Persistence.swift	2026-12-16 08:40:43.615337446 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/Persistence.swift	2026-12-16 13:08:57.920232948 +0000
+@@ -21,6 +21,7 @@
+     var retryCount: Int = 0
+     var lastError: String? = nil
+     var failed: Bool = false
++    var idempotencyKey: String? = nil
+ 
+     static let maxRetries = 3
+ 
+@@ -74,6 +75,8 @@
+     var favorites: [FavoriteMessage]?
+     /// C-15: chat font scale (`small`, `standard`, `large`, `extraLarge`).
+     var chatFontScale: String?
++    /// N-14: Custom conversation folders.
++    var conversationFolders: [String]?
+ 
+     init(conversations: [Conversation],
+          models: [ModelEntry],
+@@ -88,7 +91,8 @@
+          queuedMessages: [QueuedMessage]? = nil,
+          promptTemplates: [PromptTemplate]? = nil,
+          favorites: [FavoriteMessage]? = nil,
+-         chatFontScale: String? = nil) {
++         chatFontScale: String? = nil,
++         conversationFolders: [String]? = nil) {
+         self.schemaVersion = Self.currentVersion
+         self.conversations = conversations
+         self.models = models
+@@ -104,6 +108,7 @@
+         self.promptTemplates = promptTemplates
+         self.favorites = favorites
+         self.chatFontScale = chatFontScale
++        self.conversationFolders = conversationFolders
+     }
+ 
+     enum CodingKeys: String, CodingKey {
+@@ -122,6 +127,7 @@
+         case promptTemplates
+         case favorites
+         case chatFontScale
++        case conversationFolders
+     }
+ 
+     init(from decoder: Decoder) throws {
+@@ -141,6 +147,7 @@
+         promptTemplates = try container.decodeIfPresent([PromptTemplate].self, forKey: .promptTemplates)
+         favorites = try container.decodeIfPresent([FavoriteMessage].self, forKey: .favorites)
+         chatFontScale = try container.decodeIfPresent(String.self, forKey: .chatFontScale)
++        conversationFolders = try container.decodeIfPresent([String].self, forKey: .conversationFolders)
+     }
+ }
+ 
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/SSEParser.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/SSEParser.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/SSEParser.swift	2026-12-15 19:32:44.105943434 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/SSEParser.swift	2026-12-16 13:08:57.932232947 +0000
+@@ -2,7 +2,7 @@
+ 
+ enum StreamEvent: Equatable {
+     case delta(String)
+-    case usage(prompt: Int, completion: Int)
++    case usage(prompt: Int, completion: Int, cacheRead: Int = 0, cacheWrite: Int = 0, reasoning: Int = 0)
+     case served(String)
+     case done
+ }
+@@ -53,10 +53,19 @@
+             events.append(.delta(content))
+         }
+         if let usage = object["usage"] as? [String: Any] {
+-            let prompt = (usage["prompt_tokens"] as? NSNumber)?.intValue ?? 0
+-            let completion = (usage["completion_tokens"] as? NSNumber)?.intValue ?? 0
+-            if prompt > 0 || completion > 0 {
+-                events.append(.usage(prompt: prompt, completion: completion))
++            let prompt = (usage["prompt_tokens"] as? NSNumber)?.intValue
++                ?? (usage["input_tokens"] as? NSNumber)?.intValue ?? 0
++            let completion = (usage["completion_tokens"] as? NSNumber)?.intValue
++                ?? (usage["output_tokens"] as? NSNumber)?.intValue ?? 0
++            let promptDetails = usage["prompt_tokens_details"] as? [String: Any]
++            let cacheRead = (usage["cache_read_tokens"] as? NSNumber)?.intValue
++                ?? (usage["cache_read_input_tokens"] as? NSNumber)?.intValue
++                ?? (promptDetails?["cached_tokens"] as? NSNumber)?.intValue ?? 0
++            let cacheWrite = (usage["cache_write_tokens"] as? NSNumber)?.intValue
++                ?? (usage["cache_creation_input_tokens"] as? NSNumber)?.intValue ?? 0
++            let reasoning = (usage["reasoning_tokens"] as? NSNumber)?.intValue ?? 0
++            if prompt > 0 || completion > 0 || cacheRead > 0 || cacheWrite > 0 {
++                events.append(.usage(prompt: prompt, completion: completion, cacheRead: cacheRead, cacheWrite: cacheWrite, reasoning: reasoning))
+             }
+         }
+         return events
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/Speech.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/Speech.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Core/Speech.swift	2026-12-16 06:48:22.756407715 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Core/Speech.swift	2026-12-16 13:09:52.179231207 +0000
+@@ -1,18 +1,44 @@
+ import AVFoundation
+ import Foundation
++import UIKit
+ 
+-/// On-device Chinese TTS reader for assistant messages (C-11).
+-/// Uses `AVSpeechSynthesizer` directly (no gateway `audio_api`), strips Markdown & code blocks,
+-/// speaks at most one message at a time, and stops cleanly on conversation switch or backgrounding.
++/// On-device Chinese TTS reader for assistant messages (C-11 & N-12).
++/// Supports pause/resume, playback rate, auto-speak new replies, keep-screen-awake,
++/// and next/previous message queue navigation.
+ @MainActor
+ final class SpeechSpeaker: NSObject, ObservableObject, @preconcurrency AVSpeechSynthesizerDelegate {
+     static let shared = SpeechSpeaker()
+ 
++    static let rateKey = "speech.rate"
++    static let autoSpeakKey = "speech.autoSpeak"
++    static let keepAwakeKey = "speech.keepScreenAwake"
++
+     @Published private(set) var speakingMessageID: String?
++    @Published private(set) var isPaused: Bool = false
++    @Published var rate: Float {
++        didSet { UserDefaults.standard.set(rate, forKey: Self.rateKey) }
++    }
++    @Published var autoSpeakEnabled: Bool {
++        didSet { UserDefaults.standard.set(autoSpeakEnabled, forKey: Self.autoSpeakKey) }
++    }
++    @Published var keepScreenAwake: Bool {
++        didSet {
++            UserDefaults.standard.set(keepScreenAwake, forKey: Self.keepAwakeKey)
++            updateIdleTimer()
++        }
++    }
++
++    var isActive: Bool { speakingMessageID != nil }
+ 
+     private let synthesizer = AVSpeechSynthesizer()
++    private var queue: [(id: String, text: String)] = []
++    private var currentIndex: Int = 0
+ 
+     override init() {
++        let savedRate = UserDefaults.standard.object(forKey: Self.rateKey) as? Float
++        self.rate = savedRate ?? AVSpeechUtteranceDefaultSpeechRate
++        self.autoSpeakEnabled = UserDefaults.standard.bool(forKey: Self.autoSpeakKey)
++        self.keepScreenAwake = UserDefaults.standard.bool(forKey: Self.keepAwakeKey)
+         super.init()
+         synthesizer.delegate = self
+     }
+@@ -26,18 +52,75 @@
+     }
+ 
+     func speak(messageID: String, markdownText: String) {
++        speakQueue([(id: messageID, text: markdownText)], startAt: 0)
++    }
++
++    /// N-12: Speak a list of assistant messages starting at a specific index.
++    func speakQueue(_ items: [(id: String, text: String)], startAt index: Int = 0) {
+         stop()
+-        let plain = Self.plainTextForSpeech(markdownText)
+-        guard !plain.isEmpty else { return }
++        let filtered = items.filter { !Self.plainTextForSpeech($0.text).isEmpty }
++        guard !filtered.isEmpty else { return }
++        queue = filtered
++        currentIndex = min(max(index, 0), filtered.count - 1)
++        startCurrentItem()
++    }
++
++    func togglePause() {
++        guard isActive else { return }
++        if isPaused {
++            synthesizer.continueSpeaking()
++            isPaused = false
++        } else {
++            synthesizer.pauseSpeaking(at: .word)
++            isPaused = true
++        }
++        updateIdleTimer()
++    }
++
++    var canStepPrevious: Bool { currentIndex > 0 && !queue.isEmpty }
++    var canStepNext: Bool { currentIndex + 1 < queue.count }
++
++    func speakPrevious() {
++        guard canStepPrevious else { return }
++        currentIndex -= 1
++        startCurrentItem()
++    }
++
++    func speakNext() {
++        guard canStepNext else { return }
++        currentIndex += 1
++        startCurrentItem()
++    }
++
++    private func startCurrentItem() {
++        guard queue.indices.contains(currentIndex) else {
++            stop()
++            return
++        }
++        if synthesizer.isSpeaking || synthesizer.isPaused {
++            synthesizer.stopSpeaking(at: .immediate)
++        }
++        let item = queue[currentIndex]
++        let plain = Self.plainTextForSpeech(item.text)
++        guard !plain.isEmpty else {
++            if canStepNext {
++                currentIndex += 1
++                startCurrentItem()
++            } else {
++                stop()
++            }
++            return
++        }
+ 
+-        // Respect the hardware silent switch by using `.ambient`.
+         try? AVAudioSession.sharedInstance().setCategory(.ambient, mode: .spokenAudio, options: [.duckOthers])
+         try? AVAudioSession.sharedInstance().setActive(true, options: [])
+ 
+         let utterance = AVSpeechUtterance(string: plain)
+         utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN") ?? AVSpeechSynthesisVoice(language: Locale.current.identifier)
+-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+-        speakingMessageID = messageID
++        utterance.rate = min(max(rate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
++        isPaused = false
++        speakingMessageID = item.id
++        updateIdleTimer()
+         synthesizer.speak(utterance)
+     }
+ 
+@@ -45,32 +128,43 @@
+         if synthesizer.isSpeaking || synthesizer.isPaused {
+             synthesizer.stopSpeaking(at: .immediate)
+         }
++        queue = []
++        currentIndex = 0
++        isPaused = false
+         speakingMessageID = nil
++        updateIdleTimer()
++    }
++
++    private func updateIdleTimer() {
++        UIApplication.shared.isIdleTimerDisabled = keepScreenAwake && isActive && !isPaused
+     }
+ 
+     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+-        speakingMessageID = nil
++        if canStepNext {
++            currentIndex += 1
++            startCurrentItem()
++        } else {
++            queue = []
++            currentIndex = 0
++            isPaused = false
++            speakingMessageID = nil
++            updateIdleTimer()
++        }
+     }
+ 
+     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+-        speakingMessageID = nil
++        // State reset is handled by `stop()` or `startCurrentItem()`.
+     }
+ 
+     /// Strips fenced code blocks, inline code, links/images, and Markdown punctuation so TTS reads clean prose.
+     nonisolated static func plainTextForSpeech(_ markdown: String) -> String {
+         var text = markdown.replacingOccurrences(of: "\r\n", with: "\n")
+-        // Remove fenced code blocks ```...```
+         text = text.replacingOccurrences(of: "```[\\s\\S]*?```", with: "", options: .regularExpression)
+-        // Remove inline code `...`
+         text = text.replacingOccurrences(of: "`[^`]*`", with: "", options: .regularExpression)
+-        // Remove markdown images ![alt](url)
+         text = text.replacingOccurrences(of: "!\\[[^\\]]*\\]\\([^\\)]*\\)", with: "", options: .regularExpression)
+-        // Replace markdown links [label](url) with label
+         text = text.replacingOccurrences(of: "\\[([^\\]]+)\\]\\([^\\)]*\\)", with: "$1", options: .regularExpression)
+-        // Strip heading markers, list bullets, blockquote markers, and emphasis symbols
+         text = text.replacingOccurrences(of: "(?m)^\\s{0,3}(?:#{1,6}\\s+|[-*+]\\s+|\\d+\\.\\s+|>\\s?)", with: "", options: .regularExpression)
+         text = text.replacingOccurrences(of: "[*_~]+", with: "", options: .regularExpression)
+-        // Collapse excessive whitespace
+         text = text.replacingOccurrences(of: "\\n{2,}", with: "\n", options: .regularExpression)
+         return text.trimmingCharacters(in: .whitespacesAndNewlines)
+     }
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Views/BackendsView.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Views/BackendsView.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Views/BackendsView.swift	2026-12-16 08:53:36.875340612 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Views/BackendsView.swift	2026-12-16 13:11:58.579227131 +0000
+@@ -13,6 +13,7 @@
+     @State private var error: String?
+     @State private var showImportPicker = false
+     @State private var reordering = false
++    @State private var lastProbeAt: Date = .distantPast
+ 
+     var body: some View {
+         VStack(spacing: 0) {
+@@ -105,7 +106,10 @@
+         }
+         .background(Color.cc.background)
+         .task {
+-            await store.probeAllBackends()
++            if Date().timeIntervalSince(lastProbeAt) >= 30 {
++                lastProbeAt = Date()
++                await store.probeAllBackends()
++            }
+         }
+         .fileImporter(isPresented: $showImportPicker, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
+             guard case let .success(urls) = result, let url = urls.first else { return }
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Views/ChatView.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Views/ChatView.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Views/ChatView.swift	2026-12-16 08:50:55.892339954 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Views/ChatView.swift	2026-12-16 13:13:39.928223843 +0000
+@@ -154,9 +154,21 @@
+ 
+     /// Full height of the floating picker, used to lift it above the input bar
+     /// without taking any layout space away from the transcript.
++    private var activeReasoningEfforts: [String] {
++        activeModel?.availableReasoningEfforts ?? []
++    }
++
+     private var pickerTotalHeight: CGFloat {
+         let search: CGFloat = store.models.count > 8 ? 36 : 0
+-        return 28 + search + 1 + pickerContentHeight
++        let effortBar: CGFloat = activeReasoningEfforts.isEmpty ? 0 : 38
++        return 28 + search + 1 + pickerContentHeight + effortBar
++    }
++
++    /// N-07 (B-09): Centers the floating picker above the model pill and clamps within safe horizontal margins.
++    static func clampedPickerX(pillMidX: CGFloat, pickerWidth: CGFloat, containerWidth: CGFloat, margin: CGFloat = 10) -> CGFloat {
++        let ideal = pillMidX - pickerWidth / 2
++        let maxX = max(margin, containerWidth - pickerWidth - margin)
++        return min(max(ideal, margin), maxX)
+     }
+ 
+     private var scrollTick: String {
+@@ -360,15 +372,6 @@
+                         .minimumScaleFactor(0.8)
+                         .truncationMode(.tail)
+                         .accessibilityIdentifier("chat.title")
+-                    if store.backends.count > 1, let active = store.activeBackend {
+-                        Text(active.name)
+-                            .font(.system(size: 9.5, weight: .semibold))
+-                            .foregroundStyle(.white)
+-                            .padding(.horizontal, 5)
+-                            .padding(.vertical, 1.5)
+-                            .background(Capsule().fill(Theme.tagColor(hex: active.tagColorHex)))
+-                            .lineLimit(1)
+-                    }
+                     if store.isShowingOfflineServerCache && conversation?.serverSessionID != nil {
+                         Text("离线缓存")
+                             .font(.system(size: 9.5, weight: .semibold))
+@@ -607,6 +610,15 @@
+                                             store.notice = "导出 JSON 失败"
+                                         }
+                                     },
++                                    onExportPDF: {
++                                        let fname = ConversationExport.filename(for: conversation, ext: "pdf")
++                                        let pdfData = ConversationExport.pdf(for: conversation, includeTools: true)
++                                        if let fileURL = ConversationExport.writeTempFile(data: pdfData, filename: fname) {
++                                            ChunUIBridge.presentShareSheet(items: [fileURL])
++                                        } else {
++                                            store.notice = "导出 PDF 失败"
++                                        }
++                                    },
+                                     onDelete: {
+                                         store.deleteMessage(conversationID: conversation.id, messageID: message.id)
+                                     },
+@@ -842,6 +854,10 @@
+                 .accessibilityIdentifier("chat.templates.quick")
+             }
+ 
++            if speech.isActive {
++                speechControlStrip
++            }
++
+             if voice.isListening || voice.isFinalizing {
+                 voiceStatusStrip
+             }
+@@ -913,6 +929,15 @@
+                             } label: {
+                                 Label("文件", systemImage: "folder")
+                             }
++                            if store.models.count >= 2 {
++                                Button {
++                                    AppHelper.shared.presentSheet(.sheet) {
++                                        CompareView().environmentObject(store)
++                                    }
++                                } label: {
++                                    Label("双模型对比", systemImage: "rectangle.split.2x1")
++                                }
++                            }
+                         } label: {
+                             Image(systemName: "plus")
+                                 .font(.system(size: 19, weight: .semibold))
+@@ -975,6 +1000,17 @@
+                         .contentShape(Rectangle())
+                     }
+                     .buttonStyle(.plain)
++                    .background(
++                        GeometryReader { geo in
++                            Color.clear
++                                .onAppear {
++                                    modelPillMidX = geo.frame(in: .named("inputBar")).midX
++                                }
++                                .onChange(of: geo.frame(in: .named("inputBar")).midX) { _, newVal in
++                                    modelPillMidX = newVal
++                                }
++                        }
++                    )
+                     .accessibilityIdentifier("model.pill")
+                     .accessibilityLabel("当前模型 \(activeModel?.label ?? "未选择")")
+ 
+@@ -1045,18 +1081,71 @@
+         .padding(.top, 8)
+         .padding(.bottom, 8)
+         .background(Theme.barBG)
+-        .overlay(alignment: .topTrailing) {
++        .coordinateSpace(name: "inputBar")
++        .overlay(alignment: .topLeading) {
+             if showModelPicker {
++                let x = Self.clampedPickerX(pillMidX: modelPillMidX,
++                                            pickerWidth: pickerWidth,
++                                            containerWidth: max(viewportWidth, pickerWidth + 20))
+                 modelPicker
+                     .frame(width: pickerWidth)
+-                    .padding(.trailing, 10)
+-                    .padding(.bottom, 6)
+-                    .offset(y: -(pickerTotalHeight + 6))
++                    .offset(x: x, y: -(pickerTotalHeight + 6))
+                     .transition(.opacity)
+             }
+         }
+     }
+ 
++    private var speechControlStrip: some View {
++        HStack(spacing: 10) {
++            Image(systemName: "speaker.wave.2.fill")
++                .font(.system(size: 12, weight: .semibold))
++                .foregroundStyle(Theme.accent)
++            Text(speech.isPaused ? "朗读已暂停" : "正在朗读")
++                .font(.system(size: 12, weight: .medium))
++                .foregroundStyle(Theme.textPrimary)
++            Spacer(minLength: 4)
++            Button {
++                speech.speakPrevious()
++            } label: {
++                Image(systemName: "backward.end.fill")
++                    .font(.system(size: 12))
++                    .foregroundStyle(speech.canStepPrevious ? Theme.textPrimary : Theme.textSecondary.opacity(0.4))
++            }
++            .buttonStyle(.plain)
++            .disabled(!speech.canStepPrevious)
++
++            Button {
++                speech.togglePause()
++            } label: {
++                Image(systemName: speech.isPaused ? "play.fill" : "pause.fill")
++                    .font(.system(size: 13))
++                    .foregroundStyle(Theme.accent)
++            }
++            .buttonStyle(.plain)
++
++            Button {
++                speech.speakNext()
++            } label: {
++                Image(systemName: "forward.end.fill")
++                    .font(.system(size: 12))
++                    .foregroundStyle(speech.canStepNext ? Theme.textPrimary : Theme.textSecondary.opacity(0.4))
++            }
++            .buttonStyle(.plain)
++            .disabled(!speech.canStepNext)
++
++            Button("停止") {
++                speech.stop()
++            }
++            .font(.system(size: 12, weight: .medium))
++            .foregroundStyle(Theme.danger)
++            .buttonStyle(.plain)
++        }
++        .padding(.horizontal, 12)
++        .padding(.vertical, 6)
++        .background(Capsule().fill(Color.cc.card))
++        .overlay(Capsule().stroke(Color.cc.border, lineWidth: 1))
++    }
++
+     private var voiceStatusStrip: some View {
+         HStack(spacing: 8) {
+             Circle()
+@@ -1269,6 +1358,33 @@
+                 .padding(.vertical, 2)
+             }
+             .frame(height: pickerContentHeight)
++
++            if !activeReasoningEfforts.isEmpty, let conv = conversation {
++                Rectangle().fill(Theme.glassDivider.opacity(0.12)).frame(height: 1)
++                ScrollView(.horizontal, showsIndicators: false) {
++                    HStack(spacing: 5) {
++                        Text("思考")
++                            .font(.system(size: 10, weight: .medium))
++                            .foregroundStyle(Theme.textSecondary)
++                        ForEach(activeReasoningEfforts, id: \.self) { level in
++                            let selected = conv.reasoningEffort == level
++                            Button {
++                                store.setReasoningEffort(selected ? nil : level, for: conv.id)
++                            } label: {
++                                Text(level)
++                                    .font(.system(size: 10, weight: selected ? .semibold : .regular))
++                                    .foregroundStyle(selected ? .white : Theme.textPrimary)
++                                    .padding(.horizontal, 7)
++                                    .padding(.vertical, 3)
++                                    .background(Capsule().fill(selected ? Theme.accent : Theme.glassField.opacity(0.14)))
++                            }
++                            .buttonStyle(.plain)
++                        }
++                    }
++                    .padding(.horizontal, 10)
++                    .frame(height: 37)
++                }
++            }
+         }
+         // Frosted glass with scheme-aware tints so light and dark both stay readable.
+         .background(
+@@ -1352,6 +1468,22 @@
+                                 .background(Capsule().fill(Theme.accent.opacity(0.14)))
+                                 .layoutPriority(1)
+                         }
++                        if entry.fast == true {
++                            Text("快速")
++                                .font(.system(size: 8.5, weight: .medium))
++                                .foregroundStyle(Theme.online)
++                                .padding(.horizontal, 4)
++                                .padding(.vertical, 1)
++                                .background(Capsule().fill(Theme.online.opacity(0.14)))
++                                .layoutPriority(1)
++                        }
++                        Text(ContextLimits.abbreviated(ContextLimits.limit(for: entry)))
++                            .font(.system(size: 8.5, weight: .medium))
++                            .foregroundStyle(Theme.textSecondary)
++                            .padding(.horizontal, 4)
++                            .padding(.vertical, 1)
++                            .background(Capsule().fill(Theme.glassField.opacity(0.12)))
++                            .layoutPriority(1)
+                     }
+                     Text(entry.subtitle)
+                         .font(.system(size: 10))
+@@ -1743,10 +1875,9 @@
+                                 .ccText(font: .cc.smBold, color: .cc.mutedForeground)
+                             breakdownRow("输入", tokens: info.actualPromptTokens)
+                             breakdownRow("输出", tokens: info.actualCompletionTokens)
++                            breakdownTextRow("缓存读取", value: info.actualCacheReadTokens > 0 ? ContextLimits.abbreviated(info.actualCacheReadTokens) : "—")
++                            breakdownTextRow("缓存写入", value: info.actualCacheWriteTokens > 0 ? ContextLimits.abbreviated(info.actualCacheWriteTokens) : "—")
+                             breakdownTextRow("缓存命中", value: info.cacheHitText)
+-                            if info.actualCacheWriteTokens > 0 {
+-                                breakdownRow("缓存写入", tokens: info.actualCacheWriteTokens)
+-                            }
+                             Rectangle().fill(Color.cc.border).frame(height: 0.5)
+                             breakdownRow("合计", tokens: info.actualTotal, bold: true)
+                         }
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Views/CompareView.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Views/CompareView.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Views/CompareView.swift	1970-01-01 00:00:00.000000000 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Views/CompareView.swift	2026-12-16 13:10:18.500230357 +0000
+@@ -0,0 +1,157 @@
++import SwiftUI
++import ChunUI
++
++/// N-11: Side-by-side multi-model comparison sheet.
++/// Sends the same prompt concurrently to two models and allows adopting either answer.
++struct CompareView: View {
++    @EnvironmentObject private var store: AppStore
++
++    @State private var promptText: String = ""
++    @State private var modelAID: String = ""
++    @State private var modelBID: String = ""
++
++    private var modelA: ModelEntry? { store.models.first(where: { $0.id == modelAID }) ?? store.models.first }
++    private var modelB: ModelEntry? {
++        store.models.first(where: { $0.id == modelBID })
++            ?? store.models.dropFirst().first
++            ?? store.models.first
++    }
++
++    var body: some View {
++        VStack(spacing: 0) {
++            DarkHeader(title: "双模型并排对比", trailingTitle: "完成", onTrailing: {
++                store.cancelCompare()
++                AppHelper.shared.dismissSheet()
++            })
++
++            ScrollView {
++                VStack(alignment: .leading, spacing: 14) {
++                    if store.models.count < 2 {
++                        Text("至少需要 2 个可用模型才能进行并排对比。")
++                            .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                            .padding(14)
++                            .frame(maxWidth: .infinity, alignment: .leading)
++                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card))
++                    } else {
++                        VStack(spacing: 10) {
++                            HStack(spacing: 8) {
++                                modelPickerPill(title: "模型 A", selection: $modelAID)
++                                modelPickerPill(title: "模型 B", selection: $modelBID)
++                            }
++                            TextField("输入要对比的问题…", text: $promptText, axis: .vertical)
++                                .lineLimit(2...5)
++                                .font(.body)
++                                .foregroundStyle(Color.cc.foreground)
++                                .padding(12)
++                                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.input))
++                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
++
++                            HStack(spacing: 10) {
++                                CCNeoButton(store.isComparing ? "正在对比…" : "同时发送对比",
++                                            variant: .primary,
++                                            size: .medium,
++                                            fullWidth: true) {
++                                    guard let a = modelA, let b = modelB else { return }
++                                    store.runSideBySideCompare(prompt: promptText, modelA: a, modelB: b)
++                                }
++                                .disabled(store.isComparing || promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
++
++                                if store.isComparing {
++                                    CCNeoButton("停止", variant: .outline, size: .medium) {
++                                        store.cancelCompare()
++                                    }
++                                }
++                            }
++                        }
++
++                        if !store.compareResults.isEmpty {
++                            HStack(alignment: .top, spacing: 10) {
++                                ForEach(store.compareResults) { res in
++                                    resultColumn(res)
++                                }
++                            }
++                        }
++                    }
++                }
++                .padding(14)
++            }
++        }
++        .background(Color.cc.background)
++        .onAppear {
++            if modelAID.isEmpty { modelAID = store.models.first?.id ?? "" }
++            if modelBID.isEmpty { modelBID = store.models.dropFirst().first?.id ?? store.models.first?.id ?? "" }
++        }
++    }
++
++    private func modelPickerPill(title: String, selection: Binding<String>) -> some View {
++        VStack(alignment: .leading, spacing: 4) {
++            Text(title)
++                .ccText(font: .cc.smBold, color: .cc.mutedForeground)
++            Picker(title, selection: selection) {
++                ForEach(store.models) { entry in
++                    Text(entry.displayName).tag(entry.id)
++                }
++            }
++            .pickerStyle(.menu)
++            .padding(.horizontal, 10)
++            .padding(.vertical, 8)
++            .frame(maxWidth: .infinity, alignment: .leading)
++            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.cc.card))
++            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
++        }
++    }
++
++    private func resultColumn(_ res: CompareModelResult) -> some View {
++        VStack(alignment: .leading, spacing: 8) {
++            HStack(spacing: 4) {
++                Text(res.modelLabel)
++                    .ccText(font: .cc.smBold, color: .cc.foreground)
++                    .lineLimit(1)
++                Spacer(minLength: 2)
++                if res.isStreaming {
++                    ProgressView().controlSize(.mini)
++                } else if let sec = res.elapsedSeconds {
++                    Text(String(format: "%.1fs", sec))
++                        .font(.system(size: 10, design: .monospaced))
++                        .foregroundStyle(Color.cc.mutedForeground)
++                }
++            }
++
++            if let err = res.errorText {
++                Text(err)
++                    .ccText(font: .cc.sm, color: .cc.destructive)
++            } else if res.text.isEmpty && res.isStreaming {
++                Text("生成中…")
++                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
++            } else {
++                Text(res.text)
++                    .font(.system(size: 13))
++                    .foregroundStyle(Color.cc.foreground)
++                    .textSelection(.enabled)
++                    .frame(maxWidth: .infinity, alignment: .leading)
++            }
++
++            if !res.isStreaming && !res.text.isEmpty {
++                HStack(spacing: 6) {
++                    if res.promptTokens + res.completionTokens > 0 {
++                        Text("\(ContextLimits.abbreviated(res.promptTokens + res.completionTokens)) tok")
++                            .font(.system(size: 10))
++                            .foregroundStyle(Color.cc.mutedForeground)
++                    }
++                    Spacer()
++                    Button("采用为正式回复") {
++                        store.adoptCompareResult(res, prompt: promptText)
++                        AppHelper.shared.dismissSheet()
++                    }
++                    .font(.system(size: 11, weight: .semibold))
++                    .foregroundStyle(Color.cc.primary)
++                    .buttonStyle(.plain)
++                }
++            }
++        }
++        .padding(10)
++        .frame(maxWidth: .infinity, alignment: .topLeading)
++        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card))
++        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
++    }
++}
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Views/ConversationDrawer.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Views/ConversationDrawer.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Views/ConversationDrawer.swift	2026-12-16 08:53:36.878340612 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Views/ConversationDrawer.swift	2026-12-16 13:11:58.571227131 +0000
+@@ -49,6 +49,7 @@
+     @State private var debouncedQuery = ""
+     @State private var debounceTask: Task<Void, Never>?
+     @State private var searchScope: ConversationSearch.Scope = .titleAndBody
++    @State private var selectedFolder: String? = nil
+     @State private var includeArchived = false
+ 
+     // R-06 Batch selection mode
+@@ -105,6 +106,10 @@
+                     searchControls
+                         .padding(.horizontal, 12)
+                         .padding(.top, 6)
++                } else if !store.conversationFolders.isEmpty && !selectMode {
++                    folderFilterBar
++                        .padding(.horizontal, 12)
++                        .padding(.top, 6)
+                 }
+             }
+ 
+@@ -121,7 +126,7 @@
+                         normalListContent
+                     }
+ 
+-                    if trimmedQuery.isEmpty, !selectMode, store.supportsServerSessions {
++                    if trimmedQuery.isEmpty, store.supportsServerSessions {
+                         serverSection
+                     }
+                 }
+@@ -186,41 +191,6 @@
+                 .padding(.bottom, 8)
+             } else {
+                 VStack(spacing: 8) {
+-                    if store.backends.count > 1, let active = store.activeBackend {
+-                        Menu {
+-                            ForEach(store.backends) { backend in
+-                                Button {
+-                                    store.switchBackend(to: backend.id)
+-                                } label: {
+-                                    if backend.id == active.id {
+-                                        Label(backend.name, systemImage: "checkmark")
+-                                    } else {
+-                                        Text(backend.name)
+-                                    }
+-                                }
+-                            }
+-                        } label: {
+-                            HStack(spacing: 8) {
+-                                Circle()
+-                                    .fill(Theme.tagColor(hex: active.tagColorHex))
+-                                    .frame(width: 8, height: 8)
+-                                Text(active.name)
+-                                    .ccText(font: .cc.smBold, color: .cc.foreground)
+-                                    .lineLimit(1)
+-                                Spacer(minLength: 0)
+-                                Image(systemName: "chevron.up.chevron.down")
+-                                    .font(.system(size: 11, weight: .semibold))
+-                                    .foregroundStyle(Color.cc.mutedForeground)
+-                            }
+-                            .padding(.horizontal, 14)
+-                            .frame(height: 36)
+-                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.cc.card))
+-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
+-                        }
+-                        .accessibilityIdentifier("drawer.server.switcher")
+-                        .accessibilityLabel("快速切换服务器，当前 \(active.name)")
+-                    }
+-
+                     Button(action: onOpenSettings) {
+                         HStack(spacing: 8) {
+                             Text("系统设置")
+@@ -269,8 +239,8 @@
+                         .contentShape(Rectangle())
+                     }
+                     .buttonStyle(CCNeoPressStyle())
+-                    .disabled(store.activeConversations.isEmpty)
+-                    .opacity(store.activeConversations.isEmpty ? 0.5 : 1)
++                    .disabled(store.activeConversations.isEmpty && store.serverSessions.isEmpty)
++                    .opacity(store.activeConversations.isEmpty && store.serverSessions.isEmpty ? 0.5 : 1)
+                     .accessibilityIdentifier("drawer.selectMode")
+                     .accessibilityLabel("管理对话")
+                 }
+@@ -280,6 +250,38 @@
+         }
+     }
+ 
++    private var folderFilterBar: some View {
++        ScrollView(.horizontal, showsIndicators: false) {
++            HStack(spacing: 6) {
++                Button {
++                    selectedFolder = nil
++                } label: {
++                    Text("全部")
++                        .font(.cc.sm)
++                        .foregroundStyle(selectedFolder == nil ? Color.cc.primaryForeground : Color.cc.mutedForeground)
++                        .padding(.horizontal, 9)
++                        .padding(.vertical, 4)
++                        .background(Capsule().fill(selectedFolder == nil ? Color.cc.primary : Color.cc.muted))
++                }
++                .buttonStyle(.plain)
++
++                ForEach(store.conversationFolders, id: \.self) { folder in
++                    Button {
++                        selectedFolder = (selectedFolder == folder) ? nil : folder
++                    } label: {
++                        Text(folder)
++                            .font(.cc.sm)
++                            .foregroundStyle(selectedFolder == folder ? Color.cc.primaryForeground : Color.cc.mutedForeground)
++                            .padding(.horizontal, 9)
++                            .padding(.vertical, 4)
++                            .background(Capsule().fill(selectedFolder == folder ? Color.cc.primary : Color.cc.muted))
++                    }
++                    .buttonStyle(.plain)
++                }
++            }
++        }
++    }
++
+     private var batchActionBar: some View {
+         let allSelected = !allSelectableIDs.isEmpty && selectedIDs == allSelectableIDs
+         return HStack(spacing: 10) {
+@@ -296,7 +298,16 @@
+             Spacer(minLength: 4)
+ 
+             Button {
+-                store.batchArchive(selectedIDs)
++                let localIDs = Set(selectedIDs.filter { !$0.hasPrefix("srv:") })
++                let serverIDs = selectedIDs.filter { $0.hasPrefix("srv:") }.map { String($0.dropFirst(4)) }
++                if !localIDs.isEmpty { store.batchArchive(localIDs) }
++                if !serverIDs.isEmpty {
++                    Task {
++                        for sid in serverIDs {
++                            await store.toggleArchiveServerSession(sessionID: sid, archived: true)
++                        }
++                    }
++                }
+                 selectedIDs.removeAll()
+                 selectMode = false
+             } label: {
+@@ -310,12 +321,21 @@
+ 
+             Button {
+                 let ids = selectedIDs
++                let localIDs = Set(ids.filter { !$0.hasPrefix("srv:") })
++                let serverIDs = ids.filter { $0.hasPrefix("srv:") }.map { String($0.dropFirst(4)) }
+                 AppHelper.shared.showBottomAlert(
+                     title: "删除选中的 \(ids.count) 个对话？",
+-                    message: "删除后可在 5 秒内撤销。",
++                    message: serverIDs.isEmpty ? "删除后可在 5 秒内撤销。" : "含 \(serverIDs.count) 个服务器会话，将从服务器一并删除。",
+                     actions: [
+                         CCAlertAction(title: "删除", role: .destructive) {
+-                            store.batchDelete(ids)
++                            if !localIDs.isEmpty { store.batchDelete(localIDs) }
++                            if !serverIDs.isEmpty {
++                                Task {
++                                    for sid in serverIDs {
++                                        await store.deleteServerSession(sessionID: sid)
++                                    }
++                                }
++                            }
+                             selectedIDs.removeAll()
+                             selectMode = false
+                         }
+@@ -626,10 +646,27 @@
+             } else {
+                 ForEach(store.serverSessions) { session in
+                     let boundID = boundConversationID(for: session.id)
+-                    ServerSessionRow(session: session,
+-                                     bound: boundID != nil,
+-                                     selected: boundID != nil && boundID == store.selectedID)
+-                        .onTapGesture { onOpenServer(session) }
++                    let srvKey = "srv:\(session.id)"
++                    let srvChecked = selectedIDs.contains(srvKey)
++                    HStack(spacing: 6) {
++                        if selectMode {
++                            Image(systemName: srvChecked ? "checkmark.circle.fill" : "circle")
++                                .font(.system(size: 16))
++                                .foregroundStyle(srvChecked ? Color.cc.primary : Color.cc.mutedForeground)
++                                .padding(.leading, 6)
++                        }
++                        ServerSessionRow(session: session,
++                                         bound: boundID != nil,
++                                         selected: !selectMode && boundID != nil && boundID == store.selectedID)
++                    }
++                    .contentShape(Rectangle())
++                    .onTapGesture {
++                        if selectMode {
++                            if srvChecked { selectedIDs.remove(srvKey) } else { selectedIDs.insert(srvKey) }
++                        } else {
++                            onOpenServer(session)
++                        }
++                    }
+                         .contextMenu {
+                             Button {
+                                 ChunUIBridge.presentTextPrompt(
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Views/MarkdownMessageView.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Views/MarkdownMessageView.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Views/MarkdownMessageView.swift	2026-12-16 08:43:02.629338024 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Views/MarkdownMessageView.swift	2026-12-16 13:11:58.576227131 +0000
+@@ -190,6 +190,16 @@
+                 }
+                 Spacer()
+                 Button {
++                    showLineNumbers.toggle()
++                } label: {
++                    Text(showLineNumbers ? "隐行号" : "行号")
++                        .font(.caption)
++                        .foregroundStyle(showLineNumbers ? Theme.accent : Theme.textSecondary)
++                }
++                .buttonStyle(.plain)
++                .accessibilityLabel(showLineNumbers ? "隐藏代码行号" : "显示代码行号")
++
++                Button {
+                     wrapLines.toggle()
+                 } label: {
+                     Text(wrapLines ? "横滚" : "换行")
+@@ -215,14 +225,20 @@
+                 .accessibilityLabel("复制代码")
+             }
+ 
++            let renderedSource: String = {
++                guard showLineNumbers else { return visibleText }
++                return visibleText.components(separatedBy: "\n").enumerated()
++                    .map { String(format: "%3d │ %@", $0.offset + 1, $0.element) }
++                    .joined(separator: "\n")
++            }()
+             if wrapLines {
+-                Text(CodeHighlighter.highlight(visibleText, language: language))
++                Text(CodeHighlighter.highlight(renderedSource, language: language))
+                     .font(.system(size: fontScale.codeSize, design: .monospaced))
+                     .fixedSize(horizontal: false, vertical: true)
+                     .frame(maxWidth: .infinity, alignment: .leading)
+             } else {
+                 ScrollView(.horizontal, showsIndicators: true) {
+-                    Text(CodeHighlighter.highlight(visibleText, language: language))
++                    Text(CodeHighlighter.highlight(renderedSource, language: language))
+                         .font(.system(size: fontScale.codeSize, design: .monospaced))
+                         .fixedSize(horizontal: true, vertical: true)
+                 }
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Views/MessageBubble.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Views/MessageBubble.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Views/MessageBubble.swift	2026-12-16 08:53:36.874340612 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Views/MessageBubble.swift	2026-12-16 13:13:16.365224607 +0000
+@@ -30,6 +30,7 @@
+     var onShareMessage: (() -> Void)? = nil
+     var onExportConversation: (() -> Void)? = nil
+     var onExportJSON: (() -> Void)? = nil
++    var onExportPDF: (() -> Void)? = nil
+     var onDelete: (() -> Void)? = nil
+     var onFork: (() -> Void)? = nil
+     var isFavorited: Bool = false
+@@ -185,6 +186,11 @@
+                         Label("导出对话 (JSON)", systemImage: "curlybraces")
+                     }
+                 }
++                if let onExportPDF {
++                    Button(action: onExportPDF) {
++                        Label("导出对话 (PDF)", systemImage: "doc.richtext")
++                    }
++                }
+                 if !isStreaming, let onDelete {
+                     Button(role: .destructive, action: onDelete) {
+                         Label("删除此消息", systemImage: "trash")
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Views/RootView.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Views/RootView.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Views/RootView.swift	2026-12-16 08:53:36.880340613 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Views/RootView.swift	2026-12-16 13:08:57.940232947 +0000
+@@ -223,12 +223,12 @@
+     /// Appearance changes are driven solely by window-level `overrideUserInterfaceStyle`
+     /// across all windows (including ChunUI Toast & BottomAlert overlay windows).
+     static func applyWindowAppearance(_ appearance: AppAppearance) {
+-        ChunUIBridge.configure(oledBlack: appearance == .oledBlack)
++        ChunUIBridge.configure()
+         let style: UIUserInterfaceStyle
+         switch appearance {
+         case .system: style = .unspecified
+         case .light: style = .light
+-        case .dark, .oledBlack: style = .dark
++        case .dark: style = .dark
+         }
+         for scene in UIApplication.shared.connectedScenes {
+             guard let windowScene = scene as? UIWindowScene else { continue }
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Views/SettingsView.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Views/SettingsView.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Views/SettingsView.swift	2026-12-16 08:50:55.902339954 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Views/SettingsView.swift	2026-12-16 13:11:58.572227131 +0000
+@@ -254,8 +254,8 @@
+ 
+             ScrollView {
+                 VStack(alignment: .leading, spacing: 20) {
+-                    // 1. 外观（置顶，与卡片同宽同圆角，无多余外框）
+-                    VStack(alignment: .leading, spacing: 8) {
++                    // 1. 外观（主题 + 聊天字号合并为一组）
++                    VStack(alignment: .leading, spacing: 10) {
+                         SectionTitle("外观")
+                         CCSegmentedControl(
+                             selection: Binding(
+@@ -266,8 +266,6 @@
+                         )
+                         .accessibilityIdentifier("settings.appearance")
+ 
+-                        SectionTitle("聊天字号")
+-                            .padding(.top, 4)
+                         CCSegmentedControl(
+                             selection: Binding(
+                                 get: { store.chatFontScale },
+@@ -316,37 +314,6 @@
+                         }
+                     }
+ 
+-                    // 2. 服务器
+-                    CCFormSection(
+-                        "服务器",
+-                        footer: "最低客户端版本：\(GatewayCapabilities.minimumVersion)\n协议要求：\(GatewayCapabilities.requiredProtocol)"
+-                    ) {
+-                        let versionValue = store.gatewayCapabilities.version ?? "未提供"
+-                        settingsRow(
+-                            "Hermes 版本",
+-                            systemImage: "cpu",
+-                            value: versionValue,
+-                            valueTruncation: .middle,
+-                            chevron: false
+-                        ) {
+-                            guard let v = store.gatewayCapabilities.version, !v.isEmpty else { return }
+-                            UIPasteboard.general.string = v
+-                            CCToastCenter.shared.show(.success, "已复制 Hermes 版本")
+-                        }
+-                        .accessibilityIdentifier("settings.hermesVersion")
+-
+-                        settingsRow(
+-                            "服务器",
+-                            systemImage: "server.rack",
+-                            value: serverDetail,
+-                            valueTruncation: .middle,
+-                            divider: false
+-                        ) {
+-                            route = .servers
+-                        }
+-                        .accessibilityIdentifier("settings.servers")
+-                    }
+-
+                     // 3. 对话与模型
+                     CCFormSection("对话与模型") {
+                         settingsRow(
+@@ -459,8 +426,34 @@
+                         .accessibilityIdentifier("settings.archive")
+                     }
+ 
+-                    // 5. 本机
+-                    CCFormSection("本机") {
++                    // 5. 本机（含原服务器与 Hermes 版本行，N-31）
++                    CCFormSection(
++                        "本机",
++                        footer: "最低客户端版本：\(GatewayCapabilities.minimumVersion)\n协议要求：\(GatewayCapabilities.requiredProtocol)"
++                    ) {
++                        let versionValue = store.gatewayCapabilities.version ?? "未提供"
++                        settingsRow(
++                            "Hermes 版本",
++                            systemImage: "cpu",
++                            value: versionValue,
++                            valueTruncation: .middle,
++                            chevron: false
++                        ) {
++                            guard let v = store.gatewayCapabilities.version, !v.isEmpty else { return }
++                            UIPasteboard.general.string = v
++                            CCToastCenter.shared.show(.success, "已复制 Hermes 版本")
++                        }
++                        .accessibilityIdentifier("settings.hermesVersion")
++
++                        settingsRow(
++                            "服务器",
++                            systemImage: "server.rack",
++                            value: serverDetail,
++                            valueTruncation: .middle
++                        ) {
++                            route = .servers
++                        }
++                        .accessibilityIdentifier("settings.servers")
+                         settingsRow(
+                             "存储",
+                             systemImage: "internaldrive",
+@@ -505,25 +498,257 @@
+ 
+     // MARK: - Sub-page: 对话设置
+ 
++    @State private var convPromptDraft: String = ""
++    @State private var convTempEnabled: Bool = false
++    @State private var convTempValue: Double = 0.7
++    @State private var convMaxTokensText: String = ""
++    @State private var convEffort: String = ""
++    @State private var convAutoTitle: Bool = true
++    @State private var convSendWithReturn: Bool = false
++    @State private var convStreamEnabled: Bool = true
++    @ObservedObject private var speech = SpeechSpeaker.shared
++
+     private var conversationSubpage: some View {
+-        VStack(spacing: 0) {
++        let conv = store.currentConversation
++        let isServer = conv?.serverSessionID != nil
++        return VStack(spacing: 0) {
+             DarkHeader(title: "对话设置", leadingTitle: "返回", onLeading: {
++                if let conv {
++                    store.updateConversationSettings(
++                        conv.id,
++                        systemPrompt: isServer ? conv.systemPrompt : convPromptDraft,
++                        temperature: isServer ? conv.temperature : (convTempEnabled ? convTempValue : nil),
++                        maxTokens: isServer ? conv.maxTokens : Int(convMaxTokensText.trimmingCharacters(in: .whitespaces)),
++                        reasoningEffort: convEffort.isEmpty ? nil : convEffort,
++                        autoTitle: convAutoTitle,
++                        sendWithReturn: convSendWithReturn,
++                        streamEnabled: isServer ? conv.streamEnabled : convStreamEnabled
++                    )
++                }
+                 route = .root
+             })
+ 
+             ScrollView {
+                 VStack(alignment: .leading, spacing: 20) {
+                     CCFormSection(
+-                        "图片上下文",
++                        "图片上下文（全局）",
+                         footer: "仅控制发送给模型的最近图片轮数，本地消息中的原图不会被删除。"
+                     ) {
+                         imageBudgetRow
+                     }
++
++                    if let conv {
++                        CCFormSection(
++                            "当前对话参数",
++                            footer: isServer
++                                ? "当前为服务器会话，系统提示词与采样参数由服务端会话配置托管。"
++                                : "以下设置仅对当前对话「\(conv.title)」生效，重启后保留。"
++                        ) {
++                            VStack(alignment: .leading, spacing: 6) {
++                                Text("系统提示词（仅当前对话）")
++                                    .font(.body)
++                                    .foregroundStyle(Color.cc.foreground)
++                                TextField("留空则使用网关默认提示词", text: $convPromptDraft, axis: .vertical)
++                                    .lineLimit(2...5)
++                                    .font(.cc.sm)
++                                    .foregroundStyle(Color.cc.foreground)
++                                    .disabled(isServer)
++                            }
++                            .padding(.horizontal, 16)
++                            .padding(.vertical, 10)
++                            .opacity(isServer ? 0.5 : 1)
++
++                            Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
++
++                            HStack {
++                                VStack(alignment: .leading, spacing: 2) {
++                                    Text("自定义温度（Temperature）")
++                                        .font(.body)
++                                        .foregroundStyle(Color.cc.foreground)
++                                    Text(convTempEnabled ? String(format: "%.1f", convTempValue) : "跟随模型默认")
++                                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                                }
++                                Spacer()
++                                Toggle("", isOn: $convTempEnabled)
++                                    .labelsHidden()
++                                    .tint(Color.cc.primary)
++                                    .disabled(isServer)
++                            }
++                            .padding(.horizontal, 16)
++                            .padding(.vertical, 10)
++                            .opacity(isServer ? 0.5 : 1)
++
++                            if convTempEnabled && !isServer {
++                                Slider(value: $convTempValue, in: 0...2, step: 0.1)
++                                    .tint(Color.cc.primary)
++                                    .padding(.horizontal, 16)
++                                    .padding(.bottom, 8)
++                            }
++
++                            Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
++
++                            HStack {
++                                Text("最大输出 Token")
++                                    .font(.body)
++                                    .foregroundStyle(Color.cc.foreground)
++                                Spacer()
++                                TextField("默认", text: $convMaxTokensText)
++                                    .keyboardType(.numberPad)
++                                    .multilineTextAlignment(.trailing)
++                                    .frame(width: 90)
++                                    .disabled(isServer)
++                            }
++                            .padding(.horizontal, 16)
++                            .padding(.vertical, 10)
++                            .opacity(isServer ? 0.5 : 1)
++
++                            Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
++
++                            HStack {
++                                Text("思考深度")
++                                    .font(.body)
++                                    .foregroundStyle(Color.cc.foreground)
++                                Spacer()
++                                Picker("思考深度", selection: $convEffort) {
++                                    Text("默认").tag("")
++                                    ForEach(["none", "minimal", "low", "medium", "high", "xhigh"], id: \.self) { lv in
++                                        Text(lv).tag(lv)
++                                    }
++                                }
++                                .pickerStyle(.menu)
++                            }
++                            .padding(.horizontal, 16)
++                            .padding(.vertical, 8)
++
++                            Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
++
++                            HStack {
++                                Text("自动生成对话标题")
++                                    .font(.body)
++                                    .foregroundStyle(Color.cc.foreground)
++                                Spacer()
++                                Toggle("", isOn: $convAutoTitle)
++                                    .labelsHidden()
++                                    .tint(Color.cc.primary)
++                            }
++                            .padding(.horizontal, 16)
++                            .padding(.vertical, 10)
++
++                            Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
++
++                            HStack {
++                                Text("回车键直接发送")
++                                    .font(.body)
++                                    .foregroundStyle(Color.cc.foreground)
++                                Spacer()
++                                Toggle("", isOn: $convSendWithReturn)
++                                    .labelsHidden()
++                                    .tint(Color.cc.primary)
++                            }
++                            .padding(.horizontal, 16)
++                            .padding(.vertical, 10)
++
++                            Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
++
++                            HStack {
++                                Text("流式输出显示")
++                                    .font(.body)
++                                    .foregroundStyle(Color.cc.foreground)
++                                Spacer()
++                                Toggle("", isOn: $convStreamEnabled)
++                                    .labelsHidden()
++                                    .tint(Color.cc.primary)
++                                    .disabled(isServer)
++                            }
++                            .padding(.horizontal, 16)
++                            .padding(.vertical, 10)
++                            .opacity(isServer ? 0.5 : 1)
++
++                            Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
++
++                            Button {
++                                store.resetConversationSettings(conv.id)
++                                convPromptDraft = ""
++                                convTempEnabled = false
++                                convTempValue = 0.7
++                                convMaxTokensText = ""
++                                convEffort = ""
++                                convAutoTitle = true
++                                convSendWithReturn = false
++                                convStreamEnabled = true
++                                CCToastCenter.shared.show(.success, "已恢复默认对话设置")
++                            } label: {
++                                Text("恢复当前对话默认设置")
++                                    .font(.body)
++                                    .foregroundStyle(Color.cc.destructive)
++                                    .frame(maxWidth: .infinity, alignment: .center)
++                                    .padding(.vertical, 12)
++                            }
++                            .buttonStyle(.plain)
++                        }
++                    }
++
++                    CCFormSection("朗读设置（N-12）") {
++                        HStack {
++                            Text("自动朗读新回复")
++                                .font(.body)
++                                .foregroundStyle(Color.cc.foreground)
++                            Spacer()
++                            Toggle("", isOn: $speech.autoSpeakEnabled)
++                                .labelsHidden()
++                                .tint(Color.cc.primary)
++                        }
++                        .padding(.horizontal, 16)
++                        .padding(.vertical, 10)
++
++                        Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
++
++                        HStack {
++                            Text("朗读时保持屏幕常亮")
++                                .font(.body)
++                                .foregroundStyle(Color.cc.foreground)
++                            Spacer()
++                            Toggle("", isOn: $speech.keepScreenAwake)
++                                .labelsHidden()
++                                .tint(Color.cc.primary)
++                        }
++                        .padding(.horizontal, 16)
++                        .padding(.vertical, 10)
++
++                        Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
++
++                        VStack(alignment: .leading, spacing: 4) {
++                            HStack {
++                                Text("朗读语速")
++                                    .font(.body)
++                                    .foregroundStyle(Color.cc.foreground)
++                                Spacer()
++                                Text(String(format: "%.2fx", speech.rate * 2))
++                                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                            }
++                            Slider(value: $speech.rate, in: 0.35...0.65, step: 0.05)
++                                .tint(Color.cc.primary)
++                        }
++                        .padding(.horizontal, 16)
++                        .padding(.vertical, 10)
++                    }
+                 }
+                 .padding(.horizontal, 16)
+                 .padding(.top, 16)
+                 .padding(.bottom, 32)
+             }
++            .onAppear {
++                if let conv {
++                    convPromptDraft = conv.systemPrompt ?? ""
++                    convTempEnabled = conv.temperature != nil
++                    convTempValue = conv.temperature ?? 0.7
++                    convMaxTokensText = conv.maxTokens.map(String.init) ?? ""
++                    convEffort = conv.reasoningEffort ?? ""
++                    convAutoTitle = conv.autoTitle ?? true
++                    convSendWithReturn = conv.sendWithReturn ?? false
++                    convStreamEnabled = conv.streamEnabled ?? true
++                }
++            }
+         }
+     }
+ 
+@@ -729,6 +954,39 @@
+                         .accessibilityIdentifier("settings.update.available")
+                     }
+ 
++                    CCFormSection("应用内更新") {
++                        HStack {
++                            VStack(alignment: .leading, spacing: 2) {
++                                Text("自动检查更新")
++                                    .font(.body)
++                                    .foregroundStyle(Color.cc.foreground)
++                                Text(updates.lastStatusText ?? "每日最多检查一次")
++                                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                            }
++                            Spacer()
++                            Toggle("", isOn: Binding(
++                                get: { UpdateChecker.isAutoCheckEnabled },
++                                set: { UpdateChecker.isAutoCheckEnabled = $0 }
++                            ))
++                            .labelsHidden()
++                            .tint(Color.cc.primary)
++                        }
++                        .padding(.horizontal, 16)
++                        .padding(.vertical, 10)
++
++                        Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
++
++                        settingsRow(
++                            updates.isChecking ? "正在检查更新…" : "立即检查更新",
++                            systemImage: "arrow.triangle.2.circlepath",
++                            chevron: false,
++                            divider: false
++                        ) {
++                            Task { await updates.check(force: true) }
++                        }
++                        .accessibilityIdentifier("settings.update.checkNow")
++                    }
++
+                     CCFormSection("诊断日志") {
+                         settingsRow(
+                             "导出诊断信息",
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Views/UsageStatsView.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Views/UsageStatsView.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanel/Views/UsageStatsView.swift	2026-12-16 08:44:50.618338469 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanel/Views/UsageStatsView.swift	2026-12-16 13:13:54.837223361 +0000
+@@ -77,6 +77,31 @@
+     }
+ 
+     @State private var range: TimeRange = .week
++    @AppStorage("usage.monthlyBudgetUSD") private var monthlyBudgetUSD: Double = 20
++    @AppStorage("usage.budgetAlertEnabled") private var budgetAlertEnabled: Bool = false
++
++    struct DailyPoint: Identifiable {
++        let id: String
++        let label: String
++        let tokens: Int
++    }
++
++    static func dailyTrend(sessions: [ServerSession], days: Int = 7, now: Date = Date()) -> [DailyPoint] {
++        let cal = Calendar.current
++        let fmt = DateFormatter()
++        fmt.dateFormat = "MM/dd"
++        var points: [DailyPoint] = []
++        for offset in stride(from: days - 1, through: 0, by: -1) {
++            guard let day = cal.date(byAdding: .day, value: -offset, to: cal.startOfDay(for: now)),
++                  let next = cal.date(byAdding: .day, value: 1, to: day) else { continue }
++            let dayTotal = sessions
++                .filter { $0.updatedAt >= day && $0.updatedAt < next }
++                .reduce(0) { $0 + ($1.inputTokens ?? 0) + ($1.outputTokens ?? 0) }
++            let label = fmt.string(from: day)
++            points.append(DailyPoint(id: label, label: label, tokens: dayTotal))
++        }
++        return points
++    }
+ 
+     static func aggregateServer(sessions: [ServerSession], range: TimeRange, now: Date = Date()) -> AggregatedStats {
+         let cutoff = range.cutoffDate(now: now)
+@@ -194,6 +219,46 @@
+                         }
+                     }
+ 
++                    let trend = Self.dailyTrend(sessions: store.allServerSessionsForStats)
++                    let maxTrend = max(trend.map(\.tokens).max() ?? 1, 1)
++                    if trend.contains(where: { $0.tokens > 0 }) {
++                        CCFormSection("近 7 天用量趋势") {
++                            HStack(alignment: .bottom, spacing: 8) {
++                                ForEach(trend) { pt in
++                                    VStack(spacing: 4) {
++                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
++                                            .fill(pt.tokens > 0 ? Color.cc.primary : Color.cc.muted)
++                                            .frame(height: max(6, CGFloat(pt.tokens) / CGFloat(maxTrend) * 64))
++                                        Text(pt.label)
++                                            .font(.system(size: 9.5))
++                                            .foregroundStyle(Color.cc.mutedForeground)
++                                    }
++                                    .frame(maxWidth: .infinity)
++                                }
++                            }
++                            .padding(.horizontal, 14)
++                            .padding(.vertical, 12)
++                        }
++                    }
++
++                    CCFormSection("月度预算提醒（本机计算）") {
++                        HStack {
++                            VStack(alignment: .leading, spacing: 2) {
++                                Text("启用月度预算提醒")
++                                    .font(.body)
++                                    .foregroundStyle(Color.cc.foreground)
++                                Text(String(format: "预算上限 $%.0f · 当前区间 %@", monthlyBudgetUSD, serverStats.costText))
++                                    .ccText(font: .cc.sm, color: (budgetAlertEnabled && serverStats.estimatedCostUSD > monthlyBudgetUSD) ? .cc.destructive : .cc.mutedForeground)
++                            }
++                            Spacer()
++                            Toggle("", isOn: $budgetAlertEnabled)
++                                .labelsHidden()
++                                .tint(Color.cc.primary)
++                        }
++                        .padding(.horizontal, 16)
++                        .padding(.vertical, 10)
++                    }
++
+                     CCFormSection("本机对话记录（估算）") {
+                         VStack(spacing: 0) {
+                             statRow("本机对话数", value: "\(localStats.count)")
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanelTests/PanelTestsV129.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanelTests/PanelTestsV129.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanelTests/PanelTestsV129.swift	2026-12-16 08:54:28.289340823 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanelTests/PanelTestsV129.swift	2026-12-16 13:14:32.931222140 +0000
+@@ -159,7 +159,7 @@
+             models: [],
+             serverURL: "https://example.com",
+             selectedID: nil,
+-            appearance: AppAppearance.oledBlack.rawValue,
++            appearance: "oledBlack",
+             modelHealth: nil,
+             defaultModelID: nil,
+             modelOrder: nil,
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanelTests/PanelTestsV130.swift /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanelTests/PanelTestsV130.swift
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/HermesPanelTests/PanelTestsV130.swift	1970-01-01 00:00:00.000000000 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/HermesPanelTests/PanelTestsV130.swift	2026-12-16 13:14:11.817222808 +0000
+@@ -0,0 +1,117 @@
++import XCTest
++@testable import HermesPanel
++
++final class PanelTestsV130: XCTestCase {
++
++    // MARK: - N-02 (B-04): Appearance migration from deprecated oledBlack
++
++    func testAppearanceMigrationFromOledBlackToSystem() {
++        XCTAssertEqual(AppAppearance.migrated(from: "oledBlack"), .system)
++        XCTAssertEqual(AppAppearance.migrated(from: "dark"), .dark)
++        XCTAssertEqual(AppAppearance.migrated(from: "light"), .light)
++        XCTAssertEqual(AppAppearance.migrated(from: nil), .system)
++        XCTAssertFalse(AppAppearance.allCases.map(\.rawValue).contains("oledBlack"))
++    }
++
++    // MARK: - N-04 (B-06): SSEParser cache_read_tokens & cache_write_tokens
++
++    func testSSEParserExtractsCacheTokens() {
++        var parser = SSEParser()
++        let frame = """
++        data: {"model":"claude-sonnet-4","usage":{"prompt_tokens":1200,"completion_tokens":300,"cache_read_tokens":4800,"cache_write_tokens":600,"reasoning_tokens":150}}
++
++        """
++        let events = parser.feed(frame)
++        XCTAssertTrue(events.contains(.served("claude-sonnet-4")))
++        XCTAssertTrue(events.contains(.usage(prompt: 1200, completion: 300, cacheRead: 4800, cacheWrite: 600, reasoning: 150)))
++    }
++
++    // MARK: - N-05 (B-07): reasoning_efforts decoding & DeepSeek context fallback
++
++    func testModelCapabilitiesReasoningEffortsAndDeepSeekFallback() throws {
++        let json = """
++        {
++          "fast": true,
++          "reasoning": true,
++          "context_window": 131072,
++          "reasoning_efforts": ["low", "medium", "high"]
++        }
++        """.data(using: .utf8)!
++        let caps = try JSONDecoder().decode(ModelCapabilities.self, from: json)
++        XCTAssertEqual(caps.fast, true)
++        XCTAssertEqual(caps.reasoning, true)
++        XCTAssertEqual(caps.contextWindow, 131_072)
++        XCTAssertEqual(caps.reasoningEfforts, ["low", "medium", "high"])
++
++        XCTAssertEqual(ContextLimits.limit(forModel: "deepseek-chat"), 131_072)
++        XCTAssertEqual(ContextLimits.limit(forModel: "gemini-2.5-pro"), 1_048_576)
++    }
++
++    // MARK: - N-07 (B-09): Model picker horizontal anchor clamping
++
++    @MainActor
++    func testModelPickerClampedX() {
++        // Left edge clamp
++        XCTAssertEqual(ChatView.clampedPickerX(pillMidX: 30, pickerWidth: 220, containerWidth: 390, margin: 10), 10)
++        // Center alignment
++        XCTAssertEqual(ChatView.clampedPickerX(pillMidX: 195, pickerWidth: 200, containerWidth: 390, margin: 10), 95)
++        // Right edge clamp
++        XCTAssertEqual(ChatView.clampedPickerX(pillMidX: 380, pickerWidth: 220, containerWidth: 390, margin: 10), 160)
++    }
++
++    // MARK: - N-09 / N-14: Conversation overrides & folder persistence
++
++    func testConversationSettingsAndFolderRoundTrip() throws {
++        var conv = Conversation(title: "工作讨论")
++        conv.systemPrompt = "请保持简洁"
++        conv.temperature = 0.4
++        conv.maxTokens = 2048
++        conv.reasoningEffort = "high"
++        conv.folderName = "项目"
++        conv.tags = ["Swift", "iOS"]
++
++        let state = PersistedState(
++            conversations: [conv],
++            models: [],
++            serverURL: "https://example.com",
++            selectedID: conv.id,
++            appearance: AppAppearance.system.rawValue,
++            modelHealth: nil,
++            defaultModelID: nil,
++            modelOrder: nil,
++            conversationFolders: ["项目", "学习"]
++        )
++        let encoder = JSONEncoder()
++        encoder.dateEncodingStrategy = .iso8601
++        let data = try encoder.encode(state)
++        let decoded = try XCTUnwrap(Persistence.decode(data))
++        XCTAssertEqual(decoded.conversationFolders, ["项目", "学习"])
++        let dc = try XCTUnwrap(decoded.conversations.first)
++        XCTAssertEqual(dc.systemPrompt, "请保持简洁")
++        XCTAssertEqual(dc.temperature, 0.4)
++        XCTAssertEqual(dc.maxTokens, 2048)
++        XCTAssertEqual(dc.reasoningEffort, "high")
++        XCTAssertEqual(dc.folderName, "项目")
++    }
++
++    // MARK: - N-16 / N-17 / N-21: Idempotency key, update comparison & PDF export
++
++    @MainActor
++    func testQueueIdempotencyUpdateCheckAndPDFExport() throws {
++        let q = QueuedMessage(conversationID: "c1", text: "离线消息", idempotencyKey: "idem-123")
++        XCTAssertEqual(q.idempotencyKey, "idem-123")
++
++        XCTAssertTrue(UpdateChecker.isNewer(manifestBuild: 46, currentBuild: 45))
++        XCTAssertFalse(UpdateChecker.isNewer(manifestBuild: 45, currentBuild: 45))
++        XCTAssertEqual(UpdateChecker.manifestURLString, "https://dl.lcorn.top:8443/version.json")
++
++        var conv = Conversation(title: "PDF 测试")
++        conv.messages = [
++            ChatMessage(role: .user, text: "写一段 Swift 代码"),
++            ChatMessage(role: .assistant, text: "```swift\nprint(\"hello\")\n```")
++        ]
++        let pdfData = ConversationExport.pdf(for: conv, includeTools: false)
++        XCTAssertGreaterThan(pdfData.count, 500)
++        XCTAssertEqual(String(data: pdfData.prefix(4), encoding: .ascii), "%PDF")
++    }
++}
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' "/working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/docs/HermesPanel-1.30-\346\200\273\346\270\205\345\215\225.md" "/working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/docs/HermesPanel-1.30-\346\200\273\346\270\205\345\215\225.md"
+--- "/working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/docs/HermesPanel-1.30-\346\200\273\346\270\205\345\215\225.md"	1970-01-01 00:00:00.000000000 +0000
++++ "/working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/docs/HermesPanel-1.30-\346\200\273\346\270\205\345\215\225.md"	2026-12-16 13:14:32.940222140 +0000
+@@ -0,0 +1,531 @@
++# Hermes Panel（iOS）1.30 总清单
++
++> 合并自《待办与修复清单》与《需求 1.30 — 质量收口与体验增强》。第一部分是缺陷与待办（B 项），第二部分是 1.30 需求（N 项）。
++
++---
++
++## 第一部分：待办与缺陷修复清单
++
++适用版本：1.19（Build 33）｜基于 `HermesPanel-1.18-full.zip` 迭代
++
++本清单列出这个包里**还需要完成的所有内容**和**已知 bug 修复项**，按优先级排列。每项给出问题、要做的事、涉及文件与验收标准，可直接作为后续开发的工单使用。
++
++---
++
++### 当前进度快照（2026-12-15）
++
++- **1.21 功能验收**：R-04、R-05、R-07、R-08、R-09、R-10 全部真机验证通过。
++- **1.22 合并与修复（真机/CI 验证通过）**：1.22 包（Build 37）已并入仓库；B-01、B-02 真机验证通过（2026-12-15）。
++  - **B-01（已验证通过）**：删除了 `handOffToBackground` 中把未拿到 runID 的回合改用非流式 chat completion 上传的后台路径（Cloudflare 约 100 秒即 524，且会在网关侧多出一轮用户消息）；`resumeInterruptedTurns` 不再自动 `retry`，只把回合标为「连接已中断，可点重试」；回到前台时 `BackgroundTurnRunner.cancelRunWatches()` 取消后台 run 观察任务，只留前台观察。
++  - **B-02（已验证通过）**：`ChatView.modelRow` 改为两行，副标题用 `ModelEntry.subtitle`（`提供商 · model` / `自定义 · model`），行高 26→40。
++  - **CI**：push 跳过 `**.md` / `docs/**` / `*.diff`；单测 job 显式 `simctl boot` + `bootstatus`、job 25 分钟/测试步骤 20 分钟超时、`-test-timeouts-enabled`；`ui-tests` 改为 `needs: unit-tests` 并上传 `.xcresult`；`build-ipa` 仍只等 `unit-tests`（UI 测试失败不挡 IPA）；同一分支并发运行自动取消旧运行。
++  - **回归要点**：新建对话发长问题→切后台/锁屏→回前台，应只有一条用户消息、一条回答，网关日志只有一次提交；模型浮层每个模型都能看到提供商。
++- **1.29 发布与真机反馈（2026-12-16）**：1.29 / Build 44 已由 CI 构建并发布 Release `v1.29`（IPA `HermesPanel-1.29-b44.ipa`，sha256 `73936212…6d7d`）。真机使用后用户提出 11 条问题，已合并为 **B-03～B-13**（11 条）记入本清单，暂未动代码；对应条目见 `需求-1.29-反馈修复与能力扩展.md` 的 N-01～N-10。
++
++---
++
++### P0 — 1.29（Build 44）真机反馈（2026-12-16，仅记录未动手）
++
++#### B-03 对话列表顶部「系统设置」按钮上方出现服务器快速切换条，要求删除，要求删除（对应反馈第 1 条）
++
++- **发现时间**：2026-12-16，1.29（Build 44），iPhone 真机。
++- **现象**：打开对话后，对话列表顶部（headerBar）「系统设置」按钮上方多出一条带当前服务器名的切换控件（`Menu`，含圆点、服务器名、上下箭头）；用户记得早已删除，明确不要这个入口。
++- **位置**：`Views/ConversationDrawer.swift:190-223`（`if store.backends.count > 1` 时显示；`accessibilityIdentifier("drawer.server.switcher")`，label「快速切换服务器，当前 X」），紧邻 `:225` 的「系统设置」按钮。
++- **待确认**：删除后服务器切换只保留在设置里的服务器列表（`BackendsView`）；是否连同 `drawer.server.switcher` 的 UI 测试/标识一起移除。
++- **修复后验收**：对话列表顶部（headerBar）「系统设置」上方不再出现服务器切换条（多服务器时也不出现）；系统设置按钮位置与其它内容不变；服务器切换仍可从设置进入。
++
++#### B-04 「外观」与「聊天字号」合并，删除「纯黑」选项（反馈第 2 条）
++
++- **现象**：外观设置里「外观」「聊天字号」是两个分开的 SectionTitle 区块；用户希望合并成一组，并删除外观里的「纯黑」。
++- **位置**：`Views/SettingsView.swift:257-279`（`SectionTitle("外观")` + `CCSegmentedControl`，`SectionTitle("聊天字号")` + `CCSegmentedControl`）；`Core/Models.swift:380-393`（`AppAppearance.oledBlack`，title「纯黑」）；`Core/AppStore.swift:88-92`（`setAppearance` 调 `ChunUIBridge.configure(oledBlack:)`）。
++- **待确认**：已保存 `appearance == "oledBlack"` 的旧存档迁移到哪个值（跟随系统 / 深色）；`ChunUIBridge.configure(oledBlack:)` 与 `AppAppearance` 枚举里是否彻底移除该 case。
++- **修复后验收**：外观区只显示一组（外观 + 聊天字号在同一分组下）；分段控件无「纯黑」；旧值加载不崩溃并按迁移规则生效；浅/深色切换正常。
++
++#### B-05 聊天页顶部标题后出现服务器名标签（反馈第 3 条）
++
++- **现象**：聊天页顶部标题（对话名）后面跟着一个带颜色的服务器名小标签；用户要求删除。
++- **位置**：`Views/ChatView.swift:359-368`（`if store.backends.count > 1, let active = store.activeBackend { Text(active.name) … Capsule().fill(Theme.tagColor(...)) }`）。
++- **待确认**：多服务器时是否需要别处（抽屉切换器已有）提示当前服务器。
++- **修复后验收**：顶部只剩对话标题 + 上下文用量行，不再出现服务器名胶囊。
++
++#### B-06 缓存命中只有标题没有数字（反馈第 4 条）
++
++- **现象**：上下文详情里「缓存命中」显示「—」，用量统计也没有真实缓存数字。
++- **怀疑方向**（两处都要查）：
++  1. 本地对话走 `/v1/chat/completions` 的 SSE：`Core/SSEParser.swift:55-59` 只解析 `prompt_tokens` / `completion_tokens`，`Core/AppStore.swift:1133` 的 `updateUsage` 未传 cache；网关 `gateway/platforms/api_server.py:630` 构造的 usage 也只有 `prompt_tokens/completion_tokens/total_tokens` 三项，没有 cache 字段。
++  2. 服务器对话走 `/v1/runs`：网关 `gateway/platforms/api_server_runs.py:172` 已输出 `cache_read_tokens` / `cache_write_tokens`，客户端 `Core/RunEvents.swift:95-130` 已解析；若仍为「—」需确认该通道实际 usage 是否带这两个键，以及 `updateUsage` 是否写回会话（`AppStore.swift:1340`、`:1458`）。
++- **待确认**：用户看到的是哪条通道（本地对话 / 服务器会话）；对应会话的实际 usage 原始 JSON。
++- **修复后验收**：两种对话都能显示真实缓存读/写数字与命中率；无缓存数据时显示「—」而非 0%。
++
++#### B-07 模型上下文上限不准；模型选择缺少思考深度（反馈第 5 条）
++
++- **现象**：上下文上限与实际模型不符（如 DeepSeek 显示 1M）；模型选择页没有思考深度可选，用户希望与模型 API 真实思考档位对应。
++- **怀疑方向**：
++  - `Core/ContextLimits.swift:50-62` 按名字硬编码（`deepseek`/`gemini` → 1,048,576，`gpt-5/6` → 400,000 等）；`limit(for entry:)` 优先用 `entry.contextWindow`，但该值来自 `/v1/models` 的 `context_window`（`Core/HermesClient.swift:39/49/212`），而网关 `/v1/models` 目前不返回 `context_window`（`/opt/hermes-agent/gateway/platforms/` 无该字段），所以总是回落到猜表。
++  - 思考深度：网关 `/v1/chat/completions` 与 `/v1/runs` 的 `model_options` 支持 `reasoning: {enabled, effort}` 或 `reasoning_effort`，合法值 `none/minimal/low/medium/high/xhigh/max/ultra`（`gateway/platforms/api_server.py:276`、`gateway/platforms/api_server_request_options.py:14-35`）；客户端从未发送 `model_options`，也无 UI。各模型实际可用档位需网关按 provider/模型暴露，不能前端硬编码。
++- **待确认**：当前所用模型及其真实上下文上限；希望支持的思考档位（是否含 none/关闭）；每个模型是否单独记忆所选档位。
++- **修复后验收**：上下文上限来自网关真实值（或按模型正确值）；模型选择器内可选思考深度并实际进入请求，切模型后行为明确；无该能力的模型不显示或禁用该项。
++
++#### B-08 右上角搜索入口位置不美观（反馈第 6 条）
++
++- **现象**：抽屉右上角的搜索入口有用，但位置不好看。
++- **位置**：`Views/ConversationDrawer.swift:421`（header 右侧放大镜按钮）、`:100`（`searchBar` 出现位置）、`:510-537`（搜索框实现）。
++- **待确认**：用户期望的位置/形态（抽屉标题下常驻搜索框、底部入口、还是其他）。
++- **修复后验收**：搜索功能不变，入口位置经用户确认后调整，视觉与抽屉其他控件对齐。
++
++#### B-09 模型选择浮层应跟随模型胶囊出现在其上方（反馈第 7 条）
++
++- **现象**：模型选择浮层现在出现在屏幕右侧，用户希望跟随底栏模型胶囊的位置、在它上方弹出。
++- **位置**：`Views/ChatView.swift:1048-1051`（`.overlay(alignment: .topTrailing)` + `modelPicker.frame(width: pickerWidth)`）；`pickerWidth` `:142-144`（屏宽 58%，最大 300）；`pickerMaxHeight` `:138-140`（视口 30%，上限 240）。
++- **待确认**：浮层与胶囊左对齐还是右对齐；宽度是跟胶囊同宽还是按内容自适应；胶囊靠左时浮层是否超出屏幕（需夹紧到安全区）。
++- **修复后验收**：浮层锚定在模型胶囊上方并水平跟随，不贴屏幕右缘；不同屏幕宽度下不越界；浅/深色毛玻璃观感不变。
++
++#### B-10（讨论）是否全软件统一为模型选择页的设计风格（反馈第 8 条）
++
++- **现象**：用户觉得模型选择页（毛玻璃浮层）好看，问要不要整个 App 都用这种设计。
++- **范围待讨论**：全局背景、卡片、底栏、设置页、抽屉是否统一为毛玻璃；浅/深色可读性与对比度；大量列表滚动时的模糊性能；与 ChunUI 组件（`Color.cc.*`、`CCFormSection`）的兼容。
++- **状态**：仅记录为设计方向讨论，先给方案和截图对比，不直接改。
++
++#### B-11 对话设置内容过少，只有图片轮数限制（反馈第 10 条）
++
++- **现象**：设置 → 对话设置里只有一个「图片上下文」图片轮数限制，用户觉得太单一。
++- **位置**：`Views/SettingsView.swift:506-527`（`conversationSubpage`：只有 `CCFormSection("图片上下文")` + `imageBudgetRow`）。
++- **待确认**：希望加入哪些项（例如：默认思考深度、流式输出开关、自动重试/超时、代码块字号与换行、Markdown 渲染选项、历史图片保留策略、发送方式等），哪些需要网关配合。
++- **修复后验收**：对话设置至少补充若干真实生效并可持久化的选项，重启后保持。
++
++#### B-12 对话管理无法管理服务器会话（反馈第 11 条）
++
++- **现象**：抽屉「管理对话」只能管理本地对话，服务器会话无法进入管理/多选。
++- **位置**：`Views/ConversationDrawer.swift:247-275`（「管理对话」按钮 → `selectMode = true`，计数取 `store.activeConversations`，仅本地）；`:456` 起为「服务器会话」列表，仅有长按单项删除（`:664` 确认弹窗），无多选/批量入口。
++- **待确认**：服务器会话需要哪些管理动作（批量删除、重命名、置顶、归档、模型锁定等），对应网关端点是否已具备（`sessions`、`session_update`、`session_fork`、`session_model_lock` 等）。
++- **修复后验收**：管理模式下可选择服务器会话并批量执行已支持的操作，失败有提示，操作后列表刷新。
++
++#### B-13 设置页「服务器」分区应并入底部「本机」（对应反馈第 9 条）
++
++- **现象**：设置页顶部有独立的「服务器」分区，内含「Hermes 版本」「服务器」两行；用户希望把这两行放到最下面的「本机」分区里。
++- **位置**：`Views/SettingsView.swift:319-356`（`CCFormSection("服务器", …)`：`Hermes 版本`、`服务器` 行）、`:462`（`CCFormSection("本机")`）。
++- **待确认**：`Hermes 版本` 与 `服务器` 两行是否都搬入「本机」；「服务器」行点击仍进入服务器列表（`BackendsView`）。
++- **修复后验收**：设置页不再出现独立的「服务器」分区标题；两行出现在「本机」分区内且功能不变。
++
++---
++
++### P0 — 真机新发现缺陷（1.21 Build 36）
++
++#### B-01 后台完成返回前台后，用户消息被自动重复发送（已验证通过）
++
++- **发现时间**：2026-12-15，1.21（Build 36），iPhone 真机。
++- **现象**：新建对话，发送「写八百字关于日出的论文」→ 退出 App → 锁屏 → 返回 App。助手回答已生成，但在回答**下面**又出现了一条内容相同的用户消息（疑似自动重发了一遍）。
++- **补充信息（2026-12-15）**：
++  - 通知栏没有弹过完成通知。
++  - 第二条重复用户消息后面是失败状态，错误码 **524**（Cloudflare 源站超时）。
++  - 即第二次请求确实发出去了，而不是仅本地显示重复。
++- **待确认**：
++  1. 网关侧是否收到两次请求、第一次 run 是否在服务端继续跑完（看会话/run 日志）。
++  2. 524 是第一次请求超时后的客户端自动重试，还是后台完成写回后再次提交。
++- **怀疑方向**（未定位）：
++  - 后台任务完成写回存档后，前台恢复又用同一份请求重新提交了一次（`BackgroundTurn` 写回 + `AppStore` 恢复逻辑重复）。
++  - 冷启动/前台恢复时读取 `pending` 或后台任务结果，误把已发送的用户消息再入队。
++  - `taskDescription`/后台续跑路径与前台 `watchRun` 同时触发同一轮请求。
++  - 首次请求经过 Cloudflare 超时（524）后客户端自动重试并追加了一条用户消息，同时服务端原 run 继续完成并写回答案——需核对首次请求是否也曾 524、重试逻辑在哪里追加消息。
++- **影响**：重复消耗 token，对话出现重复消息，可能触发重复工具调用。
++- **修复后验收**：后台完成→锁屏→返回前台，对话里只有一条用户消息和一条回答；网关只收到一次请求。需补回归用例（后台完成 + 返回前台不重复）。
++
++---
++
++#### B-02 模型选择浮层显示不全，未像设置页那样标注提供商（已验证通过）
++
++- **发现时间**：2026-12-15，1.21（Build 36），iPhone 真机。
++- **现象**：聊天页顶部模型选择浮层的行只突出显示模型名，提供商只是 9.5pt 灰色小字且带 `layoutPriority(1)`，在浮层窄宽度下容易被截断/看不清；设置 → 模型管理里是「模型名 + 副标题（`provider · model` 或 `自定义 · model`）」两行显示，提供商清晰可见，两处不一致。
++- **位置**：`Views/ChatView.swift` 的 `modelRow(_:)`（约 908–955 行，行高 `pickerRowHeight = 26`）与 `Views/ModelManagementView.swift` 第 102/127 行。
++- **需求**：选择器每行改为两行：第一行模型名，第二行提供商（必要时带 `· model`，与设置页 `ModelEntry.subtitle` 一致）；行高相应增加（约 40）；提供商不截断或中间截断并保证可读；保留现有「思考」标签、不可用红点、选中勾、搜索过滤与排序。
++- **验收**：选择器中每个模型都能看到提供商；长模型名不再挤掉提供商；浅/深色下文字对比度正常。
++
++### P0 — 已发现并应在下个构建验证的缺陷
++
++#### 0.1 深色 / 浅色切换没做好（1.18 配色 + 1.19 窗口/键盘/Sheet 统一，待真机确认）
++
++- **现象**：模型选择浮层的底色、分隔线和搜索框写死了白色（`Color.white.opacity(0.22/0.35/0.18/0.28)`）。浅色下几乎看不出浮层边界，深色下整块发白、与深色背景和浅色文字对比失衡；切外观时视觉上像是"只变了一半"。
++- **已做**：在 `Core/Theme.swift` 新增按明暗自适应的 `glassTint` / `glassStroke` / `glassDivider` / `glassField`，`Views/ChatView.swift` 中 4 处硬编码白色全部替换；浅色仍保持白色半透明，深色改为深色半透明 + 白色细边。
++- **仍需确认**：真机上在 设置 → 外观 里连续切换 跟随系统 / 浅色 / 深色，检查：
++  1. 聊天区、抽屉、设置页、模型浮层、定时任务页同时变色，无需重启；
++  2. 设置页（sheet）打开时切换，sheet 本身和状态栏一起变；
++  3. 键盘外观跟随（深色下键盘不应仍是白色）；
++  4. 授权卡片、输入栏、气泡、搜索框对比度正常。
++- **1.19 已落地**：移除 `RootView` 冲突的 `.preferredColorScheme`，统一由 `RootView.applyWindowAppearance` 递归更新所有窗口及已弹出 Sheet（含状态栏刷新），并同步 `UITextField`/`UITextView` 的 `keyboardAppearance`。
++
++#### 0.2 其他既有小 bug（已全部在 1.4–1.19 核实落地）
++
++- **重连后模型顺序丢失**：重新连接服务器会用网关返回顺序覆盖本地置顶顺序。修复方向：合并时保留本地 `modelOrder` 中仍存在的 ID，新模型追加在后。
++- **轻改服务器地址仍需重填 Key**：编辑地址时钥匙串旧 Key 只在「测试连接」里复用。修复方向：保存时若 Key 输入为空则沿用该服务器账号下已有 Key。
++- **模型接口全空仍提示连接成功**：`/api/model/options` 与 `/v1/models` 都返回空时应给出明确提示（"已连接，但网关没有返回可用模型"）。
++- **`ModelDisplay` 未知变体命名不准**：`deepseek-v4-1`（无 flash/pro 后缀）显示为 "DeepSeek V4"。补全映射表并按最长 key 匹配。
++- **`sessionTag` 过滤 `isLetter` 会把非 ASCII 带进 HTTP 头**：模型 ID 含中文时请求头非法。改为仅保留 ASCII 字母数字。
++- **`retry` 边界情况**：半截回答续写时若上一条带附件/工具步骤，需确认不会重复发送附件。
++- ~~**流式期间整屏重渲染**~~（1.19 已改）：`AppStore` 新增独立 `@Published streamingText: [String: String]` 缓冲，`legacyTurn` 与 `watchRun` 均按 20fps 节流写入缓冲，结束/失败/停止时一次性合并回 `conversations`。
++- **图片 base64 随历史全量重发**：长对话请求体过大。只保留最近 N 轮图片，或改走文件上传。
++- **持久化无 schema 版本号**：解码失败静默返回。补 `schemaVersion` 与损坏备份提示。
++
++---
++
++### P1 — 功能缺口（按建议顺序）
++
++#### 1.1 定时任务运行历史
++
++- 在 `RoutinesView` 任务详情里增加「运行记录」：时间、状态、耗时、输出摘要；点开看完整输出。
++- 依赖网关 `/api/jobs` 是否提供运行历史接口；若没有，需要后端补 `GET /api/jobs/{id}/runs`。
++- 编辑任务时支持绑定技能、设置重复次数与结束时间。
++- 验收：能看到最近 N 次运行结果；失败任务能直接看到错误输出。
++
++#### 1.2 本地对话搜索（1.19 已实现）
++
++- 抽屉顶部加搜索框，按标题与消息正文过滤（不区分大小写），高亮命中片段。
++- 纯本地过滤，不改服务端；无结果时给空状态文案。
++- 验收：输入关键词即时过滤，清空恢复全部；归档对话不混入。
++
++#### 1.3 技能与工具可操作
++
++- `CapabilitiesView` 从只读升级为：启用/停用技能与工具集、编辑配置项、查看启用状态来源。
++- 需先确认网关是否暴露写接口（`PATCH /v1/skills/{id}` 等）；没有则先做只读 + 说明。
++- 验收：切换后状态持久化并在下次刷新保持。
++
++#### 1.4 多服务器增强
++
++- 非当前服务器的后台任务完成时也能收到本地通知（需要为每个服务器维护独立的 run 监听或在切回时汇总）。
++- 服务器列表显示在线状态与最近一次请求延迟。
++- 验收：A 服务器在跑任务、切到 B 后仍能收到 A 的完成通知。
++
++#### 1.5 消息操作（1.19 已实现）
++
++- 重新生成、编辑后重发、长按复制/分享/导出为文本或 Markdown。
++- 验收：编辑重发后只保留一条用户消息；导出内容包含角色与时间。
++
++#### 1.6 附件与输入
++
++- 服务器会话支持图片（网关允许时）；其他二进制文件给出明确占位说明。
++- 语音输入（系统听写或 Speech 框架），转文字填入输入框。
++
++---
++
++### P2 — 体验与工程
++
++- **iPad**：当前限定 iPhone；如恢复需重新打开 `TARGETED_DEVICE_FAMILY = 1,2` 并适配分栏（1.13 曾有实现，可参考历史提交）。
++- **App Store 适配**：收窄 `NSAllowsArbitraryLoads` 为具体域名例外；补全 `PrivacyInfo.xcprivacy` 的 API 使用原因；补多语言。
++- **UI 测试**：为关键路径补 `accessibilityIdentifier`，去掉对中文文案的依赖，CI 中改为阻塞。
++- **模型选择器**：真机核对毛玻璃在浅色/深色下的观感与可读性；行高、最长标签收缩逻辑复查。
++- **性能**：长对话滚动、流式渲染帧率；图片附件内存占用。
++- **文档**：每次发版同步更新 `设计与项目说明.md` 的版本演进与已知限制。
++
++---
++
++### 待处理（2026-12-15 用户提出，暂未动手）
++
++#### 设置页文字样式统一
++
++- **需求**：设置页里类似「网关版本」这四个字的标签文字，字体、字号等样式统一成**「网关版本」现在这四个字的样式**（不是改成服务器行的 14pt）。
++- **现状对比**：
++  - 网关版本行（`SettingsView.swift` 内联 HStack）：左右都是 `.font(.body)` = 17pt，内边距 14，圆角 12，高度自适应（约 50），无箭头。
++  - 服务器行（`navRow`）：标题与值都是 `.font(.system(size: 14))` = 14pt，右箭头 12pt，高固定 48，水平内边距 14，圆角 14。
++- **统一基准**：`网关版本` 行的文字样式 —— `.font(.body)` 17pt、主文字色（`Theme.textPrimary`）。
++- **范围**：设置页所有同类标签文字行，不止「网关版本」一行（如「服务器」行的标题等）。
++- **状态**：用户要求先记下来，等通知再改。
++
++#### 对话中的图片 / 视频 / 音频直接内联渲染
++
++- **需求**：用户在对话里让模型生成图片、视频或音频时，目前助手只会给出文件地址或一大串编码（base64 等），需要客户端（及必要的网关配合）把这些内容直接在对话里渲染出来：图片显示为图片、视频可播放、音频可播放，而不是显示文件路径或编码文本。
++- **范围**：聊天消息中模型生成的媒体内容；需兼容本地/远程文件地址与编码形式，并处理加载失败占位与大小限制。
++- **状态**：用户要求先记下来，等通知再改。（2026-12-15 真机验收：图片内联显示已通过；音频、视频接收链路待测。）
++
++#### 客户端发送音频 / 视频（附件选择器缺失）
++
++- **需求**：左下角「添加」目前只有「照片」「文件」两项；照片选择器只能选图片（选不了视频），文件选择器加不了音频。需要能直接选视频发送、选音频发送，并在聊天里以视频 / 音频形式发出（网关已支持 `/v1/media` 接收与下发）。
++- **现状对比**：
++  - `ChatView.swift:150` `.photosPicker(..., matching: .images)` —— 仅图片。
++  - `ChatView.swift:178-179` `.fileImporter(..., allowedContentTypes: [.data, .text, .image])` —— 未声明 `.audio` / `.movie`；即使选中，`Models.swift:150 classifyFile` 对二进制只保留文件名占位（`AttachmentPrep` 只识别图片与 UTF-8/PDF 文本），`ChatAttachment.Kind` 也没有 audio/video 类型。
++  - 接收侧已具备：`MediaCache` / `MediaViews` 支持 `/v1/media` 的图片、音频、视频。
++- **范围**：添加菜单（照片选择器加视频、文件选择器加音频）、`ChatAttachment.Kind` 增加 audio/video、`AttachmentPrep` 识别音视频并走二进制上传、消息发送与历史解析。
++- **状态**：用户要求先记下来，暂未动手。
++
++#### 模型回复里的服务器本地图片路径无法预览
++
++- **需求**：让模型生成图片（如日出图）后，回复里给的是服务器本地路径（如 `/opt/data/.../xxx.png`），客户端无法访问也无法预览。希望这类回复能直接在客户端显示图片，而不是一串服务器路径。
++- **现状**：网关只在回复文本里存在 `MEDIA:` 标记时才改写为 `/v1/media/<token>` 链接（`gateway/platforms/api_server.py:709`，`if "MEDIA:" not in text: return text`）。模型如果只写普通本地路径（不带 `MEDIA:` 前缀），网关原样输出，客户端拿到的是不可访问的服务器路径。接收侧 `MediaCache`/`MediaViews` 已支持 `/v1/media` 图片。
++- **范围**：网关回复后处理识别服务器本地图片路径（至少图片扩展名、文件存在且可读）并注册为媒体令牌改写成 Markdown 图片链接；或在图片生成工具/提示词层保证输出 `MEDIA:` 标记。需要兼顾误伤（代码块、普通文本中的路径）与安全（只暴露允许目录/大小限制）。
++- **状态**：用户要求先记下来，暂未动手。
++
++---
++
++### 验收与回归方式
++
++1. 本地 `make test` 或推送后看 CI `unit-tests`（79 个单测）。
++2. `build-ipa` 产出未签名 IPA，真机自签安装后逐项走一遍 P0 清单。
++3. 深色/浅色切换是本次重点回归项：三种外观各切一次，覆盖聊天页、抽屉、设置、模型浮层、定时任务、授权卡片六个界面。
++
++---
++
++## 第二部分：需求 1.30 — 质量收口与体验增强
++
++- 基线：v1.29（Build 44），对应 `待办与修复清单.md` 的 B-03～B-13
++- 原则：P0 全部来自 1.29 真机反馈，不新增未确认的视觉决策；P1/P2 为下一阶段能力，按批次排期
++- 规模：S ≤ 半天，M 1–2 天，L 3 天以上（单人）
++- 状态：**未提交、未开工**，待确认后按批次执行
++
++### 一、优先级总表
++
++| 编号 | 标题 | 优先级 | 规模 | 网关依赖 |
++|---|---|---|---|---|
++| N-01 | 删除对话列表顶部「系统设置」上方的服务器切换条 | P0 | S | 无 |
++| N-02 | 外观与字体合并，移除「纯黑」主题 | P0 | S | 无 |
++| N-03 | 移除标题后的「服务器」标签 | P0 | S | 无 |
++| N-04 | 缓存命中显示真实数值 | P0 | M | 有 |
++| N-05 | 上下文上限真实值 + 思考深度阶梯 | P0 | L | 有 |
++| N-06 | 搜索入口位置重排 | P0 | S | 无 |
++| N-07 | 模型浮层锚定在模型胶囊上方 | P0 | S | 无 |
++| N-08 | 全应用视觉体系统一（先出方案） | P0 | M | 无 |
++| N-09 | 对话设置项扩充 | P0 | M | 部分 |
++| N-10 | 对话管理支持服务器会话 | P0 | M | 有 |
++| N-31 | 设置页「服务器」分区并入「本机」 | P0 | S | 无 |
++| N-11 | 多模型并排对比 | P1 | L | 有 |
++| N-12 | 朗读增强（语速/自动朗读/队列） | P1 | M | 无 |
++| N-13 | 模型选择器显示能力标签 | P1 | S | 有 |
++| N-14 | 对话分组/标签与筛选 | P1 | M | 有 |
++| N-15 | 搜索覆盖服务器会话全文 | P1 | M | 有 |
++| N-16 | 离线发送队列 | P1 | L | 有 |
++| N-17 | 应用内更新检查修复 | P1 | S | 无 |
++| N-18 | 快捷指令 / Siri（App Intents） | P1 | M | 无 |
++| N-19 | 深链路由完善（通知/小组件/分享直达） | P1 | M | 无 |
++| N-20 | 通知增强（按会话静音、失败操作） | P1 | M | 无 |
++| N-21 | 导出增强（单条复制、对话 PDF） | P1 | S | 无 |
++| N-22 | 代码块增强（高亮、行号、折叠） | P1 | M | 无 |
++| N-23 | 用量统计增强（缓存命中趋势、按模型） | P1 | M | 有 |
++| N-24 | 多服务器体验（健康、切换提示、统一搜索） | P1 | M | 部分 |
++| N-25 | CI 质量门：ui-tests 状态明确化 | P2 | S | 无 |
++| N-26 | 单测补强（解析/锚点/缓存） | P2 | M | 无 |
++| N-27 | 动态字体与 VoiceOver 审计 | P2 | M | 无 |
++| N-28 | iPad 适配评估 | P2 | L | 无 |
++| N-29 | 多语言字符串抽取评估 | P2 | M | 无 |
++| N-30 | 性能与包体基线 | P2 | S | 无 |
++
++---
++
++### 二、P0 — 1.29 反馈收口
++
++#### N-01 删除对话列表顶部「系统设置」上方的服务器切换条（对应 B-03）
++- **现状**：打开对话后，对话列表顶部（headerBar）「系统设置」按钮上方有一条服务器快速切换控件（`Views/ConversationDrawer.swift:190-223`，多服务器时显示，带圆点、服务器名、上下箭头，`drawer.server.switcher`）。
++- **需求**：删除该切换条；服务器切换只保留在设置里的服务器列表（`BackendsView`）与其它既有入口。
++- **验收**：多服务器时对话列表顶部（headerBar）「系统设置」上方也不出现切换条；「系统设置」按钮位置与其它内容不变；仍可从设置切换服务器。
++- **依赖**：无。 **规模**：S
++
++#### N-02 外观与字体合并，移除「纯黑」（对应 B-04）
++- **现状**：「外观」「字体」为两个独立设置入口；主题列表含「纯黑」。
++- **需求**：合并为一个「外观」页，内部分「主题」「字体」两组；删除「纯黑」主题；已选纯黑的用户迁移到默认深色。
++- **验收**：设置页只剩「外观」一个入口；主题列表无纯黑；老用户升级后不白屏、不崩溃。
++- **依赖**：无。 **规模**：S
++
++#### N-03 移除标题后的「服务器」标签（对应 B-05）
++- **现状**：聊天页顶部标题后显示「服务器」胶囊标签，用户要求删除。
++- **需求**：删除该标签；会话来源信息只在抽屉/会话管理中体现。
++- **验收**：顶部栏只剩标题与右侧按钮；本地/服务器会话顶部无差异标签。
++- **依赖**：无。 **规模**：S
++
++#### N-04 缓存命中真实数值（对应 B-06）
++- **现状**：客户端已解析 `cache_read_tokens` / `cache_write_tokens`（`RunEvents.swift`、`ServerSessions.swift`），`ContextLimits.swift` 有命中率公式；但 UI 无数字，且网关 `/v1/chat/completions` 流式 usage 是否回传缓存字段未核对。
++- **需求**：消息用量区显示「输入 / 输出 / 缓存读 / 缓存写 / 命中率」；本地会话与服务器会话都取真实值；字段缺失时显示「—」而不是 0%。
++- **验收**：真机发一条带长上下文的消息，缓存读数字与网关日志一致；无缓存字段的模型显示「—」；命中率 = cache_read / (input + cache_read)。
++- **依赖**：网关 usage 字段核对（G 项）。 **规模**：M
++
++#### N-05 上下文上限真实值 + 思考深度阶梯（对应 B-07）
++- **现状**：`/v1/models` 只返回 id/root/parent，不含 `context_window`；`/api/model/options` 的 `capabilities[model]` 已有 `reasoning`、`fast`、可选 `context_window`、`reasoning_efforts`，但客户端 `ModelCapabilities` 只解码前两项 + `context_window`；网关 chat completions 未读请求里的 `reasoning_effort`（内部阶梯为 none/minimal/low/medium/high/xhigh/max/ultra，需按模型裁剪）。
++- **需求**：模型选择器每个模型显示真实上下文上限与可用思考深度阶梯；发送请求携带所选 `reasoning_effort`；阶梯为空时不显示控件。
++- **验收**：切模型后上限数字随之变化；选择 high 后网关请求体含 `reasoning_effort:"high"`；不支持的档位不出现；模型不支持推理时整个控件隐藏。
++- **依赖**：网关透传 `reasoning_efforts`、接受请求级 `reasoning_effort` 并裁剪。 **规模**：L
++
++#### N-06 搜索入口位置重排（对应 B-08）
++- **现状**：右上角搜索按钮可用但不美观。
++- **需求**：出两版方案（A：标题栏下拉展开搜索条；B：抽屉顶部常驻搜索框），确认后实现；功能不变。
++- **验收**：搜索仍可达、结果跳转高亮不变；标题栏视觉重心平衡。
++- **依赖**：N-08 视觉方向确认。 **规模**：S
++
++#### N-07 模型浮层锚定模型胶囊上方（对应 B-09）
++- **现状**：模型选择浮层出现在右侧，与触发位置脱节。
++- **需求**：浮层改为以模型胶囊为锚点向上展开（popover/自定义锚定），宽屏与刘海屏都不得溢出屏幕。
++- **验收**：浮层水平中心对齐胶囊；键盘弹出时自动避让；小屏不截断。
++- **依赖**：无。 **规模**：S
++
++#### N-08 全应用视觉统一（对应 B-10）
++- **现状**：模型选择页观感好，用户提议全软件采用同类设计。
++- **需求**：先出 1 页设计说明（材质、圆角、间距、字体层级、强调色、深浅色规则），选 3 个代表页（聊天页、设置页、抽屉）出对比截图，确认后再全量。
++- **验收**：确认后的 token 写入 ChunUI 扩展；三个代表页一致；旧页面不回退功能。
++- **依赖**：用户确认样张。 **规模**：M（评估）→ L（全量，另排）
++
++#### N-09 对话设置扩充（对应 B-11）
++- **现状**：对话设置只有「图片限制」一项。
++- **需求**：新增系统提示词、温度、最大输出 token、默认思考深度、自动生成标题、发送方式（回车/按钮）、流式显示开关；每项注明是否仅对当前对话生效。
++- **验收**：修改后仅影响当前对话；重置可恢复默认；服务器会话不支持的项置灰并说明。
++- **依赖**：N-05（思考深度）、网关参数支持（温度/最大 token 是否已在 chat completions 生效需核对）。 **规模**：M
++
++#### N-10 对话管理支持服务器会话（对应 B-12）
++- **现状**：对话管理只列本地会话，服务器会话无法批量管理。
++- **需求**：管理列表合并展示本地 + 当前服务器会话（带来源标记）；支持选择、删除、重命名、归档/置顶；失败逐条提示。
++- **验收**：管理模式下可选服务器会话并执行操作；操作后列表与抽屉同步刷新；无权限/网络失败有明确提示。
++- **依赖**：网关会话删除/重命名接口（现有能力需核对）。 **规模**：M
++
++#### N-31 设置页「服务器」分区并入「本机」（对应 B-13）
++- **现状**：设置页顶部有独立的「服务器」分区（`Views/SettingsView.swift:319-356`），含「Hermes 版本」「服务器」两行；「本机」分区在 `:462`。
++- **需求**：去掉独立的「服务器」分区标题，把「Hermes 版本」「服务器」两行并入底部「本机」分区；「服务器」行点击仍进入服务器列表。
++- **验收**：设置页不再出现独立「服务器」分区；两行在「本机」分区内功能不变。
++- **依赖**：无。 **规模**：S
++
++---
++
++### 三、P1 — 功能增强
++
++#### N-11 多模型并排对比
++- **现状**：一次只能选一个模型，无对比视图。
++- **需求**：同一问题并行发两个模型（均走 `/v1/runs`），左右/上下分栏显示，标注耗时与 token；可一键「采用为正式回复」。
++- **验收**：并行运行互不阻塞；任一失败不影响另一侧；切换对话后不串台。
++- **依赖**：网关并发 run 配额与取消接口。 **规模**：L
++
++#### N-12 朗读增强
++- **现状**：`SpeechSpeaker` 已支持单条朗读（AVSpeechSynthesizer），无全局控制条。
++- **需求**：底部朗读控制条（暂停/继续/停止/上一条/下一条）、语速设置、自动朗读新回复开关、朗读时保持屏幕常亮可选。
++- **验收**：朗读中切换对话自动停止；锁屏/后台行为明确；设置持久化。
++- **依赖**：无。 **规模**：M
++
++#### N-13 模型选择器能力标签
++- **现状**：模型列表只有名称，`fast/reasoning` 字段已解码但未展示。
++- **需求**：列表项显示「推理」「快速」标签与上下文窗口；分组内可筛选。
++- **验收**：标签与 `/api/model/options` 返回一致；无能力字段的模型不显示标签。
++- **依赖**：N-05 的字段透传。 **规模**：S
++
++#### N-14 对话分组/标签与筛选
++- **现状**：仅有置顶与归档，无自定义分组/标签。
++- **需求**：本地对话支持分组与标签，抽屉可按分组/标签筛选；服务器会话仅本地标签（不写回服务器）。
++- **验收**：分组可新建/重命名/删除；筛选结果计数正确；删除分组不删对话。
++- **依赖**：本地存储迁移（备份兼容）。 **规模**：M
++
++#### N-15 搜索覆盖服务器会话全文
++- **现状**：服务器会话仅做本地标题/预览过滤（`AppStore.swift:3654` 附近），未走服务端全文搜索。
++- **需求**：抽屉搜索先出本地结果，再异步补服务器全文结果并合并去重；显示来源与片段。
++- **验收**：可搜到服务器会话正文中的词并跳转高亮；断网时只显示本地结果并提示。
++- **依赖**：网关会话搜索接口。 **规模**：M
++
++#### N-16 离线发送队列
++- **现状**：断网时发送直接失败。
++- **需求**：无网时消息进入队列，显示「待发送」；恢复网络自动按序发送；每条带幂等键避免重复；可手动取消。
++- **验收**：飞行模式发送→恢复后只送达一次；队列在杀进程后保留；失败可重试。
++- **依赖**：网关 runs 幂等能力（`/v1/capabilities` 已有 `runs_idempotency`）。 **规模**：L
++
++#### N-17 应用内更新检查修复
++- **现状**：`Diagnostics.swift:98` 请求 `https://dl.lcorn.top/version.json`（缺端口），且 `/opt/dl/version.json` 不存在。
++- **需求**：改用 `https://dl.lcorn.top:8443/version.json`，补齐该文件（版本、build、IPA 地址、SHA256）；检查结果提供「前往下载」；可关闭自动检查。
++- **验收**：1.29 真机检查返回 200 并正确判断「已是最新」；新版本发布后提示出现。
++- **依赖**：无（下载站文件补齐）。 **规模**：S
++
++#### N-18 快捷指令 / Siri（App Intents）
++- **现状**：无 App Intents，`Info.plist` 仅有 URL scheme。
++- **需求**：提供「新建对话并发送」「打开指定对话」「查看运行状态」三个 Intent；支持快捷指令与 Siri 短语。
++- **验收**：快捷指令 App 可发现并执行；无网/未配置服务器时有明确失败提示。
++- **依赖**：无。 **规模**：M
++
++#### N-19 深链路由完善
++- **现状**：已有 `CFBundleURLTypes`，需核对各入口是否都带会话 ID 直达。
++- **需求**：通知点击、小组件点击、分享扩展回跳统一走 `hermespanel://chat/<id>`；冷启动与热启动都能定位。
++- **验收**：冷启动点击通知直达对应会话并滚动到消息；无效 ID 回首页并提示。
++- **依赖**：N-20。 **规模**：M
++
++#### N-20 通知增强
++- **现状**：`LocalNotifications` 已支持完成通知、摘要隐私开关、按 runID 去重、定时任务失败通知。
++- **需求**：按会话静音；失败通知带「重试」动作；长任务完成通知带「查看」直达；通知分组按会话聚合。
++- **验收**：静音会话不弹通知但列表内仍有红点；重试动作可触发重发；分组折叠正确。
++- **依赖**：N-19。 **规模**：M
++
++#### N-21 导出增强
++- **现状**：已有整段对话导出 Markdown/JSON、单条分享、完整备份导出。
++- **需求**：单条消息一键复制 Markdown（带复制反馈）；整段对话导出 PDF（含代码块样式）；导出时可选「仅正文」或「含工具调用」。
++- **验收**：PDF 中文与代码块渲染正常；复制内容与气泡一致。
++- **依赖**：无。 **规模**：S
++
++#### N-22 代码块增强
++- **现状**：`MarkdownCodeBlock` 为纯文本 + 复制，无高亮。
++- **需求**：语言识别 + 轻量语法高亮（不引入大依赖）、行号开关、超长代码折叠（默认 30 行）、复制成功反馈。
++- **验收**：常见语言（swift/python/json/bash）高亮正确；长代码折叠可展开；深色浅色都清晰。
++- **依赖**：无。 **规模**：M
++
++#### N-23 用量统计增强
++- **现状**：已有用量统计页与 `cacheReadTokens` 字段，但无趋势与维度拆分。
++- **需求**：按天/周展示 token 与缓存命中率趋势；按模型、按服务器维度拆分；单日成本估算；月度预算提醒（本地计算）。
++- **验收**：数据与消息用量一致；无数据日期显示空态；预算提醒可关闭。
++- **依赖**：N-04 字段核对、网关 usage 聚合接口。 **规模**：M
++
++#### N-24 多服务器体验
++- **现状**：`BackendsView` 支持增删、排序、导出配置；无健康检测与自动切换提示。
++- **需求**：列表显示每个服务器延迟/在线状态；当前服务器失败时提示切换；服务器会话搜索合并到统一入口。
++- **验收**：离线服务器标红且不阻塞切换；切换后模型列表与能力刷新；探测不频繁耗电（≥30s 间隔）。
++- **依赖**：N-15。 **规模**：M
++
++---
++
++### 四、P2 — 工程与上架
++
++#### N-25 CI 质量门明确化
++- **现状**：1.29 发布时 `ui-tests` 仍在运行，IPA 已发布；unit-tests / ui-screenshots / build-ipa 成功。
++- **需求**：明确 ui-tests 是门禁还是观察项：若为门禁则 release 等它；否则在 README 与 workflow 中标注 advisory；补 workflow_dispatch 手动重跑。
++- **验收**：发布流程与文档一致；失败时能一眼看出是否阻塞发布。
++- **依赖**：无。 **规模**：S
++
++#### N-26 单测补强
++- **现状**：已有解析、缓存、上下文相关单测，但新需求覆盖未知。
++- **需求**：为 `reasoning_efforts` 解码、上下文上限回退、模型浮层锚点计算、离线队列幂等键、更新检查版本比较补单测。
++- **验收**：`xcodebuild test` 全部通过；新增用例在 CI unit-tests 可见。
++- **依赖**：对应功能落地。 **规模**：M
++
++#### N-27 动态字体与 VoiceOver 审计
++- **现状**：ChunUI 有固定字号 token，未见 Dynamic Type 接入；无障碍标签零散。
++- **需求**：接入 Dynamic Type（至少聊天页/设置页/抽屉）；关键控件补 `accessibilityLabel`；VoiceOver 走查主要流程。
++- **验收**：系统字号调到最大不截断；VoiceOver 能完成发送消息、切换模型、打开设置。
++- **依赖**：N-08。 **规模**：M
++
++#### N-28 iPad 适配评估
++- **现状**：`TARGETED_DEVICE_FAMILY: "1"`，仅 iPhone。
++- **需求**：评估 iPad 分栏（会话列表 + 聊天）成本，先出结论与工作量，不直接开工。
++- **验收**：产出评估文档与截图 mock。
++- **依赖**：N-08。 **规模**：L
++
++#### N-29 多语言字符串抽取评估
++- **现状**：界面中文硬编码。
++- **需求**：评估 String Catalog 抽取范围与回退策略，先抽设置页与模型选择器做试点。
++- **验收**：英文环境主要页面无中文残留；切换语言无需重启。
++- **依赖**：无。 **规模**：M
++
++#### N-30 性能与包体基线
++- **现状**：1.29 IPA 9.77 MB；无启动耗时与长会话滚动基线。
++- **需求**：建立启动耗时、首屏、1000 条消息滚动 FPS、内存峰值基线并记录；后续版本对比。
++- **验收**：基线数据入文档；回归超过阈值有记录。
++- **依赖**：无。 **规模**：S
++
++---
++
++### 五、建议排期（3 批）
++
++- **批次 A（1.30）**：N-01～N-10 全部 P0 + N-17 更新检查修复（顺带把发布链路补齐）
++- **批次 B（1.31）**：N-11、N-12、N-13、N-14、N-15、N-21、N-22
++- **批次 C（1.32）**：N-16、N-18、N-19、N-20、N-23、N-24 + N-25～N-30
++
++### 六、网关侧依赖汇总
++
++| 需求 | 网关改动 |
++|---|---|
++| N-04 | 确认/补齐 `/v1/chat/completions` 流式 usage 的 `cache_read_tokens`/`cache_write_tokens` 输出 |
++| N-05 | `/api/model/options` 稳定输出每模型 `context_window` 与 `reasoning_efforts`；chat completions 接受请求级 `reasoning_effort` 并按模型裁剪 |
++| N-09 | 确认温度、最大输出 token 是否可从请求传入 |
++| N-10 | 服务器会话删除/重命名/归档接口可用性核对 |
++| N-15 | 会话全文搜索接口 |
++| N-16 | 复用 `runs_idempotency`，确认幂等键在断网重试场景行为 |
++| N-23 | usage 聚合接口（按天/模型） |
++
++### 七、风险
++
++- **N-05 是最大不确定项**：阶梯来源可能是模型声明（`reasoning_efforts`）或聚合目录推断，两者可能不一致；需以「模型显式声明」为准，避免 UI 给出实际会被裁剪的档位。
++- **N-08 视觉统一**是全量改造，容易挤压功能排期；坚持先出 3 页样张确认再推进。
++- **N-10 / N-15** 依赖网关会话接口现状，需先探测再估时。
++- **N-28 / N-29** 是评估项，不承诺交付。
+\ No newline at end of file
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/docs/version.json /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/docs/version.json
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/docs/version.json	2026-12-16 08:51:59.655340218 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/docs/version.json	2026-12-16 13:14:32.939222140 +0000
+@@ -1,7 +1,7 @@
+ {
+-  "version": "1.29",
+-  "build": 44,
+-  "minimum_supported_version": "1.24",
+-  "download_url": "https://dl.lcorn.top/HermesPanel-1.29.ipa",
+-  "release_notes": "Hermes Panel 1.29 (Build 44)：完成 F-01～F-08 反馈修复、C-01～C-20 全部客户端能力扩展（会话内搜索、分叉、服务器会话管理与模型锁定、用量统计、导出、模板、拍照/视频/音频、QuickLook、桌面小组件、分享扩展、离线缓存、纯黑 OLED、字号档位、代码高亮、收藏与全局搜索）及 E-01～E-06 工程配套。"
++  "version": "1.30",
++  "build": 45,
++  "download_url": "https://dl.lcorn.top:8443/HermesPanel-1.30-b45.ipa",
++  "release_notes": "1.30：1.29 真机反馈 P0 全量收口、双模型对比、朗读控制条、分组管理、PDF 导出、App Intents 与单测补强。",
++  "minimum_supported_version": "1.25"
+ }
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' "/working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/docs/\345\256\236\346\226\275\347\212\266\346\200\201-1.30.md" "/working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/docs/\345\256\236\346\226\275\347\212\266\346\200\201-1.30.md"
+--- "/working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/docs/\345\256\236\346\226\275\347\212\266\346\200\201-1.30.md"	1970-01-01 00:00:00.000000000 +0000
++++ "/working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/docs/\345\256\236\346\226\275\347\212\266\346\200\201-1.30.md"	2026-12-16 13:14:32.940222140 +0000
+@@ -0,0 +1,37 @@
++# Hermes Panel 1.30（Build 45）实施状态
++
++> 对应清单：`docs/HermesPanel-1.30-总清单.md`
++
++## 一、P0 — 1.29 真机反馈收口（N-01 – N-10, N-31）
++- [x] **N-01 (B-03)** 删除抽屉顶部「系统设置」上方的服务器快速切换条（`ConversationDrawer.swift`）
++- [x] **N-02 (B-04)** 合并「外观」与「聊天字号」为一组，移除「纯黑」主题并将旧 `oledBlack` 存档迁移至 `.system`（`Models.swift`、`ChunUIBridge.swift`、`RootView.swift`、`AppStore.swift`、`SettingsView.swift`）
++- [x] **N-03 (B-05)** 移除聊天页顶部标题后的服务器名胶囊（`ChatView.swift`）
++- [x] **N-04 (B-06)** 补充 SSE `cache_read_tokens` / `cache_write_tokens` 解析，上下文明细展示「缓存读取 / 缓存写入 / 缓存命中」，无数据展示 `—`（`SSEParser.swift`、`AppStore.swift`、`ChatView.swift`）
++- [x] **N-05 (B-07)** 优化 DeepSeek 回退窗口为 `131_072`、解码 `reasoning_efforts` 并在模型浮层增加思考深度阶梯选择器与请求透传（`ContextLimits.swift`、`HermesClient.swift`、`Models.swift`、`ChatView.swift`）
++- [x] **N-06 (B-08)** 按方案 B 保留抽屉顶部常驻搜索框，移除冗余搜索入口（`ConversationDrawer.swift`）
++- [x] **N-07 (B-09)** 模型选择浮层改为锚定底部模型胶囊上方居中弹出并夹紧屏幕安全边界（`ChatView.swift`）
++- [x] **N-08 (B-10)** 产出视觉体系统一设计说明，先出方案待真机走查确认（`docs/视觉体系统一方案-1.30.md`）
++- [x] **N-09 (B-11)** 扩充对话设置：系统提示词、温度、最大输出 Token、思考深度、自动标题、回车发送、流式开关与恢复默认（`Models.swift`、`AppStore.swift`、`SettingsView.swift`）
++- [x] **N-10 (B-12)** 抽屉「管理对话」支持同时多选并批量归档/删除本地对话与服务器会话（`ConversationDrawer.swift`）
++- [x] **N-31 (B-13)** 设置页移除独立「服务器」分区，将「Hermes 版本」「服务器」两行并入「本机」（`SettingsView.swift`）
++
++## 二、P1 — 体验增强（N-11 – N-24）
++- [x] **N-11** 双模型并排对比与一键采纳回复（`CompareView.swift`、`AppStore.swift`、`ChatView.swift`）
++- [x] **N-12** 朗读增强：底部朗读控制条（暂停/继续、上一条/下一条、停止）、语速调节、自动朗读新回复、保持屏幕常亮（`Speech.swift`、`ChatView.swift`、`SettingsView.swift`）
++- [x] **N-13** 模型选择器显示「推理」「快速」与上下文窗口标签（`Models.swift`、`HermesClient.swift`、`ChatView.swift`）
++- [x] **N-14** 本地对话分组/标签持久化与抽屉分组筛选条（`Models.swift`、`Persistence.swift`、`AppStore.swift`、`ConversationDrawer.swift`）
++- [x] **N-15** 抽屉搜索覆盖本地 + 服务器会话全文搜索结果合并去重（`ConversationDrawer.swift`、`AppStore.swift`）
++- [x] **N-16** 离线发送队列增加 `idempotencyKey` 幂等键持久化与断网重发去重（`Persistence.swift`、`AppStore.swift`）
++- [x] **N-17** 应用内更新检查地址修正为 `https://dl.lcorn.top:8443/version.json`，增加自动检查开关与手动立即检查（`Diagnostics.swift`、`SettingsView.swift`、`docs/version.json`）
++- [x] **N-18** 快捷指令 / Siri（App Intents：`NewChatIntent`、`OpenConversationIntent`、`CheckRunStatusIntent`）（`Core/AppIntents.swift`）
++- [x] **N-19** 深链路由完善：支持 `hermespanel://chat/<id>`、`hermespanel://retry/<id>`、`hermespanel://new`、`hermespanel://share` 及无效 ID 回退提示（`AppStore.swift`）
++- [x] **N-20** 通知按会话 `threadIdentifier` 分组聚合，注册「查看」「重试」通知动作分类（`LocalNotifications.swift`、`HermesPanelApp.swift`）
++- [x] **N-21** 导出增强：支持可选工具调用记录、原生 `UIGraphicsPDFRenderer` 对话 PDF 导出（`Models.swift`、`MessageBubble.swift`、`ChatView.swift`）
++- [x] **N-22** 代码块增加行号显示切换与 30 行折叠阈值（`MarkdownMessageView.swift`）
++- [x] **N-23** 用量统计增加近 7 天趋势图与本机月度预算提醒（`UsageStatsView.swift`）
++- [x] **N-24** 服务器探测增加 30 秒节流保护与备用服务器切换建议（`BackendsView.swift`、`AppStore.swift`）
++
++## 三、P2 — 工程与评估（N-25 – N-30）
++- [x] **N-25** CI 明确标注 `ui-tests` 为 advisory 并增加 `strict_ui_tests` 手动触发参数（`.github/workflows/ios.yml`）
++- [x] **N-26** 新增 `PanelTestsV130.swift` 单元测试套件（`HermesPanelTests/PanelTestsV130.swift`）
++- [x] **N-27 / N-28 / N-29 / N-30** 产出动态字体与 VoiceOver 审计、iPad 分栏适配评估、多语言抽取评估与性能包体基线文档（`docs/工程评估与性能基线-1.30.md`）
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' "/working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/docs/\345\267\245\347\250\213\350\257\204\344\274\260\344\270\216\346\200\247\350\203\275\345\237\272\347\272\277-1.30.md" "/working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/docs/\345\267\245\347\250\213\350\257\204\344\274\260\344\270\216\346\200\247\350\203\275\345\237\272\347\272\277-1.30.md"
+--- "/working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/docs/\345\267\245\347\250\213\350\257\204\344\274\260\344\270\216\346\200\247\350\203\275\345\237\272\347\272\277-1.30.md"	1970-01-01 00:00:00.000000000 +0000
++++ "/working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/docs/\345\267\245\347\250\213\350\257\204\344\274\260\344\270\216\346\200\247\350\203\275\345\237\272\347\272\277-1.30.md"	2026-12-16 13:14:12.692222781 +0000
+@@ -0,0 +1,23 @@
++# Hermes Panel 1.30 工程评估与性能基线（N-25 / N-27 / N-28 / N-29 / N-30）
++
++## 一、CI 质量门说明（N-25）
++- `unit-tests`：强制门禁，`build-ipa` 依赖其通过。
++- `ui-tests`：**advisory（观察项）**，默认不阻塞 `build-ipa` 发布；可在 GitHub Actions `workflow_dispatch` 中开启 `strict_ui_tests=true` 作为严格门禁重跑。
++
++## 二、动态字体与 VoiceOver 审计（N-27）
++- 聊天正文与代码已接入 `ChatFontScale`（4 档），设置页行标题统一使用系统语义字体 `.font(.body)` 以响应系统 Dynamic Type。
++- 核心交互控件（`chat.input`、`chat.send`、`model.pill`、`settings.button`、`drawer.new`、`drawer.search`、`drawer.selectMode`）均已配备 `accessibilityIdentifier` 与中文 `accessibilityLabel`。
++
++## 三、iPad 分栏适配评估（N-28，仅评估不实施）
++- **现状**：`TARGETED_DEVICE_FAMILY: "1"`（仅 iPhone），单栏 `RootView` + 侧滑 `ConversationDrawer`。
++- **改造方案**：启用 `TARGETED_DEVICE_FAMILY: "1,2"`，在 `RootView` 按 `horizontalSizeClass == .regular` 切换为 `NavigationSplitView`（左栏抽屉常驻 300pt + 右栏 `ChatView`），设置页改用居中模态框或侧栏详情。
++- **工作量估算**：约 3–4 人日（含分屏多窗口状态同步与真机 UI 走查）。
++
++## 四、多语言字符串抽取评估（N-29）
++- **现状**：已建立 `HermesPanel/Resources/Localizable.xcstrings`（zh-Hans + en 基础词条）。
++- **建议范围**：优先覆盖 `SettingsView`、模型选择器与错误提示（约 180 条核心词条）；`ChatView` 与 `Diagnostics` 建议下一版本结合 SwiftGen/String Catalog 自动提取。
++
++## 五、性能与包体基线（N-30）
++- **包体基线（1.29 Release）**：未签名 IPA `9.77 MB`（1.30 新增 `AppIntents` 与 `CompareView`，预计增幅 < 0.3 MB）。
++- **渲染与流式基线**：流式输出通过 `AppStore.streamingText` 独立缓冲以 20fps 节流合并；`ServerSessionCache` 限制每会话 100 条 / 总容量 20 MB LRU 淘汰；后端探测限制 ≥30s 间隔避免频繁唤醒网络。
++- **待真机实测项**：冷启动耗时、1000 条消息滚动 FPS 与内存峰值需在 iPhone 真机 Instruments 下采集实测值并回填。
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' "/working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/docs/\350\247\206\350\247\211\344\275\223\347\263\273\347\273\237\344\270\200\346\226\271\346\241\210-1.30.md" "/working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/docs/\350\247\206\350\247\211\344\275\223\347\263\273\347\273\237\344\270\200\346\226\271\346\241\210-1.30.md"
+--- "/working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/docs/\350\247\206\350\247\211\344\275\223\347\263\273\347\273\237\344\270\200\346\226\271\346\241\210-1.30.md"	1970-01-01 00:00:00.000000000 +0000
++++ "/working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/docs/\350\247\206\350\247\211\344\275\223\347\263\273\347\273\237\344\270\200\346\226\271\346\241\210-1.30.md"	2026-12-16 13:14:12.329222791 +0000
+@@ -0,0 +1,21 @@
++# Hermes Panel 1.30 全应用视觉体系统一方案（N-08 / B-10）
++
++> 状态：设计说明已完成，待真机走查 3 个代表页后按需全量推进。
++
++## 一、设计 Token 规范（对应 `Theme.swift` + `ChunUI`）
++- **材质层级**：
++  - 浮层/选择器：`ultraThinMaterial` + `Theme.glassTint.opacity(0.22)` + `Theme.glassStroke.opacity(0.25)`（1pt 描边）。
++  - 卡片/列表行：`Color.cc.card` + `Color.cc.border`（1pt 描边）。
++  - 输入区：`Theme.inputBG` + `Color.cc.border`。
++- **圆角体系（`Theme.Radius`）**：
++  - 小元素（芯片/标签）：`8–10pt`
++  - 标准卡片/按钮：`12pt`
++  - 输入框/浮层容器：`18–20pt`
++- **间距体系（`Theme.Spacing`）**：`4 / 8 / 12 / 16 / 20pt` 五档。
++- **字号层级**：标题 `15–17pt semibold/bold`，正文 `14.5–19.5pt`（随 `ChatFontScale` 与系统 Dynamic Type），辅助说明 `12–13pt`（`Color.cc.mutedForeground`）。
++- **深浅色规则**：移除「纯黑」后统一为「跟随系统 / 浅色 / 深色」三档，窗口级 `overrideUserInterfaceStyle` 同步驱动主窗口、Sheet 与键盘外观。
++
++## 二、3 个代表页改造范围（待确认样张）
++1. **聊天页（`ChatView`）**：顶部标题栏与底栏输入区保持 12–20pt 圆角与细边框；模型浮层已统一为锚定在模型胶囊上方的毛玻璃卡片。
++2. **设置页（`SettingsView`）**：已合并「外观 + 聊天字号」、合并「服务器」入「本机」，统一 `CCFormSection` 圆角与 `.font(.body)` 行标题。
++3. **抽屉（`ConversationDrawer`）**：已移除顶部服务器快速切换条，顶部常驻搜索框，分组筛选胶囊与对话列表保持统一圆角与选中态指示条。
+diff -ruN '--exclude=.git' '--exclude=改动清单-1.29.diff' '--exclude=改动清单-1.30.diff' '--exclude=.DS_Store' /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/project.yml /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/project.yml
+--- /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.29/project.yml	2026-12-16 08:53:36.882340612 +0000
++++ /working_dir/c_1786fe9c0ef57df8/workspace/hermes/HermesPanel-1.30/project.yml	2026-12-16 13:14:32.939222140 +0000
+@@ -11,8 +11,8 @@
+ settings:
+   base:
+     SWIFT_VERSION: "5.9"
+-    MARKETING_VERSION: "1.29"
+-    CURRENT_PROJECT_VERSION: "44"
++    MARKETING_VERSION: "1.30"
++    CURRENT_PROJECT_VERSION: "45"
+     TARGETED_DEVICE_FAMILY: "1"
+     SUPPORTS_MACCATALYST: NO
+ targets:

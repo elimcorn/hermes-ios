@@ -13,13 +13,36 @@ struct ServerSession: Identifiable, Codable, Hashable {
     var messageCount: Int?
     var archived: Bool?
     var parentSessionID: String?
+    var pinned: Bool? = nil
+    var modelLocked: Bool? = nil
+    var inputTokens: Int? = nil
+    var outputTokens: Int? = nil
+    var cacheReadTokens: Int? = nil
+    var cacheWriteTokens: Int? = nil
+    var reasoningTokens: Int? = nil
+    var estimatedCostUSD: Double? = nil
+    var apiCallCount: Int? = nil
+    var matchSnippet: String? = nil
+
+    private struct MatchPayload: Decodable {
+        var snippet: String?
+        var text: String?
+    }
 
     enum CodingKeys: String, CodingKey {
-        case id, source, model, title, preview, archived
+        case id, source, model, title, preview, archived, pinned, match
         case lastActive = "last_active"
         case startedAt = "started_at"
         case messageCount = "message_count"
         case parentSessionID = "parent_session_id"
+        case modelLocked = "model_locked"
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case cacheReadTokens = "cache_read_tokens"
+        case cacheWriteTokens = "cache_write_tokens"
+        case reasoningTokens = "reasoning_tokens"
+        case estimatedCostUSD = "estimated_cost_usd"
+        case apiCallCount = "api_call_count"
     }
 
     init(from decoder: Decoder) throws {
@@ -34,11 +57,56 @@ struct ServerSession: Identifiable, Codable, Hashable {
         messageCount = try? c.decode(Int.self, forKey: .messageCount)
         archived = try? c.decode(Bool.self, forKey: .archived)
         parentSessionID = try? c.decode(String.self, forKey: .parentSessionID)
+        pinned = try? c.decode(Bool.self, forKey: .pinned)
+        modelLocked = try? c.decode(Bool.self, forKey: .modelLocked)
+        inputTokens = Self.flexibleInt(c, .inputTokens)
+        outputTokens = Self.flexibleInt(c, .outputTokens)
+        cacheReadTokens = Self.flexibleInt(c, .cacheReadTokens)
+        cacheWriteTokens = Self.flexibleInt(c, .cacheWriteTokens)
+        reasoningTokens = Self.flexibleInt(c, .reasoningTokens)
+        estimatedCostUSD = Self.flexibleDouble(c, .estimatedCostUSD)
+        apiCallCount = Self.flexibleInt(c, .apiCallCount)
+        if let str = try? c.decode(String.self, forKey: .match) {
+            matchSnippet = str
+        } else if let obj = try? c.decode(MatchPayload.self, forKey: .match) {
+            matchSnippet = obj.snippet ?? obj.text
+        } else {
+            matchSnippet = nil
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encodeIfPresent(source, forKey: .source)
+        try c.encodeIfPresent(model, forKey: .model)
+        try c.encodeIfPresent(title, forKey: .title)
+        try c.encodeIfPresent(preview, forKey: .preview)
+        try c.encodeIfPresent(lastActive, forKey: .lastActive)
+        try c.encodeIfPresent(startedAt, forKey: .startedAt)
+        try c.encodeIfPresent(messageCount, forKey: .messageCount)
+        try c.encodeIfPresent(archived, forKey: .archived)
+        try c.encodeIfPresent(parentSessionID, forKey: .parentSessionID)
+        try c.encodeIfPresent(pinned, forKey: .pinned)
+        try c.encodeIfPresent(modelLocked, forKey: .modelLocked)
+        try c.encodeIfPresent(inputTokens, forKey: .inputTokens)
+        try c.encodeIfPresent(outputTokens, forKey: .outputTokens)
+        try c.encodeIfPresent(cacheReadTokens, forKey: .cacheReadTokens)
+        try c.encodeIfPresent(cacheWriteTokens, forKey: .cacheWriteTokens)
+        try c.encodeIfPresent(reasoningTokens, forKey: .reasoningTokens)
+        try c.encodeIfPresent(estimatedCostUSD, forKey: .estimatedCostUSD)
+        try c.encodeIfPresent(apiCallCount, forKey: .apiCallCount)
+        try c.encodeIfPresent(matchSnippet, forKey: .match)
     }
 
     init(id: String, source: String? = nil, model: String? = nil, title: String? = nil,
          preview: String? = nil, lastActive: Double? = nil, startedAt: Double? = nil,
-         messageCount: Int? = nil, archived: Bool? = nil, parentSessionID: String? = nil) {
+         messageCount: Int? = nil, archived: Bool? = nil, parentSessionID: String? = nil,
+         pinned: Bool? = nil, modelLocked: Bool? = nil,
+         inputTokens: Int? = nil, outputTokens: Int? = nil,
+         cacheReadTokens: Int? = nil, cacheWriteTokens: Int? = nil,
+         reasoningTokens: Int? = nil, estimatedCostUSD: Double? = nil,
+         apiCallCount: Int? = nil, matchSnippet: String? = nil) {
         self.id = id
         self.source = source
         self.model = model
@@ -49,6 +117,23 @@ struct ServerSession: Identifiable, Codable, Hashable {
         self.messageCount = messageCount
         self.archived = archived
         self.parentSessionID = parentSessionID
+        self.pinned = pinned
+        self.modelLocked = modelLocked
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.reasoningTokens = reasoningTokens
+        self.estimatedCostUSD = estimatedCostUSD
+        self.apiCallCount = apiCallCount
+        self.matchSnippet = matchSnippet
+    }
+
+    static func flexibleInt(_ c: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> Int? {
+        if let value = try? c.decode(Int.self, forKey: key) { return value }
+        if let value = try? c.decode(Double.self, forKey: key) { return Int(value) }
+        if let text = try? c.decode(String.self, forKey: key) { return Int(text) }
+        return nil
     }
 
     static func flexibleDouble(_ c: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> Double? {

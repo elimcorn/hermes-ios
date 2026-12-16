@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import ChunUI
 
 /// Multi-server management screen (R-09): drag-to-reorder, per-server default model,
 /// swipe edit/delete (blocking active server deletion, choosing whether to keep local
@@ -9,14 +10,10 @@ struct BackendsView: View {
     @EnvironmentObject private var store: AppStore
     var onBack: () -> Void
 
-    @State private var showAdd = false
-    @State private var editTarget: Backend?
-    @State private var deleteTarget: Backend?
     @State private var error: String?
-    @State private var showExport = false
-    @State private var exportText = ""
     @State private var showImportPicker = false
     @State private var reordering = false
+    @State private var lastProbeAt: Date = .distantPast
 
     var body: some View {
         VStack(spacing: 0) {
@@ -24,7 +21,7 @@ struct BackendsView: View {
                        leadingTitle: "返回", onLeading: onBack,
                        trailingTitle: reordering ? "完成" : (store.probingBackends ? "检测中…" : "排序"),
                        onTrailing: {
-                           withAnimation(.easeInOut(duration: 0.16)) {
+                           withAnimation(CCMotion.reveal) {
                                reordering.toggle()
                            }
                        })
@@ -32,8 +29,7 @@ struct BackendsView: View {
             List {
                 if store.backends.isEmpty {
                     Text("还没有保存的服务器")
-                        .font(.system(size: 13))
-                        .foregroundStyle(Theme.textSecondary)
+                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
                         .frame(maxWidth: .infinity, alignment: .center)
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
@@ -45,20 +41,16 @@ struct BackendsView: View {
                             .listRowSeparator(.hidden)
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 Button(role: .destructive) {
-                                    if backend.id == store.activeBackendID {
-                                        error = "无法删除当前正在使用的服务器，请先切换到其他服务器"
-                                    } else {
-                                        deleteTarget = backend
-                                    }
+                                    requestDelete(backend)
                                 } label: {
-                                    Label("删除", systemImage: "trash")
+                                    Label("删除", pika: PikaIcon.Name.trash)
                                 }
                                 Button {
-                                    editTarget = backend
+                                    presentEditBackend(backend)
                                 } label: {
-                                    Label("编辑", systemImage: "pencil")
+                                    Label("编辑", pika: PikaIcon.Name.edit)
                                 }
-                                .tint(Theme.accent)
+                                .tint(Color.cc.primary)
                             }
                     }
                     .onMove { source, destination in
@@ -67,74 +59,38 @@ struct BackendsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 10) {
-                    Button {
-                        showAdd = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text("添加服务器")
-                                .font(.body.weight(.medium))
-                        }
-                        .foregroundStyle(Theme.accent)
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: 46)
-                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
+                    CCNeoButton("添加服务器", variant: .secondary, size: .medium, icon: PikaIcon.Name.plus, fullWidth: true) {
+                        presentAddBackend()
                     }
-                    .buttonStyle(.plain)
                     .accessibilityIdentifier("servers.add")
 
                     HStack(spacing: 8) {
-                        Button {
+                        CCNeoButton("导出配置", variant: .outline, size: .small, fullWidth: true) {
                             if let text = store.exportServerConfigText() {
-                                exportText = text
-                                showExport = true
+                                ChunUIBridge.presentShareSheet(items: [text])
                             }
-                        } label: {
-                            Text("导出配置")
-                                .font(.system(size: 13.5, weight: .medium))
-                                .foregroundStyle(Theme.textPrimary)
-                                .frame(maxWidth: .infinity, minHeight: 40)
-                                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card))
                         }
-                        .buttonStyle(.plain)
                         .accessibilityIdentifier("servers.export")
 
-                        Button {
+                        CCNeoButton("导入配置", variant: .outline, size: .small, fullWidth: true) {
                             showImportPicker = true
-                        } label: {
-                            Text("导入配置")
-                                .font(.system(size: 13.5, weight: .medium))
-                                .foregroundStyle(Theme.textPrimary)
-                                .frame(maxWidth: .infinity, minHeight: 40)
-                                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card))
                         }
-                        .buttonStyle(.plain)
                         .accessibilityIdentifier("servers.import")
 
-                        Button {
-                            Task { await store.probeAllBackends() }
-                        } label: {
-                            Text(store.probingBackends ? "检测中" : "测速")
-                                .font(.system(size: 13.5, weight: .medium))
-                                .foregroundStyle(Theme.accent)
-                                .frame(maxWidth: .infinity, minHeight: 40)
-                                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.card))
+                        CCNeoButton(store.probingBackends ? "检测中" : "测速", variant: .outline, size: .small, fullWidth: true) {
+                            await store.probeAllBackends()
                         }
-                        .buttonStyle(.plain)
                         .accessibilityIdentifier("servers.probe")
                     }
 
                     if let error {
                         Text(error)
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.danger)
+                            .ccText(font: .cc.sm, color: .cc.destructive)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
                     Text("点一行切换服务器，左滑可编辑或删除，点右上角「排序」可拖拽调整顺序。导出配置包含默认模型与能力开关，不含访问密钥。")
-                        .font(.caption)
-                        .foregroundStyle(Theme.textSecondary)
+                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 20, trailing: 14))
@@ -148,17 +104,13 @@ struct BackendsView: View {
                 await store.probeAllBackends()
             }
         }
-        .background(Theme.bg)
+        .background(Color.cc.background)
         .task {
-            await store.probeAllBackends()
+            if Date().timeIntervalSince(lastProbeAt) >= 30 {
+                lastProbeAt = Date()
+                await store.probeAllBackends()
+            }
         }
-        .sheet(isPresented: $showAdd) {
-            AddBackendView().environmentObject(store)
-        }
-        .sheet(item: $editTarget) { backend in
-            EditBackendView(backend: backend).environmentObject(store)
-        }
-        .sheet(isPresented: $showExport) { TextShareSheet(text: exportText) }
         .fileImporter(isPresented: $showImportPicker, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
             guard case let .success(urls) = result, let url = urls.first else { return }
             let scoped = url.startAccessingSecurityScopedResource()
@@ -166,31 +118,48 @@ struct BackendsView: View {
             do {
                 let data = try Data(contentsOf: url)
                 let msg = try store.importServerConfigData(data)
-                store.notice = msg
+                CCToastCenter.shared.show(.success, msg)
                 error = nil
             } catch {
                 self.error = "导入服务器配置失败：\(error.localizedDescription)"
             }
         }
-        .confirmationDialog("删除服务器「\(deleteTarget?.name ?? "")」？",
-                            isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }),
-                            titleVisibility: .visible) {
-            Button("删除服务器并清理本地历史", role: .destructive) {
-                if let target = deleteTarget, let failure = store.deleteBackend(target.id, deleteLocalHistory: true) {
-                    error = failure
-                }
-                deleteTarget = nil
-            }
-            Button("仅移除服务器（保留本地历史）", role: .destructive) {
-                if let target = deleteTarget, let failure = store.deleteBackend(target.id, deleteLocalHistory: false) {
-                    error = failure
-                }
-                deleteTarget = nil
-            }
-            Button("取消", role: .cancel) { deleteTarget = nil }
-        } message: {
-            Text("远程服务器数据不受影响；你可以选择是否清理这台服务器在本机的对话存档。")
+    }
+
+    private func presentAddBackend() {
+        AppHelper.shared.presentSheet(.form) {
+            AddBackendView().environmentObject(store)
         }
+    }
+
+    private func presentEditBackend(_ backend: Backend) {
+        AppHelper.shared.presentSheet(.form) {
+            EditBackendView(backend: backend).environmentObject(store)
+        }
+    }
+
+    private func requestDelete(_ backend: Backend) {
+        if backend.id == store.activeBackendID {
+            error = "无法删除当前正在使用的服务器，请先切换到其他服务器"
+            return
+        }
+        AppHelper.shared.showBottomAlert(
+            title: "删除服务器「\(backend.name)」？",
+            message: "远程服务器数据不受影响；你可以选择是否清理这台服务器在本机的对话存档。",
+            actions: [
+                CCAlertAction(title: "删除服务器并清理本地历史", role: .destructive) {
+                    if let failure = store.deleteBackend(backend.id, deleteLocalHistory: true) {
+                        error = failure
+                    }
+                },
+                CCAlertAction(title: "仅移除服务器（保留本地历史）", role: .destructive) {
+                    if let failure = store.deleteBackend(backend.id, deleteLocalHistory: false) {
+                        error = failure
+                    }
+                },
+                CCAlertAction(title: "取消", role: .secondary)
+            ]
+        )
     }
 
     private func row(_ backend: Backend) -> some View {
@@ -201,49 +170,48 @@ struct BackendsView: View {
             Button {
                 guard !active, !reordering else { return }
                 error = nil
-                UISelectionFeedbackGenerator().selectionChanged()
+                AppHelper.shared.mada(.selection)
                 store.switchBackend(backend.id)
             } label: {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
+                            if let tagColor = Theme.tagColor(hex: backend.tagColorHex) {
+                                Circle()
+                                    .fill(tagColor)
+                                    .frame(width: 8, height: 8)
+                            }
                             Text(backend.name.isEmpty ? "未命名服务器" : backend.name)
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(Theme.textPrimary)
+                                .ccText(font: .cc.baseBold, color: .cc.foreground)
                                 .lineLimit(1)
                             if isDefault {
                                 Text("默认")
-                                    .font(.system(size: 9.5, weight: .medium))
-                                    .foregroundStyle(Theme.accent)
-                                    .padding(.horizontal, 5)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(Color.cc.primary)
+                                    .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(Capsule().fill(Theme.accent.opacity(0.14)))
+                                    .background(Capsule().fill(Color.cc.primary.opacity(0.14)))
                             }
                         }
                         Text(backend.url.isEmpty ? "未连接" : backend.url)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(Theme.textSecondary)
+                            .ccText(font: .cc.sm, color: .cc.mutedForeground)
                             .lineLimit(1)
                         HStack(spacing: 6) {
                             Circle()
                                 .fill(statusColor(health.state))
                                 .frame(width: 6, height: 6)
                             Text(health.statusText)
-                                .font(.system(size: 11))
-                                .foregroundStyle(health.state == .offline ? Theme.danger : Theme.textSecondary)
+                                .ccText(font: .cc.sm, color: health.state == .offline ? .cc.destructive : .cc.mutedForeground)
                             if let defModel = backend.defaultModelID, !defModel.isEmpty {
                                 Text("· 默认模型 \(ModelDisplay.pretty(defModel.components(separatedBy: "|").last ?? defModel))")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(Theme.textSecondary)
+                                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
                                     .lineLimit(1)
                             }
                         }
                     }
                     Spacer(minLength: 8)
                     if active {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Theme.accent)
+                        PikaIcon("check-tick-single", size: 16, color: .cc.primary)
                     }
                 }
                 .padding(.leading, 14)
@@ -257,9 +225,9 @@ struct BackendsView: View {
             if !reordering {
                 Menu {
                     Button {
-                        editTarget = backend
+                        presentEditBackend(backend)
                     } label: {
-                        Label("编辑", systemImage: "pencil")
+                        Label("编辑", pika: PikaIcon.Name.edit)
                     }
                     if !isDefault {
                         Button {
@@ -269,42 +237,35 @@ struct BackendsView: View {
                         }
                     }
                     Button(role: .destructive) {
-                        if active {
-                            error = "无法删除当前正在使用的服务器，请先切换到其他服务器"
-                        } else {
-                            deleteTarget = backend
-                        }
+                        requestDelete(backend)
                     } label: {
-                        Label("删除", systemImage: "trash")
+                        Label("删除", pika: PikaIcon.Name.trash)
                     }
                 } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Theme.textSecondary)
+                    PikaIcon(PikaIcon.Name.more, size: 16, color: .cc.mutedForeground)
                         .frame(width: 36, height: 44)
                         .contentShape(Rectangle())
                 }
                 .padding(.trailing, 4)
             }
         }
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
     }
 
     private func statusColor(_ state: BackendHealth.State) -> Color {
         switch state {
-        case .online: return Theme.online
-        case .offline: return Theme.danger
-        case .checking: return Theme.accent
-        case .unknown: return Theme.textSecondary.opacity(0.6)
+        case .online: return Color.cc.success
+        case .offline: return Color.cc.destructive
+        case .checking: return Color.cc.primary
+        case .unknown: return Color.cc.mutedForeground.opacity(0.6)
         }
     }
 }
 
-/// Form for adding another gateway. The connection is validated before the entry is
-/// stored, so a typo never leaves an unreachable backend in the list.
+/// Form for adding another gateway with ChunUI CCEditSheetHeader & dirty tracking.
 struct AddBackendView: View {
     @EnvironmentObject private var store: AppStore
-    @Environment(\.dismiss) private var dismiss
 
     @State private var name = ""
     @State private var address = ""
@@ -312,9 +273,17 @@ struct AddBackendView: View {
     @State private var error: String?
     @State private var busy = false
 
+    private struct Draft: Equatable {
+        let name: String
+        let address: String
+        let token: String
+    }
+
+    private var currentDraft: Draft { Draft(name: name, address: address, token: token) }
+
     var body: some View {
         VStack(spacing: 0) {
-            DarkHeader(title: "添加服务器", leadingTitle: "取消", onLeading: { dismiss() })
+            CCEditSheetHeader(title: "添加服务器")
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -332,16 +301,16 @@ struct AddBackendView: View {
 
                     if let error {
                         Text(error)
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.danger)
+                            .ccText(font: .cc.sm, color: .cc.destructive)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    Button(action: save) {
+                    Button(action: {
+                        Task { if await performSave() { AppHelper.shared.dismissSheet() } }
+                    }) {
                         HStack(spacing: 8) {
                             if busy { ProgressView().tint(.white) }
                             Text(busy ? "正在连接" : "连接并切换")
-                                .font(.system(size: 15, weight: .semibold))
                         }
                     }
                     .buttonStyle(PrimaryButtonStyle())
@@ -349,36 +318,35 @@ struct AddBackendView: View {
                     .accessibilityIdentifier("servers.save")
 
                     Text("连接成功后会自动切换到新服务器；每个服务器的密钥分别存于系统钥匙串。")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.textSecondary)
+                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(16)
             }
         }
-        .background(Theme.bg)
+        .background(Color.cc.background)
+        .ccEditSheetDirty(currentDraft, baseline: Draft(name: "", address: "", token: ""))
+        .ccEditSheetSave { await performSave() }
     }
 
-    private func save() {
+    private func performSave() async -> Bool {
+        guard !busy else { return false }
         busy = true
         error = nil
-        Task { @MainActor in
-            let failure = await store.addBackend(name: name, urlString: address, token: token)
-            busy = false
-            if let failure {
-                error = failure
-                return
-            }
-            token = ""
-            dismiss()
+        let failure = await store.addBackend(name: name, urlString: address, token: token)
+        busy = false
+        if let failure {
+            error = failure
+            return false
         }
+        token = ""
+        return true
     }
 }
 
 /// Edits a saved gateway, including optional per-server default model (R-09).
 struct EditBackendView: View {
     @EnvironmentObject private var store: AppStore
-    @Environment(\.dismiss) private var dismiss
 
     let backend: Backend
 
@@ -386,19 +354,37 @@ struct EditBackendView: View {
     @State private var address: String
     @State private var token = ""
     @State private var selectedDefaultModelID: String
+    @State private var selectedTagColorHex: String?
     @State private var error: String?
     @State private var busy = false
 
+    private struct Draft: Equatable {
+        let name: String
+        let address: String
+        let token: String
+        let defaultModelID: String
+        let tagColorHex: String?
+    }
+
+    private let baseline: Draft
+
     init(backend: Backend) {
         self.backend = backend
+        let defModel = backend.defaultModelID ?? ""
         _name = State(initialValue: backend.name)
         _address = State(initialValue: backend.url)
-        _selectedDefaultModelID = State(initialValue: backend.defaultModelID ?? "")
+        _selectedDefaultModelID = State(initialValue: defModel)
+        _selectedTagColorHex = State(initialValue: backend.tagColorHex)
+        self.baseline = Draft(name: backend.name, address: backend.url, token: "", defaultModelID: defModel, tagColorHex: backend.tagColorHex)
+    }
+
+    private var currentDraft: Draft {
+        Draft(name: name, address: address, token: token, defaultModelID: selectedDefaultModelID, tagColorHex: selectedTagColorHex)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            DarkHeader(title: "编辑服务器", leadingTitle: "取消", onLeading: { dismiss() })
+            CCEditSheetHeader(title: "编辑服务器")
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -415,8 +401,7 @@ struct EditBackendView: View {
                     if !store.models.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("此服务器默认模型")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(Theme.textSecondary)
+                                .ccText(font: .cc.smBold, color: .cc.mutedForeground)
                             Picker("默认模型", selection: $selectedDefaultModelID) {
                                 Text("跟随全局默认").tag("")
                                 ForEach(store.models) { model in
@@ -427,22 +412,60 @@ struct EditBackendView: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 10)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
+                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("标签颜色（多服务器区分）")
+                            .ccText(font: .cc.smBold, color: .cc.mutedForeground)
+                        HStack(spacing: 10) {
+                            Button {
+                                selectedTagColorHex = nil
+                            } label: {
+                                Text("无")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(selectedTagColorHex == nil ? Color.cc.primaryForeground : Color.cc.mutedForeground)
+                                    .frame(width: 28, height: 28)
+                                    .background(Circle().fill(selectedTagColorHex == nil ? Color.cc.primary : Color.cc.card))
+                                    .overlay(Circle().stroke(Color.cc.border, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+
+                            ForEach(Backend.tagColorPalette, id: \.self) { hex in
+                                let swatch = Theme.tagColor(hex: hex) ?? Color.cc.primary
+                                let isSelected = selectedTagColorHex == hex
+                                Button {
+                                    selectedTagColorHex = hex
+                                } label: {
+                                    Circle()
+                                        .fill(swatch)
+                                        .frame(width: 28, height: 28)
+                                        .overlay(
+                                            Circle()
+                                                .stroke(Color.cc.foreground, lineWidth: isSelected ? 2.5 : 0)
+                                                .padding(-2)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("标签色 \(hex)")
+                            }
                         }
                     }
 
                     if let error {
                         Text(error)
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.danger)
+                            .ccText(font: .cc.sm, color: .cc.destructive)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    Button(action: save) {
+                    Button(action: {
+                        Task { if await performSave() { AppHelper.shared.dismissSheet() } }
+                    }) {
                         HStack(spacing: 8) {
                             if busy { ProgressView().tint(.white) }
                             Text(busy ? "正在保存" : "保存")
-                                .font(.system(size: 15, weight: .semibold))
                         }
                     }
                     .buttonStyle(PrimaryButtonStyle())
@@ -450,32 +473,33 @@ struct EditBackendView: View {
                     .accessibilityIdentifier("server.edit.save")
 
                     Text("修改地址或密钥时会先验证连接，验证失败不会改动原有配置。")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.textSecondary)
+                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(16)
             }
         }
-        .background(Theme.bg)
+        .background(Color.cc.background)
+        .ccEditSheetDirty(currentDraft, baseline: baseline)
+        .ccEditSheetSave { await performSave() }
     }
 
-    private func save() {
+    private func performSave() async -> Bool {
+        guard !busy else { return false }
         busy = true
         error = nil
-        Task { @MainActor in
-            let failure = await store.updateBackend(backend.id,
-                                                    name: name,
-                                                    urlString: address,
-                                                    token: token)
-            busy = false
-            if let failure {
-                error = failure
-                return
-            }
-            store.setBackendDefaultModel(selectedDefaultModelID.isEmpty ? nil : selectedDefaultModelID, for: backend.id)
-            token = ""
-            dismiss()
+        let failure = await store.updateBackend(backend.id,
+                                                name: name,
+                                                urlString: address,
+                                                token: token)
+        busy = false
+        if let failure {
+            error = failure
+            return false
         }
+        store.setBackendDefaultModel(selectedDefaultModelID.isEmpty ? nil : selectedDefaultModelID, for: backend.id)
+        store.setBackendTagColor(backendID: backend.id, hex: selectedTagColorHex)
+        token = ""
+        return true
     }
 }

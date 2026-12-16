@@ -9,6 +9,8 @@ struct ContextBreakdown: Equatable {
     let limit: Int
     let actualPromptTokens: Int
     let actualCompletionTokens: Int
+    var actualCacheReadTokens: Int = 0
+    var actualCacheWriteTokens: Int = 0
 
     var estimatedTotal: Int {
         systemEstimate + historyEstimate + attachmentsEstimate + draftEstimate
@@ -20,6 +22,18 @@ struct ContextBreakdown: Equatable {
 
     var hasActualUsage: Bool {
         actualTotal > 0
+    }
+
+    /// Cache hit ratio `cache_read / (input + cache_read) * 100`, or nil when no cache read data exists.
+    var cacheHitPercent: Double? {
+        let denom = actualPromptTokens + actualCacheReadTokens
+        guard actualCacheReadTokens > 0, denom > 0 else { return nil }
+        return Double(actualCacheReadTokens) / Double(denom) * 100.0
+    }
+
+    var cacheHitText: String {
+        guard let pct = cacheHitPercent else { return "—" }
+        return String(format: "%.1f%%", locale: Locale(identifier: "en_US_POSIX"), pct)
     }
 
     var displayTotal: Int {
@@ -41,7 +55,8 @@ enum ContextLimits {
 
     static func limit(forModel model: String) -> Int {
         let name = model.lowercased()
-        if name.contains("deepseek") || name.contains("gemini") { return 1_048_576 }
+        if name.contains("gemini") { return 1_048_576 }
+        if name.contains("deepseek") { return 131_072 }
         if name.contains("gpt-6") || name.contains("gpt-5") { return 400_000 }
         if name.contains("claude") { return 200_000 }
         if name.contains("glm") { return 200_000 }
@@ -119,7 +134,9 @@ enum ContextLimits {
             draftEstimate: draft,
             limit: maxTokens,
             actualPromptTokens: conversation?.promptTokens ?? 0,
-            actualCompletionTokens: conversation?.completionTokens ?? 0
+            actualCompletionTokens: conversation?.completionTokens ?? 0,
+            actualCacheReadTokens: conversation?.cacheReadTokens ?? 0,
+            actualCacheWriteTokens: conversation?.cacheWriteTokens ?? 0
         )
     }
 
@@ -145,6 +162,23 @@ enum ContextLimits {
             return (text.hasSuffix(".0") ? String(text.dropLast(2)) : text) + "k"
         }
         return grouped(Int(thousands)) + "k"
+    }
+
+    /// F-02 compact k/M formatting: <1000 raw, <100k 1-decimal k, <1M integer k, >=1M 1-decimal M.
+    static func abbreviated(_ tokens: Int) -> String {
+        let safe = max(tokens, 0)
+        if safe < 1_000 {
+            return "\(safe)"
+        }
+        if safe < 100_000 {
+            let text = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), Double(safe) / 1000.0)
+            return (text.hasSuffix(".0") ? String(text.dropLast(2)) : text) + "k"
+        }
+        if safe < 1_000_000 {
+            return "\(safe / 1000)k"
+        }
+        let text = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), Double(safe) / 1_000_000.0)
+        return (text.hasSuffix(".0") ? String(text.dropLast(2)) : text) + "M"
     }
 
     static func grouped(_ value: Int) -> String {

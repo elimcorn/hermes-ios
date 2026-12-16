@@ -11,6 +11,8 @@ enum LocalNotifications {
     // MARK: - UserDefaults keys (shared with DataTransfer & SettingsView)
     static let enabledKey = "notificationsEnabled"
     static let jobFailureKey = "jobFailureNotifications"
+    static let jobCompletionKey = "jobCompletionNotifications"
+    static let showPreviewKey = "notificationShowPreview"
     static let quietEnabledKey = "quietEnabled"
     static let quietStartKey = "quietStart"
     static let quietEndKey = "quietEnd"
@@ -25,6 +27,33 @@ enum LocalNotifications {
     static var isJobFailureEnabled: Bool {
         if UserDefaults.standard.object(forKey: jobFailureKey) == nil { return true }
         return UserDefaults.standard.bool(forKey: jobFailureKey)
+    }
+
+    static var isJobCompletionEnabled: Bool {
+        UserDefaults.standard.bool(forKey: jobCompletionKey)
+    }
+
+    /// C-13: Show first 80 chars of reply in notification body (default true).
+    static var isPreviewEnabled: Bool {
+        if UserDefaults.standard.object(forKey: showPreviewKey) == nil { return true }
+        return UserDefaults.standard.bool(forKey: showPreviewKey)
+    }
+
+    private static var notifiedRunIDs: Set<String> = []
+
+    /// C-13: Deduplicates notifications per runID so the same run never notifies twice.
+    static func shouldNotify(runID: String?) -> Bool {
+        guard let runID, !runID.isEmpty else { return true }
+        coalesceLock.lock(); defer { coalesceLock.unlock() }
+        return notifiedRunIDs.insert(runID).inserted
+    }
+
+    /// C-13: Builds notification body respecting the 80-char summary privacy toggle.
+    static func summaryBody(from rawText: String, showPreview: Bool = isPreviewEnabled) -> String {
+        guard showPreview else { return "有一条新回复" }
+        let flat = rawText.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !flat.isEmpty else { return "有一条新回复" }
+        return flat.count > 80 ? String(flat.prefix(80)) + "…" : flat
     }
 
     // MARK: - 10-minute per-conversation completion coalescing (R-10)
@@ -73,18 +102,24 @@ enum LocalNotifications {
         return approval ? "Hermes · \(short) · 需要授权" : "Hermes · \(short)"
     }
 
-    /// Coalesced background completion notification for a conversation.
+    /// Coalesced background completion notification for a conversation (C-13 muted & runID dedup).
     static func postCompletion(conversationID: String,
                                serverName: String?,
                                body: String,
-                               userInfo: [AnyHashable: Any] = [:]) {
-        guard isBackgroundCompletionEnabled else { return }
+                               userInfo: [AnyHashable: Any] = [:],
+                               runID: String? = nil,
+                               muted: Bool = false) {
+        guard isBackgroundCompletionEnabled, !muted else { return }
+        guard shouldNotify(runID: runID) else { return }
         let count = recordCompletionCount(for: conversationID)
-        let finalBody = count > 1 ? "\(count) 个任务已完成" : body
+        let previewBody = summaryBody(from: body)
+        let finalBody = count > 1 ? "\(count) 个任务已完成" : previewBody
         let identifier = "hermes.complete.\(conversationID)"
         post(title: title(serverName: serverName, approval: false),
              body: finalBody,
              identifier: identifier,
+             threadIdentifier: conversationID,
+             categoryIdentifier: "HERMES_COMPLETE",
              userInfo: userInfo,
              bypassCompletionToggle: true)
     }
@@ -106,9 +141,29 @@ enum LocalNotifications {
              bypassCompletionToggle: true)
     }
 
+    /// C-20: Optional scheduled cron job completion notification.
+    static func postJobCompletion(jobID: String, jobName: String, serverName: String?) {
+        guard isJobCompletionEnabled else { return }
+        post(title: title(serverName: serverName, approval: false),
+             body: "定时任务「\(jobName)」已完成",
+             identifier: "hermes.jobdone.\(jobID)",
+             userInfo: ["jobID": jobID],
+             bypassCompletionToggle: true)
+    }
+
+    static func registerCategories() {
+        let viewAction = UNNotificationAction(identifier: "HERMES_VIEW", title: "查看", options: [.foreground])
+        let retryAction = UNNotificationAction(identifier: "HERMES_RETRY", title: "重试", options: [.foreground])
+        let completeCat = UNNotificationCategory(identifier: "HERMES_COMPLETE", actions: [viewAction], intentIdentifiers: [])
+        let failCat = UNNotificationCategory(identifier: "HERMES_FAILED", actions: [retryAction, viewAction], intentIdentifiers: [])
+        UNUserNotificationCenter.current().setNotificationCategories([completeCat, failCat])
+    }
+
     static func post(title: String,
                      body: String,
                      identifier: String = UUID().uuidString,
+                     threadIdentifier: String? = nil,
+                     categoryIdentifier: String? = nil,
                      userInfo: [AnyHashable: Any] = [:],
                      bypassCompletionToggle: Bool = false) {
         guard bypassCompletionToggle || isBackgroundCompletionEnabled else { return }
@@ -122,6 +177,12 @@ enum LocalNotifications {
             let quiet = isQuietNow
             content.sound = quiet ? nil : .default
             if quiet { content.interruptionLevel = .passive }
+            if let threadIdentifier, !threadIdentifier.isEmpty {
+                content.threadIdentifier = threadIdentifier
+            }
+            if let categoryIdentifier, !categoryIdentifier.isEmpty {
+                content.categoryIdentifier = categoryIdentifier
+            }
             content.userInfo = userInfo
             center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
         }

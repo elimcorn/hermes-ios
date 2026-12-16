@@ -1,0 +1,2288 @@
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.25-界面改版与功能对齐.md' ../HermesPanel-1.24/CHANGELOG.md ./CHANGELOG.md
+--- ../HermesPanel-1.24/CHANGELOG.md	2026-12-15 14:56:21.322601352 +0000
++++ ./CHANGELOG.md	2026-12-15 17:23:27.327679834 +0000
+@@ -1,5 +1,18 @@
+ # 更新记录
+ 
++## 1.25 (Build 40) - 2026-12-15
++
++### 界面与图标改版（P0）
++- **小机器人图标与头像动画**：新增 `scripts/generate-app-icon.py` 生成默认/深色/Tinted 三套 1024×1024 App 图标；顶栏 `AvatarView` 改为矢量小机器人并在流式回复时以 `TimelineView` 播放轻量呼吸与眨眼动画，空闲或切后台自动静止。
++- **抽屉与导航重构**：移除顶栏右侧设置齿轮，在 `ConversationDrawer` 左下角新增固定设置按钮（预留 Home indicator 安全区）；重做左上角抽屉触发按钮（≥ 44×44pt）；抽屉顶部精简为整行“管理对话”入口。
++- **输入区空间优化**：重构输入栏为上方全宽 2–6 行自适应输入框 + 下方紧凑模型胶囊（短名截断）与附件/语音/发送操作栏。
++- **设置页二级信息架构**：将“外观”分段控件置顶，“网关版本”更名为“Hermes 版本”；拆出“对话设置”“存储”“通知”“诊断与更新”二级子页，首页仅展示精简入口与状态摘要。
++
++### 网关 `/v1` 功能对齐（P1）
++- **推理过程展示**：接入 `reasoning.available` 事件，消息气泡提供可折叠“思考过程”区块。
++- **实时子代理监控**：识别 `delegate`/`subagent` 工具调用并在消息内展示独立子代理任务状态条。
++- **工具调用详情与长输出折叠**：解析工具参数与输出，支持点击展开查看并在超过 320 字时提供折叠/展开切换。
++
+ ## 1.24 (Build 39) — ChunUI 完整接入与展示层统一
+ 
+ - **依赖与系统基线**：`deploymentTarget.iOS` 升至 `18.6`，在 `project.yml` 接入唯一设计系统依赖 `ChunUI`（`https://github.com/liseami/ChunUI`, `main`），CI 自动选用支持 Swift 6.2 / iOS 18.6+ 的最新 Xcode 与模拟器。
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.25-界面改版与功能对齐.md' ../HermesPanel-1.24/HermesPanel/Assets.xcassets/AppIcon.appiconset/Contents.json ./HermesPanel/Assets.xcassets/AppIcon.appiconset/Contents.json
+--- ../HermesPanel-1.24/HermesPanel/Assets.xcassets/AppIcon.appiconset/Contents.json	2026-12-15 14:45:21.420604250 +0000
++++ ./HermesPanel/Assets.xcassets/AppIcon.appiconset/Contents.json	2026-12-15 17:19:00.867679590 +0000
+@@ -5,10 +5,34 @@
+       "idiom": "universal",
+       "platform": "ios",
+       "size": "1024x1024"
++    },
++    {
++      "appearances": [
++        {
++          "appearance": "luminosity",
++          "value": "dark"
++        }
++      ],
++      "filename": "icon-1024-dark.png",
++      "idiom": "universal",
++      "platform": "ios",
++      "size": "1024x1024"
++    },
++    {
++      "appearances": [
++        {
++          "appearance": "luminosity",
++          "value": "tinted"
++        }
++      ],
++      "filename": "icon-1024-tinted.png",
++      "idiom": "universal",
++      "platform": "ios",
++      "size": "1024x1024"
+     }
+   ],
+   "info": {
+     "author": "xcode",
+     "version": 1
+   }
+-}
+\ No newline at end of file
++}
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.25-界面改版与功能对齐.md' ../HermesPanel-1.24/HermesPanel/Core/AppStore.swift ./HermesPanel/Core/AppStore.swift
+--- ../HermesPanel-1.24/HermesPanel/Core/AppStore.swift	2026-12-15 14:45:21.420604250 +0000
++++ ./HermesPanel/Core/AppStore.swift	2026-12-15 17:21:59.347679752 +0000
+@@ -1195,9 +1195,7 @@
+                         applyActivity(event, finished: true,
+                                       conversationID: conversationID, messageID: messageID)
+                     case let .reasoning(text):
+-                        // The typing bubble already says the model is busy; the text is
+-                        // only useful for a detailed reasoning view later.
+-                        _ = text
++                        appendReasoning(text, conversationID: conversationID, messageID: messageID)
+                     case let .approval(request):
+                         setApproval(request, conversationID: conversationID, messageID: messageID)
+                     case let .approvalResolved(requestID, _):
+@@ -1508,6 +1506,8 @@
+         let key = event.callID ?? "\(event.tool)-\(steps.count)"
+         if let index = steps.firstIndex(where: { $0.id == key }) {
+             if let preview = event.preview, !preview.isEmpty { steps[index].preview = preview }
++            if let args = event.arguments, !args.isEmpty { steps[index].arguments = args }
++            if let out = event.output, !out.isEmpty { steps[index].output = out }
+             if finished {
+                 steps[index].state = event.failed ? .failed : .done
+                 if let duration = event.duration, duration > 0 {
+@@ -1526,13 +1526,33 @@
+                                     preview: event.preview ?? "",
+                                     state: finished ? (event.failed ? .failed : .done) : .running,
+                                     duration: (event.duration ?? 0) > 0 ? event.duration : nil,
+-                                    startedAt: Date())
++                                    startedAt: Date(),
++                                    arguments: event.arguments,
++                                    output: event.output)
+             steps.append(step)
+         }
+         conversations[conversationIndex].messages[messageIndex].activity = steps
+         conversations[conversationIndex].updatedAt = Date()
+     }
+ 
++    private func appendReasoning(_ chunk: String, conversationID: String, messageID: String) {
++        let trimmed = chunk.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !trimmed.isEmpty,
++              let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
++              let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID })
++        else { return }
++        let existing = conversations[conversationIndex].messages[messageIndex].reasoning ?? ""
++        if existing.isEmpty {
++            conversations[conversationIndex].messages[messageIndex].reasoning = chunk
++        } else if chunk.hasPrefix(existing) {
++            // Gateway sent a cumulative reasoning snapshot instead of a delta.
++            conversations[conversationIndex].messages[messageIndex].reasoning = chunk
++        } else if !existing.hasSuffix(chunk) {
++            conversations[conversationIndex].messages[messageIndex].reasoning = existing + chunk
++        }
++        conversations[conversationIndex].updatedAt = Date()
++    }
++
+     private func setRunID(_ runID: String, conversationID: String, messageID: String) {
+         guard let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+               let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID })
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.25-界面改版与功能对齐.md' ../HermesPanel-1.24/HermesPanel/Core/Models.swift ./HermesPanel/Core/Models.swift
+--- ../HermesPanel-1.24/HermesPanel/Core/Models.swift	2026-12-15 14:45:21.421604250 +0000
++++ ./HermesPanel/Core/Models.swift	2026-12-15 17:21:59.345679752 +0000
+@@ -214,6 +214,9 @@
+     /// Instructions injected into this turn while it was running, shown so the
+     /// user can tell what was already sent. Never replayed as history.
+     var steers: [String]?
++    /// Model reasoning / chain-of-thought streamed via `reasoning.available`.
++    /// Shown in a collapsible section; never replayed as history.
++    var reasoning: String? = nil
+ 
+     /// Non-optional view over `activity`.
+     var steps: [TurnActivity] { activity ?? [] }
+@@ -235,15 +238,45 @@
+     var state: State = .running
+     var duration: Double?
+     var startedAt: Date?
++    /// Optional serialized tool call arguments for expandable inspection.
++    var arguments: String? = nil
++    /// Optional full tool output/result text for expandable inspection.
++    var output: String? = nil
+ 
+     var summary: String {
+-        let flat = preview
++        let source = preview.isEmpty ? (output ?? "") : preview
++        let flat = source
+             .replacingOccurrences(of: "\n", with: " ")
+             .trimmingCharacters(in: .whitespacesAndNewlines)
+         if flat.isEmpty { return "" }
+         return flat.count > 90 ? String(flat.prefix(90)) + "…" : flat
+     }
+ 
++    /// True when this step represents a delegated subagent / worker task.
++    var isSubagent: Bool {
++        let lower = tool.lowercased()
++        return lower.contains("delegate")
++            || lower.contains("subagent")
++            || lower.contains("sub_agent")
++            || lower.contains("spawn_agent")
++    }
++
++    /// Full expandable output text (prefers explicit `output`, falls back to full `preview`).
++    var detailText: String? {
++        let trimmedOut = output?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
++        if !trimmedOut.isEmpty { return trimmedOut }
++        let trimmedPreview = preview.trimmingCharacters(in: .whitespacesAndNewlines)
++        if trimmedPreview.count > 90 || trimmedPreview.contains("\n") {
++            return trimmedPreview
++        }
++        return nil
++    }
++
++    var hasExpandableDetail: Bool {
++        let hasArgs = !(arguments?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
++        return hasArgs || detailText != nil
++    }
++
+     var durationText: String? {
+         // The gateway may send 0 for an unmeasured call; treat it as unknown
+         // rather than showing a misleading "0ms".
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.25-界面改版与功能对齐.md' ../HermesPanel-1.24/HermesPanel/Core/RunEvents.swift ./HermesPanel/Core/RunEvents.swift
+--- ../HermesPanel-1.24/HermesPanel/Core/RunEvents.swift	2026-12-15 14:45:21.421604250 +0000
++++ ./HermesPanel/Core/RunEvents.swift	2026-12-15 17:21:59.345679752 +0000
+@@ -13,6 +13,8 @@
+     let preview: String?
+     let duration: Double?
+     let failed: Bool
++    var arguments: String? = nil
++    var output: String? = nil
+ }
+ 
+ /// A pending authorization request from the gateway (`approval.request` event or the
+@@ -376,11 +378,29 @@
+         let tool = (object["tool"] as? String) ?? (object["name"] as? String) ?? "tool"
+         let callID = (object["tool_call_id"] as? String) ?? (object["call_id"] as? String)
+         let preview = object["preview"] as? String
++        let arguments = stringifyField(object["arguments"] ?? object["args"] ?? object["input"])
++        let output = stringifyField(object["output"] ?? object["result"] ?? object["content"])
+         var duration: Double?
+         if let value = object["duration"] as? NSNumber { duration = value.doubleValue }
+         else if let value = object["duration"] as? Double { duration = value }
+         return ToolActivityEvent(callID: callID, tool: tool, preview: preview,
+-                                 duration: duration, failed: failed)
++                                 duration: duration, failed: failed,
++                                 arguments: arguments, output: output)
++    }
++
++    private func stringifyField(_ value: Any?) -> String? {
++        guard let value else { return nil }
++        if let str = value as? String {
++            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
++            return trimmed.isEmpty ? nil : trimmed
++        }
++        if JSONSerialization.isValidJSONObject(value),
++           let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]),
++           let str = String(data: data, encoding: .utf8) {
++            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
++            return trimmed.isEmpty ? nil : trimmed
++        }
++        return nil
+     }
+ 
+     /// Lenient: missing fields fall back to sensible defaults so a gateway that
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.25-界面改版与功能对齐.md' ../HermesPanel-1.24/HermesPanel/Core/Theme.swift ./HermesPanel/Core/Theme.swift
+--- ../HermesPanel-1.24/HermesPanel/Core/Theme.swift	2026-12-15 14:48:43.414602580 +0000
++++ ./HermesPanel/Core/Theme.swift	2026-12-15 17:19:33.176679616 +0000
+@@ -71,27 +71,130 @@
+     static var bubbleStroke: Color { Color.cc.border.opacity(0.75) }
+ }
+ 
++/// Hermes little-robot avatar matching the 1.25 App Icon.
++/// Animates lightly with `TimelineView` only while `isStreaming` is true and the view is active/visible;
++/// completely static when idle, off-screen, or backgrounded.
+ struct AvatarView: View {
+     var size: CGFloat = 34
++    var isStreaming: Bool = false
++
++    @Environment(\.scenePhase) private var scenePhase
++    @State private var isVisible = false
++
++    private var shouldAnimate: Bool {
++        isStreaming && isVisible && scenePhase == .active
++    }
+ 
+     var body: some View {
+-        ZStack {
++        Group {
++            if shouldAnimate {
++                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
++                    robotBadge(time: timeline.date.timeIntervalSinceReferenceDate, active: true)
++                }
++            } else {
++                robotBadge(time: 0, active: false)
++            }
++        }
++        .frame(width: size, height: size)
++        .onAppear { isVisible = true }
++        .onDisappear { isVisible = false }
++        .accessibilityIdentifier("chat.avatar")
++        .accessibilityLabel(isStreaming ? "Hermes 正在回复" : "Hermes 头像")
++    }
++
++    private func robotBadge(time: TimeInterval, active: Bool) -> some View {
++        // Gentle 1.6s breathing cycle for antenna orb & eye luminance, plus an occasional soft blink.
++        let pulse = active ? (0.5 + 0.5 * sin(time * (.pi * 2.0 / 1.6))) : 0.0
++        let blinkCycle = active ? time.truncatingRemainder(dividingBy: 3.4) : 0.0
++        let eyeScaleY: CGFloat = (active && blinkCycle > 3.22) ? 0.25 : 1.0
++        let orbScale: CGFloat = active ? (0.94 + 0.16 * pulse) : 1.0
++        let haloOpacity: Double = active ? (0.28 + 0.42 * pulse) : 0.0
++        let eyeOpacity: Double = active ? (0.82 + 0.18 * pulse) : 1.0
++
++        return ZStack {
+             Circle()
+                 .fill(
+                     LinearGradient(
+-                        colors: [Color.cc.primary.opacity(0.82), Color.cc.primary],
++                        colors: [Color.cc.primary.opacity(0.86), Color.cc.primary],
+                         startPoint: .topLeading,
+                         endPoint: .bottomTrailing
+                     )
+                 )
+-            Text("H")
+-                .font(.system(size: size * 0.46, weight: .bold, design: .rounded))
+-                .foregroundStyle(.white)
++
++            // Vector little robot matching AppIcon proportions
++            ZStack {
++                // Antenna pulse halo when streaming
++                Circle()
++                    .fill(Color(hex: 0x78ECFF).opacity(haloOpacity))
++                    .frame(width: size * 0.30, height: size * 0.30)
++                    .offset(y: -size * 0.30)
++                    .scaleEffect(orbScale)
++
++                // Antenna stem
++                Capsule()
++                    .fill(Color.white.opacity(0.94))
++                    .frame(width: max(1.4, size * 0.055), height: size * 0.15)
++                    .offset(y: -size * 0.21)
++
++                // Antenna orb
++                Circle()
++                    .fill(active ? Color(hex: 0x8CF2FF) : Color(hex: 0xB8F5FF))
++                    .overlay(Circle().stroke(Color.white, lineWidth: max(0.8, size * 0.025)))
++                    .frame(width: size * 0.135, height: size * 0.135)
++                    .scaleEffect(orbScale)
++                    .offset(y: -size * 0.30)
++
++                // Ear pods
++                HStack(spacing: size * 0.50) {
++                    RoundedRectangle(cornerRadius: size * 0.05, style: .continuous)
++                        .fill(Color.white.opacity(0.84))
++                        .frame(width: size * 0.095, height: size * 0.20)
++                    RoundedRectangle(cornerRadius: size * 0.05, style: .continuous)
++                        .fill(Color.white.opacity(0.84))
++                        .frame(width: size * 0.095, height: size * 0.20)
++                }
++                .offset(y: size * 0.06)
++
++                // Head shell
++                RoundedRectangle(cornerRadius: size * 0.18, style: .continuous)
++                    .fill(Color.white)
++                    .frame(width: size * 0.58, height: size * 0.46)
++                    .offset(y: size * 0.06)
++
++                // Dark visor
++                RoundedRectangle(cornerRadius: size * 0.11, style: .continuous)
++                    .fill(Color(hex: 0x12223E))
++                    .frame(width: size * 0.44, height: size * 0.28)
++                    .offset(y: size * 0.06)
++
++                // Eyes + smile inside visor
++                VStack(spacing: size * 0.035) {
++                    HStack(spacing: size * 0.085) {
++                        Capsule()
++                            .fill(Color(hex: 0x54E0FF).opacity(eyeOpacity))
++                            .frame(width: size * 0.085, height: size * 0.105)
++                            .scaleEffect(y: eyeScaleY)
++                        Capsule()
++                            .fill(Color(hex: 0x54E0FF).opacity(eyeOpacity))
++                            .frame(width: size * 0.085, height: size * 0.105)
++                            .scaleEffect(y: eyeScaleY)
++                    }
++                    Capsule()
++                        .fill(Color(hex: 0x76E4FF).opacity(0.92))
++                        .frame(width: size * 0.11, height: max(1.2, size * 0.032))
++                }
++                .offset(y: size * 0.065)
++            }
+         }
+         .frame(width: size, height: size)
+-        .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 1))
+-        .shadow(color: Color.cc.primary.opacity(0.24), radius: 6, y: 2)
+-        .accessibilityLabel("Hermes 头像")
++        .overlay(
++            Circle()
++                .stroke(
++                    active ? Color(hex: 0x8CF2FF).opacity(0.45 + 0.35 * pulse) : Color.white.opacity(0.22),
++                    lineWidth: active ? 1.5 : 1
++                )
++        )
++        .shadow(color: Color.cc.primary.opacity(active ? (0.28 + 0.18 * pulse) : 0.22), radius: 6, y: 2)
+     }
+ }
+ 
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.25-界面改版与功能对齐.md' ../HermesPanel-1.24/HermesPanel/Views/ChatView.swift ./HermesPanel/Views/ChatView.swift
+--- ../HermesPanel-1.24/HermesPanel/Views/ChatView.swift	2026-12-15 14:55:42.433601386 +0000
++++ ./HermesPanel/Views/ChatView.swift	2026-12-15 17:20:08.648679653 +0000
+@@ -84,7 +84,7 @@
+ 
+     private var pillTitle: String {
+         guard let name = activeModel?.displayName, !name.isEmpty else { return "模型" }
+-        return name.count > 12 ? String(name.prefix(12)) + "…" : name
++        return name.count > 10 ? String(name.prefix(10)) + "…" : name
+     }
+ 
+     /// The header shows the context usage only — no provider, no bot name.
+@@ -283,7 +283,7 @@
+     private var topBar: some View {
+         ZStack {
+             VStack(spacing: 2) {
+-                AvatarView(size: 30)
++                AvatarView(size: 32, isStreaming: isStreaming)
+                 Text(conversation?.title ?? "新对话")
+                     .font(.system(size: 15, weight: .semibold))
+                     .foregroundStyle(Theme.textPrimary)
+@@ -315,14 +315,14 @@
+                         .accessibilityIdentifier("chat.context.newConversation")
+                 }
+             }
+-            .frame(maxWidth: 210)
++            .frame(maxWidth: 224)
+             .padding(.top, 2)
+ 
+             HStack(spacing: 0) {
+                 if showsDrawerButton {
+                     Button {
+                         Keyboard.dismiss()
+-                        withAnimation(.easeOut(duration: 0.22)) { drawerOpen = true }
++                        withAnimation(CCMotion.reveal) { drawerOpen = true }
+                     } label: {
+                         HamburgerButton()
+                     }
+@@ -332,23 +332,10 @@
+                 }
+ 
+                 Spacer(minLength: 8)
+-
+-                Button {
+-                    showSettings = true
+-                } label: {
+-                    Image(systemName: "gearshape")
+-                        .font(.system(size: 18, weight: .semibold))
+-                        .foregroundStyle(Theme.textSecondary)
+-                        .frame(width: 34, height: 40)
+-                        .contentShape(Rectangle())
+-                }
+-                .buttonStyle(.plain)
+-                .accessibilityIdentifier("settings.button")
+-                .accessibilityLabel("设置")
+             }
+         }
+-        .padding(.horizontal, 12)
+-        .frame(height: 82)
++        .padding(.horizontal, 10)
++        .frame(height: 84)
+         .background(
+             LinearGradient(colors: [Theme.barBG, Theme.barBG.opacity(0.96)],
+                            startPoint: .top, endPoint: .bottom)
+@@ -577,52 +564,17 @@
+                 }
+             }
+ 
+-            HStack(alignment: .bottom, spacing: 8) {
+-                if attachmentsAllowed {
+-                    Menu {
+-                        Button {
+-                            showPhotoPicker = true
+-                        } label: {
+-                            Label("照片", systemImage: "photo")
+-                        }
+-                        Button {
+-                            showFilePicker = true
+-                        } label: {
+-                            Label("文件", systemImage: "folder")
+-                        }
+-                    } label: {
+-                        Image(systemName: "plus")
+-                            .font(.system(size: 18, weight: .semibold))
+-                            .foregroundStyle(.white)
+-                            .frame(width: 40, height: 40)
+-                            .background(Circle().fill(Theme.accent))
+-                    }
+-                    .accessibilityLabel("添加图片或文件")
+-                } else {
+-                    Button {
+-                        store.notice = "服务器会话暂不支持图片或文件，只能发送文字"
+-                    } label: {
+-                        Image(systemName: "plus")
+-                            .font(.system(size: 18, weight: .semibold))
+-                            .foregroundStyle(.white)
+-                            .frame(width: 40, height: 40)
+-                            .background(Circle().fill(Theme.accent.opacity(0.35)))
+-                    }
+-                    .buttonStyle(.plain)
+-                    .accessibilityLabel("当前服务器会话暂不支持附件")
+-                }
+-
+-                TextField("消息", text: $draft, axis: .vertical)
++            VStack(spacing: 6) {
++                TextField("给 Hermes 发消息…", text: $draft, axis: .vertical)
+                     .accessibilityIdentifier("chat.input")
+-                    .font(.system(size: 15))
++                    .font(.system(size: 15.5))
+                     .foregroundStyle(Theme.textPrimary)
+-                    .lineLimit(1...5)
++                    .lineLimit(2...6)
+                     .focused($inputFocused)
++                    .frame(minHeight: 46, alignment: .topLeading)
+                     .padding(.horizontal, 12)
+-                    .padding(.vertical, 9)
+-                    .background(
+-                        RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Theme.inputBG)
+-                    )
++                    .padding(.top, 10)
++                    .padding(.bottom, 4)
+                     .tint(Theme.accent)
+                     .simultaneousGesture(
+                         TapGesture().onEnded { closeModelPicker() }
+@@ -635,63 +587,120 @@
+                         }
+                     }
+ 
+-                Button {
+-                    UISelectionFeedbackGenerator().selectionChanged()
+-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+-                    // Keyboard + a tall picker would squeeze the transcript away.
+-                    inputFocused = false
+-                    withAnimation(.easeInOut(duration: 0.16)) {
+-                        showModelPicker.toggle()
++                HStack(spacing: 8) {
++                    if attachmentsAllowed {
++                        Menu {
++                            Button {
++                                showPhotoPicker = true
++                            } label: {
++                                Label("照片", systemImage: "photo")
++                            }
++                            Button {
++                                showFilePicker = true
++                            } label: {
++                                Label("文件", systemImage: "folder")
++                            }
++                        } label: {
++                            Image(systemName: "plus")
++                                .font(.system(size: 15, weight: .semibold))
++                                .foregroundStyle(Theme.textPrimary)
++                                .frame(width: 32, height: 32)
++                                .background(Circle().fill(Color.cc.card))
++                                .overlay(Circle().stroke(Color.cc.border, lineWidth: 1))
++                        }
++                        .accessibilityLabel("添加图片或文件")
++                    } else {
++                        Button {
++                            store.notice = "服务器会话暂不支持图片或文件，只能发送文字"
++                        } label: {
++                            Image(systemName: "plus")
++                                .font(.system(size: 15, weight: .semibold))
++                                .foregroundStyle(Theme.textSecondary.opacity(0.5))
++                                .frame(width: 32, height: 32)
++                                .background(Circle().fill(Color.cc.card.opacity(0.6)))
++                                .overlay(Circle().stroke(Color.cc.border.opacity(0.6), lineWidth: 1))
++                        }
++                        .buttonStyle(.plain)
++                        .accessibilityLabel("当前服务器会话暂不支持附件")
+                     }
+-                } label: {
+-                    HStack(spacing: 3) {
+-                        Text(pillTitle)
+-                            .font(.system(size: 10, weight: .semibold))
+-                            .foregroundStyle(Theme.textPrimary)
+-                            .lineLimit(1)
+-                        Image(systemName: showModelPicker ? "chevron.down" : "chevron.up")
+-                            .font(.system(size: 7, weight: .bold))
+-                            .foregroundStyle(Theme.textSecondary)
++
++                    Button {
++                        UISelectionFeedbackGenerator().selectionChanged()
++                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
++                        // Keyboard + a tall picker would squeeze the transcript away.
++                        inputFocused = false
++                        withAnimation(.easeInOut(duration: 0.16)) {
++                            showModelPicker.toggle()
++                        }
++                    } label: {
++                        HStack(spacing: 4) {
++                            Circle()
++                                .fill(Theme.accent)
++                                .frame(width: 5, height: 5)
++                            Text(pillTitle)
++                                .font(.system(size: 11, weight: .medium))
++                                .foregroundStyle(Theme.textSecondary)
++                                .lineLimit(1)
++                                .truncationMode(.tail)
++                            Image(systemName: showModelPicker ? "chevron.down" : "chevron.up")
++                                .font(.system(size: 8, weight: .bold))
++                                .foregroundStyle(Theme.textSecondary)
++                        }
++                        .padding(.horizontal, 9)
++                        .frame(height: 28)
++                        .frame(maxWidth: 132)
++                        .background(Capsule().fill(Color.cc.card))
++                        .overlay(Capsule().stroke(Color.cc.border, lineWidth: 1))
+                     }
+-                    .padding(.horizontal, 9)
+-                    .padding(.vertical, 8)
+-                    .background(Capsule().fill(Theme.inputBG))
+-                    .overlay(Capsule().stroke(Theme.stroke.opacity(0.06), lineWidth: 1))
+-                    .fixedSize(horizontal: true, vertical: false)
+-                }
+-                .accessibilityIdentifier("model.pill")
+-                .accessibilityLabel("当前模型 \(activeModel?.label ?? "未选择")")
++                    .buttonStyle(.plain)
++                    .accessibilityIdentifier("model.pill")
++                    .accessibilityLabel("当前模型 \(activeModel?.label ?? "未选择")")
+ 
+-                Button {
+-                    toggleVoiceInput()
+-                } label: {
+-                    Image(systemName: voice.isListening ? "stop.circle.fill" : "mic.fill")
+-                        .font(.system(size: 16, weight: .semibold))
+-                        .foregroundStyle(voice.isListening ? .white : Theme.textPrimary)
+-                        .frame(width: 36, height: 36)
+-                        .background(
+-                            Circle().fill(voice.isListening ? Theme.danger : Theme.inputBG)
+-                        )
++                    Spacer(minLength: 4)
++
++                    Button {
++                        toggleVoiceInput()
++                    } label: {
++                        Image(systemName: voice.isListening ? "stop.circle.fill" : "mic.fill")
++                            .font(.system(size: 14, weight: .semibold))
++                            .foregroundStyle(voice.isListening ? .white : Theme.textSecondary)
++                            .frame(width: 32, height: 32)
++                            .background(
++                                Circle().fill(voice.isListening ? Theme.danger : Color.cc.card)
++                            )
++                            .overlay(
++                                Circle().stroke(voice.isListening ? Color.clear : Color.cc.border, lineWidth: 1)
++                            )
++                    }
++                    .buttonStyle(.plain)
++                    .disabled(isStreaming || voice.isFinalizing)
++                    .opacity(isStreaming || voice.isFinalizing ? 0.45 : 1)
++                    .accessibilityLabel(voice.isListening ? "停止语音输入" : "语音输入")
++                    .accessibilityIdentifier("voice.mic")
++
++                    Button(action: sendOrStop) {
++                        Image(systemName: isStreaming ? "stop.fill" : "arrow.up")
++                            .font(.system(size: 15, weight: .bold))
++                            .foregroundStyle(.white)
++                            .frame(width: 34, height: 34)
++                            .background(
++                                Circle().fill(canSend || isStreaming ? Theme.accent : Theme.accent.opacity(0.35))
++                            )
++                    }
++                    .disabled((!canSend && !isStreaming) || voice.isFinalizing)
++                    .accessibilityLabel(isStreaming ? "停止" : "发送")
++                    .accessibilityIdentifier("chat.send")
+                 }
+-                .buttonStyle(.plain)
+-                .disabled(isStreaming || voice.isFinalizing)
+-                .opacity(isStreaming || voice.isFinalizing ? 0.45 : 1)
+-                .accessibilityLabel(voice.isListening ? "停止语音输入" : "语音输入")
+-                .accessibilityIdentifier("voice.mic")
+-
+-                Button(action: sendOrStop) {
+-                    Image(systemName: isStreaming ? "stop.fill" : "arrow.up")
+-                        .font(.system(size: 16, weight: .bold))
+-                        .foregroundStyle(.white)
+-                        .frame(width: 40, height: 40)
+-                        .background(
+-                            Circle().fill(canSend || isStreaming ? Theme.accent : Theme.accent.opacity(0.35))
+-                        )
+-                }
+-                .disabled((!canSend && !isStreaming) || voice.isFinalizing)
+-                .accessibilityLabel(isStreaming ? "停止" : "发送")
+-                .accessibilityIdentifier("chat.send")
++                .padding(.horizontal, 8)
++                .padding(.bottom, 8)
+             }
++            .background(
++                RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Theme.inputBG)
++            )
++            .overlay(
++                RoundedRectangle(cornerRadius: 20, style: .continuous)
++                    .stroke(Color.cc.border, lineWidth: 1)
++            )
+         }
+         .padding(.horizontal, 10)
+         .padding(.top, 8)
+@@ -1031,13 +1040,29 @@
+ /// Two bars in a circle, matching the Muse-style button in the approved design.
+ private struct HamburgerButton: View {
+     var body: some View {
+-        VStack(spacing: 5) {
+-            Capsule().fill(Theme.textPrimary).frame(width: 15, height: 1.8)
+-            Capsule().fill(Theme.textPrimary).frame(width: 15, height: 1.8)
+-        }
+-        .frame(width: 34, height: 34)
+-        .background(Circle().fill(Theme.inputBG))
+-        .contentShape(Circle())
++        ZStack {
++            RoundedRectangle(cornerRadius: 12, style: .continuous)
++                .fill(Color.cc.card)
++                .frame(width: 36, height: 36)
++                .overlay(
++                    RoundedRectangle(cornerRadius: 12, style: .continuous)
++                        .stroke(Color.cc.border, lineWidth: 1)
++                )
++
++            VStack(alignment: .leading, spacing: 4) {
++                Capsule()
++                    .fill(Theme.textPrimary)
++                    .frame(width: 15, height: 1.9)
++                Capsule()
++                    .fill(Theme.textPrimary)
++                    .frame(width: 11, height: 1.9)
++                Capsule()
++                    .fill(Theme.accent)
++                    .frame(width: 15, height: 1.9)
++            }
++        }
++        .frame(width: 44, height: 44)
++        .contentShape(Rectangle())
+     }
+ }
+ 
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.25-界面改版与功能对齐.md' ../HermesPanel-1.24/HermesPanel/Views/ConversationDrawer.swift ./HermesPanel/Views/ConversationDrawer.swift
+--- ../HermesPanel-1.24/HermesPanel/Views/ConversationDrawer.swift	2026-12-15 14:50:45.837601592 +0000
++++ ./HermesPanel/Views/ConversationDrawer.swift	2026-12-15 17:20:35.770679677 +0000
+@@ -23,6 +23,7 @@
+     let onLongPress: (Conversation, CGRect) -> Void
+     let onOpenServer: (ServerSession) -> Void
+     let onForkServer: (ServerSession) -> Void
++    let onOpenSettings: () -> Void
+ 
+     init(width: CGFloat,
+          frames: [String: CGRect],
+@@ -31,7 +32,8 @@
+          onNew: @escaping () -> Void,
+          onLongPress: @escaping (Conversation, CGRect) -> Void,
+          onOpenServer: @escaping (ServerSession) -> Void,
+-         onForkServer: @escaping (ServerSession) -> Void) {
++         onForkServer: @escaping (ServerSession) -> Void,
++         onOpenSettings: @escaping () -> Void = {}) {
+         self.width = width
+         self.frames = frames
+         self.onSelect = onSelect
+@@ -40,6 +42,7 @@
+         self.onLongPress = onLongPress
+         self.onOpenServer = onOpenServer
+         self.onForkServer = onForkServer
++        self.onOpenSettings = onOpenSettings
+     }
+ 
+     @State private var searchQuery = ""
+@@ -71,6 +74,16 @@
+             headerBar
+ 
+             if !selectMode {
++                searchBar
++                    .padding(.horizontal, 12)
++                    .padding(.top, 8)
++
++                if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
++                    searchControls
++                        .padding(.horizontal, 12)
++                        .padding(.top, 6)
++                }
++
+                 Button(action: onNew) {
+                     HStack(spacing: 8) {
+                         PikaIcon(PikaIcon.Name.plus, size: 15, color: .cc.primary)
+@@ -79,7 +92,7 @@
+                         Spacer(minLength: 0)
+                     }
+                     .padding(.horizontal, 12)
+-                    .frame(height: 44)
++                    .frame(height: 42)
+                     .background(
+                         RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card)
+                     )
+@@ -91,18 +104,9 @@
+                 }
+                 .buttonStyle(CCNeoPressStyle())
+                 .padding(.horizontal, 12)
++                .padding(.top, 8)
+                 .accessibilityIdentifier("drawer.new")
+                 .accessibilityLabel("新建对话")
+-
+-                searchBar
+-                    .padding(.horizontal, 12)
+-                    .padding(.top, 8)
+-
+-                if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+-                    searchControls
+-                        .padding(.horizontal, 12)
+-                        .padding(.top, 6)
+-                }
+             }
+ 
+             Rectangle()
+@@ -132,6 +136,8 @@
+ 
+             if selectMode {
+                 batchActionBar
++            } else {
++                drawerBottomBar
+             }
+         }
+         .frame(width: width)
+@@ -160,32 +166,97 @@
+     // MARK: - Header & Batch Mode (R-06)
+ 
+     private var headerBar: some View {
+-        HStack(spacing: 6) {
+-            Text(selectMode ? "已选 \(selectedIDs.count) 项" : "对话")
+-                .ccText(font: .cc.smBold, color: .cc.mutedForeground)
+-            Spacer(minLength: 6)
+-            if !selectMode, let backend = store.activeBackend {
+-                Text(backend.name.isEmpty ? "未命名服务器" : backend.name)
+-                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
+-                    .lineLimit(1)
+-                    .accessibilityIdentifier("drawer.server")
+-            }
+-            if trimmedQuery.isEmpty && !store.activeConversations.isEmpty {
+-                Button(selectMode ? "完成" : "选择") {
++        Group {
++            if selectMode {
++                HStack(spacing: 8) {
++                    Text("已选 \(selectedIDs.count) 项")
++                        .ccText(font: .cc.baseBold, color: .cc.foreground)
++                    Spacer(minLength: 6)
++                    Button("完成") {
++                        withAnimation(CCMotion.reveal) {
++                            selectMode = false
++                            selectedIDs.removeAll()
++                        }
++                    }
++                    .font(.cc.baseBold)
++                    .foregroundStyle(Color.cc.primary)
++                    .buttonStyle(.plain)
++                    .accessibilityIdentifier("drawer.selectMode")
++                }
++                .padding(.horizontal, 16)
++                .padding(.top, 14)
++                .padding(.bottom, 8)
++            } else {
++                Button {
+                     withAnimation(CCMotion.reveal) {
+-                        selectMode.toggle()
++                        selectMode = true
+                         selectedIDs.removeAll()
+                     }
++                } label: {
++                    HStack(spacing: 8) {
++                        PikaIcon(PikaIcon.Name.listChecklist, size: 15, color: .cc.foreground)
++                        Text("管理对话")
++                            .ccText(font: .cc.baseBold, color: .cc.foreground)
++                        Spacer(minLength: 0)
++                        if !store.activeConversations.isEmpty {
++                            Text("\(store.activeConversations.count)")
++                                .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                        }
++                    }
++                    .padding(.horizontal, 12)
++                    .frame(height: 40)
++                    .background(
++                        RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card)
++                    )
++                    .overlay(
++                        RoundedRectangle(cornerRadius: 12, style: .continuous)
++                            .stroke(Color.cc.border, lineWidth: 1)
++                    )
++                    .contentShape(Rectangle())
+                 }
+-                .font(.cc.smBold)
+-                .foregroundStyle(Color.cc.primary)
+-                .buttonStyle(.plain)
++                .buttonStyle(CCNeoPressStyle())
++                .disabled(store.activeConversations.isEmpty)
++                .opacity(store.activeConversations.isEmpty ? 0.5 : 1)
++                .padding(.horizontal, 12)
++                .padding(.top, 12)
+                 .accessibilityIdentifier("drawer.selectMode")
++                .accessibilityLabel("管理对话")
+             }
+         }
+-        .padding(.horizontal, 16)
+-        .padding(.top, 14)
+-        .padding(.bottom, 10)
++    }
++
++    private var drawerBottomBar: some View {
++        HStack(spacing: 0) {
++            Button(action: onOpenSettings) {
++                HStack(spacing: 8) {
++                    PikaIcon(PikaIcon.Name.settings, size: 17, color: .cc.foreground)
++                    Text("设置")
++                        .ccText(font: .cc.baseBold, color: .cc.foreground)
++                }
++                .padding(.horizontal, 14)
++                .frame(minWidth: 44, minHeight: 44)
++                .background(
++                    RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card)
++                )
++                .overlay(
++                    RoundedRectangle(cornerRadius: 12, style: .continuous)
++                        .stroke(Color.cc.border, lineWidth: 1)
++                )
++                .contentShape(Rectangle())
++            }
++            .buttonStyle(CCNeoPressStyle())
++            .accessibilityIdentifier("settings.button")
++            .accessibilityLabel("设置")
++
++            Spacer(minLength: 0)
++        }
++        .padding(.horizontal, 12)
++        .padding(.top, 8)
++        .padding(.bottom, 8)
++        .background(Color.cc.sidebarBg)
++        .overlay(alignment: .top) {
++            Rectangle().fill(Color.cc.border).frame(height: 1)
++        }
+     }
+ 
+     private var batchActionBar: some View {
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.25-界面改版与功能对齐.md' ../HermesPanel-1.24/HermesPanel/Views/MessageBubble.swift ./HermesPanel/Views/MessageBubble.swift
+--- ../HermesPanel-1.24/HermesPanel/Views/MessageBubble.swift	2026-12-15 14:55:13.879601406 +0000
++++ ./HermesPanel/Views/MessageBubble.swift	2026-12-15 17:22:29.035679778 +0000
+@@ -35,11 +35,18 @@
+ 
+     /// nil = follow the default (open while running, collapsed once finished).
+     @State private var expanded: Bool?
++    /// nil = follow the default (open while streaming with no answer text yet, collapsed once answer arrives).
++    @State private var reasoningExpanded: Bool?
++    /// Expanded tool-step IDs showing full arguments / output detail (2.2.6).
++    @State private var expandedStepIDs: Set<String> = []
++    /// Step IDs whose long output (> 320 chars) has been expanded in full.
++    @State private var fullOutputStepIDs: Set<String> = []
+     /// Measured height of the expanded step list, clamped so it scrolls inside a
+     /// bounded window instead of stretching the bubble without limit.
+     @State private var stepsHeight: CGFloat = 0
+ 
+-    private static let stepsMaxHeight: CGFloat = 156
++    private static let stepsMaxHeight: CGFloat = 220
++    private static let longOutputLimit: Int = 320
+ 
+     private var isUser: Bool { message.role == .user }
+     private var effectiveText: String { displayText ?? message.text }
+@@ -51,6 +58,12 @@
+             VStack(alignment: .leading, spacing: 7) {
+                 attachments
+ 
++                if let reasoning = message.reasoning, !reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
++                    reasoningSection(reasoning)
++                }
++
++                if !subagentSteps.isEmpty { subagentSection }
++
+                 if !message.steps.isEmpty { activitySection }
+ 
+                 if !message.steersList.isEmpty { steersBlock }
+@@ -196,36 +209,239 @@
+         return "执行了 \(steps.count) 步"
+     }
+ 
+-    private func activityRow(_ step: TurnActivity) -> some View {
+-        HStack(alignment: .top, spacing: 5) {
+-            Image(systemName: stepIcon(step))
+-                .font(.system(size: 9.5, weight: .semibold))
+-                .foregroundStyle(stepColor(step.state))
+-                .frame(width: 12, alignment: .center)
+-                .padding(.top, 1)
+-            VStack(alignment: .leading, spacing: 1) {
+-                Text(step.tool)
+-                    .font(.system(size: 11, weight: .semibold))
+-                    .foregroundStyle(Theme.textPrimary)
+-                    .lineLimit(1)
+-                if !step.summary.isEmpty {
+-                    Text(step.summary)
+-                        .font(.system(size: 10.5))
+-                        .foregroundStyle(step.state == .failed ? Theme.danger : Theme.textSecondary)
+-                        .lineLimit(2)
++    // MARK: - Reasoning Section (2.2.5)
++
++    private var isReasoningExpanded: Bool {
++        reasoningExpanded ?? (isStreaming && effectiveText.isEmpty)
++    }
++
++    private func reasoningSection(_ reasoning: String) -> some View {
++        let trimmed = reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
++        return VStack(alignment: .leading, spacing: 6) {
++            Button {
++                withAnimation(.easeInOut(duration: 0.18)) {
++                    reasoningExpanded = !isReasoningExpanded
++                }
++            } label: {
++                HStack(spacing: 5) {
++                    Image(systemName: "brain")
++                        .font(.system(size: 10, weight: .semibold))
++                        .foregroundStyle(Theme.accent)
++                    Text(isStreaming && effectiveText.isEmpty ? "正在思考…" : "思考过程")
++                        .font(.system(size: 10.5, weight: .semibold))
++                        .foregroundStyle(Theme.textSecondary)
++                    Text("· \(trimmed.count) 字")
++                        .font(.system(size: 10))
++                        .foregroundStyle(Theme.textSecondary.opacity(0.8))
++                    Image(systemName: isReasoningExpanded ? "chevron.up" : "chevron.down")
++                        .font(.system(size: 8.5, weight: .semibold))
++                        .foregroundStyle(Theme.textSecondary)
++                    Spacer(minLength: 0)
++                }
++                .contentShape(Rectangle())
++            }
++            .buttonStyle(.plain)
++            .accessibilityIdentifier("message.reasoning.toggle")
++
++            if isReasoningExpanded {
++                ScrollView(.vertical, showsIndicators: true) {
++                    Text(trimmed)
++                        .font(.system(size: 11.5))
++                        .foregroundStyle(Theme.textSecondary)
++                        .frame(maxWidth: .infinity, alignment: .leading)
+                         .fixedSize(horizontal: false, vertical: true)
++                        .textSelection(.enabled)
+                 }
++                .frame(maxHeight: 160)
++                .padding(.top, 2)
+             }
+-            Spacer(minLength: 4)
+-            if let duration = step.durationText {
+-                Text(duration)
+-                    .font(.system(size: 9.5))
+-                    .foregroundStyle(Theme.textSecondary)
++        }
++        .padding(.horizontal, 8)
++        .padding(.vertical, 6)
++        .background(
++            RoundedRectangle(cornerRadius: 10, style: .continuous)
++                .fill(Theme.accent.opacity(0.08))
++        )
++        .overlay(
++            RoundedRectangle(cornerRadius: 10, style: .continuous)
++                .stroke(Theme.accent.opacity(0.18), lineWidth: 0.75)
++        )
++    }
++
++    // MARK: - Live Subagents / Delegate Monitor (2.2.4)
++
++    private var subagentSteps: [TurnActivity] {
++        message.steps.filter(\.isSubagent)
++    }
++
++    private var subagentSection: some View {
++        let agents = subagentSteps
++        let activeCount = agents.filter { $0.state == .running }.count
++        let failedCount = agents.filter { $0.state == .failed }.count
++        let header: String = {
++            if activeCount > 0 { return "子代理运行中 · \(activeCount)/\(agents.count)" }
++            if failedCount > 0 { return "子代理任务 · \(agents.count) 项（有失败）" }
++            return "子代理任务 · \(agents.count) 项已完成"
++        }()
++
++        return VStack(alignment: .leading, spacing: 5) {
++            HStack(spacing: 5) {
++                Image(systemName: "person.2.fill")
++                    .font(.system(size: 10, weight: .semibold))
++                    .foregroundStyle(activeCount > 0 ? Theme.accent : (failedCount > 0 ? Theme.danger : Theme.online))
++                Text(header)
++                    .font(.system(size: 10.5, weight: .semibold))
++                    .foregroundStyle(Theme.textPrimary)
++                Spacer(minLength: 0)
++            }
++
++            ForEach(agents) { agent in
++                HStack(alignment: .top, spacing: 6) {
++                    Circle()
++                        .fill(agent.state == .running ? Theme.accent : (agent.state == .failed ? Theme.danger : Theme.online))
++                        .frame(width: 6, height: 6)
++                        .padding(.top, 4)
++                    VStack(alignment: .leading, spacing: 1) {
++                        Text(agent.tool)
++                            .font(.system(size: 10.5, weight: .semibold))
++                            .foregroundStyle(Theme.textPrimary)
++                            .lineLimit(1)
++                        if !agent.summary.isEmpty {
++                            Text(agent.summary)
++                                .font(.system(size: 10))
++                                .foregroundStyle(Theme.textSecondary)
++                                .lineLimit(2)
++                        }
++                    }
++                    Spacer(minLength: 4)
++                    if let duration = agent.durationText {
++                        Text(duration)
++                            .font(.system(size: 9.5))
++                            .foregroundStyle(Theme.textSecondary)
++                    }
++                }
++            }
++        }
++        .padding(.horizontal, 8)
++        .padding(.vertical, 6)
++        .background(
++            RoundedRectangle(cornerRadius: 10, style: .continuous)
++                .fill(Theme.stroke.opacity(0.06))
++        )
++        .accessibilityIdentifier("message.subagents")
++    }
++
++    // MARK: - Expandable Tool Step Row (2.2.6)
++
++    private func activityRow(_ step: TurnActivity) -> some View {
++        let isDetailOpen = expandedStepIDs.contains(step.id)
++        return VStack(alignment: .leading, spacing: 4) {
++            HStack(alignment: .top, spacing: 5) {
++                Image(systemName: stepIcon(step))
++                    .font(.system(size: 9.5, weight: .semibold))
++                    .foregroundStyle(stepColor(step.state))
++                    .frame(width: 12, alignment: .center)
+                     .padding(.top, 1)
++                VStack(alignment: .leading, spacing: 1) {
++                    HStack(spacing: 4) {
++                        Text(step.tool)
++                            .font(.system(size: 11, weight: .semibold))
++                            .foregroundStyle(Theme.textPrimary)
++                            .lineLimit(1)
++                        if step.hasExpandableDetail {
++                            Image(systemName: isDetailOpen ? "chevron.up" : "chevron.down")
++                                .font(.system(size: 8, weight: .semibold))
++                                .foregroundStyle(Theme.textSecondary)
++                        }
++                    }
++                    if !isDetailOpen, !step.summary.isEmpty {
++                        Text(step.summary)
++                            .font(.system(size: 10.5))
++                            .foregroundStyle(step.state == .failed ? Theme.danger : Theme.textSecondary)
++                            .lineLimit(2)
++                            .fixedSize(horizontal: false, vertical: true)
++                    }
++                }
++                Spacer(minLength: 4)
++                if let duration = step.durationText {
++                    Text(duration)
++                        .font(.system(size: 9.5))
++                        .foregroundStyle(Theme.textSecondary)
++                        .padding(.top, 1)
++                }
++            }
++            .contentShape(Rectangle())
++            .onTapGesture {
++                guard step.hasExpandableDetail else { return }
++                withAnimation(.easeInOut(duration: 0.16)) {
++                    if isDetailOpen {
++                        expandedStepIDs.remove(step.id)
++                    } else {
++                        expandedStepIDs.insert(step.id)
++                    }
++                }
++            }
++
++            if isDetailOpen {
++                stepDetailBox(step)
+             }
+         }
+     }
+ 
++    private func stepDetailBox(_ step: TurnActivity) -> some View {
++        let isFull = fullOutputStepIDs.contains(step.id)
++        return VStack(alignment: .leading, spacing: 6) {
++            if let args = step.arguments?.trimmingCharacters(in: .whitespacesAndNewlines), !args.isEmpty {
++                VStack(alignment: .leading, spacing: 2) {
++                    Text("参数")
++                        .font(.system(size: 9.5, weight: .semibold))
++                        .foregroundStyle(Theme.textSecondary)
++                    Text(args)
++                        .font(.system(size: 10, design: .monospaced))
++                        .foregroundStyle(Theme.textPrimary)
++                        .fixedSize(horizontal: false, vertical: true)
++                        .textSelection(.enabled)
++                }
++            }
++
++            if let detail = step.detailText, !detail.isEmpty {
++                let isLong = detail.count > Self.longOutputLimit
++                let shown = (isLong && !isFull) ? String(detail.prefix(Self.longOutputLimit)) + "…" : detail
++                VStack(alignment: .leading, spacing: 3) {
++                    Text("输出")
++                        .font(.system(size: 9.5, weight: .semibold))
++                        .foregroundStyle(Theme.textSecondary)
++                    Text(shown)
++                        .font(.system(size: 10, design: .monospaced))
++                        .foregroundStyle(step.state == .failed ? Theme.danger : Theme.textPrimary)
++                        .fixedSize(horizontal: false, vertical: true)
++                        .textSelection(.enabled)
++                    if isLong {
++                        Button(isFull ? "收起长输出" : "展开全部（\(detail.count) 字）") {
++                            withAnimation(.easeInOut(duration: 0.15)) {
++                                if isFull {
++                                    fullOutputStepIDs.remove(step.id)
++                                } else {
++                                    fullOutputStepIDs.insert(step.id)
++                                }
++                            }
++                        }
++                        .font(.system(size: 10, weight: .semibold))
++                        .foregroundStyle(Theme.accent)
++                        .buttonStyle(.plain)
++                    }
++                }
++            }
++        }
++        .padding(7)
++        .frame(maxWidth: .infinity, alignment: .leading)
++        .background(
++            RoundedRectangle(cornerRadius: 8, style: .continuous)
++                .fill(Theme.codeBG)
++        )
++        .padding(.leading, 17)
++    }
++
+     private func stepColor(_ state: TurnActivity.State) -> Color {
+         switch state {
+         case .running: return Theme.accent
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.25-界面改版与功能对齐.md' ../HermesPanel-1.24/HermesPanel/Views/RootView.swift ./HermesPanel/Views/RootView.swift
+--- ../HermesPanel-1.24/HermesPanel/Views/RootView.swift	2026-12-15 14:50:41.384601602 +0000
++++ ./HermesPanel/Views/RootView.swift	2026-12-15 17:20:35.771679677 +0000
+@@ -53,6 +53,10 @@
+                                            onForkServer: { session in
+                                                Keyboard.dismiss()
+                                                Task { await store.forkServerSession(sessionID: session.id) }
++                                           },
++                                           onOpenSettings: {
++                                               Keyboard.dismiss()
++                                               showSettings = true
+                                            })
+                         ChatView(drawerOpen: $drawerOpen,
+                                  showSettings: $showSettings,
+@@ -236,6 +240,11 @@
+                                    Keyboard.dismiss()
+                                    drawerOpen = false
+                                    Task { await store.forkServerSession(sessionID: session.id) }
++                               },
++                               onOpenSettings: {
++                                   Keyboard.dismiss()
++                                   drawerOpen = false
++                                   showSettings = true
+                                })
+                 .transition(.move(edge: .leading))
+         }
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.25-界面改版与功能对齐.md' ../HermesPanel-1.24/HermesPanel/Views/SettingsView.swift ./HermesPanel/Views/SettingsView.swift
+--- ../HermesPanel-1.24/HermesPanel/Views/SettingsView.swift	2026-12-15 14:52:11.542601540 +0000
++++ ./HermesPanel/Views/SettingsView.swift	2026-12-15 17:21:16.358679713 +0000
+@@ -4,8 +4,8 @@
+ import UserNotifications
+ import ChunUI
+ 
+-/// Settings screen built with ChunUI CCFormSection / CCFormRow / CCSegmentedControl,
+-/// imperative BottomAlert confirmations, and UIKit share sheets.
++/// Settings hub built with ChunUI CCFormSection / CCFormRow / CCSegmentedControl,
++/// two-level navigation sub-pages, imperative BottomAlert confirmations, and UIKit share sheets.
+ struct SettingsView: View {
+     @EnvironmentObject private var store: AppStore
+ 
+@@ -28,11 +28,15 @@
+     enum Route {
+         case root
+         case models
++        case conversation
+         case archive
+         case server
+         case capabilities
+         case routines
+         case servers
++        case storage
++        case notifications
++        case diagnostics
+     }
+ 
+     var body: some View {
+@@ -45,6 +49,8 @@
+             case .models:
+                 ModelManagementView(onBack: { route = .root })
+                     .environmentObject(store)
++            case .conversation:
++                conversationSubpage
+             case .archive:
+                 ArchiveView(onBack: { route = .root })
+                     .environmentObject(store)
+@@ -60,14 +66,49 @@
+             case .servers:
+                 BackendsView(onBack: { route = .root })
+                     .environmentObject(store)
++            case .storage:
++                storageSubpage
++            case .notifications:
++                notificationsSubpage
++            case .diagnostics:
++                diagnosticsSubpage
++            }
++        }
++        .fileImporter(isPresented: $showBackupPicker, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
++            guard case let .success(urls) = result, let url = urls.first else { return }
++            let scoped = url.startAccessingSecurityScopedResource()
++            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
++            do {
++                let package = try DataTransfer.decodeBackup(Data(contentsOf: url))
++                AppHelper.shared.showBottomAlert(
++                    title: "导入备份？",
++                    message: "\(package.conversationCount) 个对话、\(package.servers.count) 台服务器。系统会先备份当前数据；备份不含访问密钥。",
++                    actions: [
++                        CCAlertAction(title: "导入并替换本机存档", role: .destructive) {
++                            do {
++                                let msg = try store.importBackupData(try DataTransfer.encode(package))
++                                CCToastCenter.shared.show(.success, msg)
++                            } catch {
++                                CCToastCenter.shared.show(.error, "备份导入失败：\(error.localizedDescription)")
++                            }
++                        }
++                    ]
++                )
++            } catch {
++                CCToastCenter.shared.show(.error, "无法导入备份：\(error.localizedDescription)")
+             }
+         }
+         .onAppear {
+-            if ProcessInfo.processInfo.arguments.contains("-uiDemoConnect") { route = .server }
+-            if ProcessInfo.processInfo.arguments.contains("-uiDemoCapabilities") { route = .capabilities }
+-            if ProcessInfo.processInfo.arguments.contains("-uiDemoRoutines") { route = .routines }
+-            if ProcessInfo.processInfo.arguments.contains("-uiDemoArchive") { route = .archive }
+-            if ProcessInfo.processInfo.arguments.contains("-uiDemoServers") { route = .servers }
++            let args = ProcessInfo.processInfo.arguments
++            if args.contains("-uiDemoConnect") { route = .server }
++            if args.contains("-uiDemoCapabilities") { route = .capabilities }
++            if args.contains("-uiDemoRoutines") { route = .routines }
++            if args.contains("-uiDemoArchive") { route = .archive }
++            if args.contains("-uiDemoServers") { route = .servers }
++            if args.contains("-uiDemoConversation") { route = .conversation }
++            if args.contains("-uiDemoStorage") { route = .storage }
++            if args.contains("-uiDemoNotifications") { route = .notifications }
++            if args.contains("-uiDemoDiagnostics") { route = .diagnostics }
+         }
+         .task {
+             await refreshStorageAndNotificationStatus()
+@@ -86,7 +127,14 @@
+         return "Hermes Panel \(version) (\(build))"
+     }
+ 
+-    // MARK: - Root
++    private var notificationSummaryText: String {
++        if notificationAuthStatus == .denied { return "未授权" }
++        if !notificationsEnabled && !jobFailureNotifications { return "已关闭" }
++        if quietEnabled { return "免打扰 \(quietStart)–\(quietEnd)" }
++        return "已开启"
++    }
++
++    // MARK: - Root Hub (One-Screen Compact IA)
+ 
+     private var rootView: some View {
+         VStack(spacing: 0) {
+@@ -95,17 +143,33 @@
+             })
+ 
+             ScrollView {
+-                VStack(alignment: .leading, spacing: 18) {
++                VStack(alignment: .leading, spacing: 16) {
++                    // 1. 外观（置顶）
++                    VStack(alignment: .leading, spacing: 8) {
++                        SectionTitle("外观")
++                        CCSegmentedControl(
++                            selection: Binding(
++                                get: { store.appearance },
++                                set: { store.setAppearance($0) }
++                            ),
++                            items: AppAppearance.allCases.map { ($0, $0.title) }
++                        )
++                        .accessibilityIdentifier("settings.appearance")
++                    }
++
++                    // 2. 服务器
+                     CCFormSection(
+                         "服务器",
+                         footer: "客户端最低版本：\(GatewayCapabilities.minimumVersion) · 协议 \(GatewayCapabilities.requiredProtocol)"
+                     ) {
+                         CCFormRow(
+-                            "网关版本",
++                            "Hermes 版本",
+                             icon: nil,
+                             value: store.gatewayCapabilities.version ?? "未提供",
+                             chevron: false
+                         )
++                        .accessibilityIdentifier("settings.hermesVersion")
++
+                         CCFormRow(
+                             "服务器",
+                             icon: nil,
+@@ -117,19 +181,30 @@
+                         .accessibilityIdentifier("settings.servers")
+                     }
+ 
+-                    CCFormSection("模型") {
++                    // 3. 对话与模型
++                    CCFormSection("对话与模型") {
+                         CCFormRow(
+                             "模型管理",
+                             icon: nil,
+-                            value: "\(store.models.count)",
+-                            divider: false
++                            value: "\(store.models.count)"
+                         ) {
+                             route = .models
+                         }
+                         .accessibilityIdentifier("settings.models")
++
++                        CCFormRow(
++                            "对话设置",
++                            icon: nil,
++                            value: "保留 \(store.imageTurnBudget) 轮图片",
++                            divider: false
++                        ) {
++                            route = .conversation
++                        }
++                        .accessibilityIdentifier("settings.conversation")
+                     }
+ 
+-                    CCFormSection("服务器能力") {
++                    // 4. 功能
++                    CCFormSection("功能") {
+                         CCFormRow(
+                             "技能与工具",
+                             icon: nil,
+@@ -142,15 +217,12 @@
+                         CCFormRow(
+                             "定时任务",
+                             icon: nil,
+-                            value: store.jobsLoaded ? "\(store.jobs.count)" : nil,
+-                            divider: false
++                            value: store.jobsLoaded ? "\(store.jobs.count)" : nil
+                         ) {
+                             route = .routines
+                         }
+                         .accessibilityIdentifier("settings.routines")
+-                    }
+ 
+-                    CCFormSection("归档") {
+                         CCFormRow(
+                             "已归档的对话",
+                             icon: nil,
+@@ -159,13 +231,90 @@
+                         ) {
+                             route = .archive
+                         }
++                        .accessibilityIdentifier("settings.archive")
+                     }
+ 
+-                    CCFormSection("对话") {
++                    // 5. 本机
++                    CCFormSection("本机") {
++                        CCFormRow(
++                            "存储",
++                            icon: nil,
++                            value: mediaCacheSizeText
++                        ) {
++                            route = .storage
++                        }
++                        .accessibilityIdentifier("settings.storage")
++
++                        CCFormRow(
++                            "通知",
++                            icon: nil,
++                            value: notificationSummaryText
++                        ) {
++                            route = .notifications
++                        }
++                        .accessibilityIdentifier("settings.notifications")
++
++                        CCFormRow(
++                            "诊断与更新",
++                            icon: nil,
++                            value: updates.available != nil ? "有新版本" : nil,
++                            divider: false
++                        ) {
++                            route = .diagnostics
++                        }
++                        .accessibilityIdentifier("settings.diagnostics")
++                    }
++
++                    Text(appVersionText)
++                        .ccText(font: .cc.sm, color: .cc.mutedForeground.opacity(0.75))
++                        .frame(maxWidth: .infinity, alignment: .center)
++                        .padding(.top, 4)
++                }
++                .padding(.horizontal, 14)
++                .padding(.top, 14)
++                .padding(.bottom, 28)
++            }
++        }
++    }
++
++    // MARK: - Sub-page: 对话设置
++
++    private var conversationSubpage: some View {
++        VStack(spacing: 0) {
++            DarkHeader(title: "对话设置", leadingTitle: "返回", onLeading: {
++                route = .root
++            })
++
++            ScrollView {
++                VStack(alignment: .leading, spacing: 16) {
++                    CCFormSection(
++                        "图片上下文",
++                        footer: "仅控制发送给模型的最近图片轮数，本地消息中的原图不会被删除。"
++                    ) {
+                         imageBudgetRow
+                     }
++                }
++                .padding(.horizontal, 14)
++                .padding(.top, 14)
++                .padding(.bottom, 28)
++            }
++        }
++    }
++
++    // MARK: - Sub-page: 存储
+ 
+-                    CCFormSection("存储") {
++    private var storageSubpage: some View {
++        VStack(spacing: 0) {
++            DarkHeader(title: "存储", leadingTitle: "返回", onLeading: {
++                route = .root
++            })
++
++            ScrollView {
++                VStack(alignment: .leading, spacing: 16) {
++                    CCFormSection(
++                        "本机缓存与草稿",
++                        footer: "清理缓存不会影响服务器会话与本地文字聊天记录。"
++                    ) {
+                         CCFormRow(
+                             "清理媒体缓存",
+                             icon: nil,
+@@ -206,10 +355,72 @@
+                         .opacity(store.drafts.isEmpty ? 0.5 : 1)
+                         .accessibilityIdentifier("settings.storage.clearDrafts")
+                     }
++                }
++                .padding(.horizontal, 14)
++                .padding(.top, 14)
++                .padding(.bottom, 28)
++            }
++        }
++        .task {
++            mediaCacheSizeText = MediaCache.shared.formattedSize()
++        }
++    }
++
++    // MARK: - Sub-page: 通知
++
++    private var notificationsSubpage: some View {
++        VStack(spacing: 0) {
++            DarkHeader(title: "通知", leadingTitle: "返回", onLeading: {
++                route = .root
++            })
+ 
++            ScrollView {
++                VStack(alignment: .leading, spacing: 16) {
+                     notificationsSection
++                }
++                .padding(.horizontal, 14)
++                .padding(.top, 14)
++                .padding(.bottom, 28)
++            }
++        }
++        .task {
++            notificationAuthStatus = await LocalNotifications.authorizationStatus()
++        }
++    }
+ 
+-                    CCFormSection("诊断与更新") {
++    // MARK: - Sub-page: 诊断与更新
++
++    private var diagnosticsSubpage: some View {
++        VStack(spacing: 0) {
++            DarkHeader(title: "诊断与更新", leadingTitle: "返回", onLeading: {
++                route = .root
++            })
++
++            ScrollView {
++                VStack(alignment: .leading, spacing: 16) {
++                    if let update = updates.available {
++                        VStack(alignment: .leading, spacing: 8) {
++                            Text("发现新版本 Build \(update.build)")
++                                .ccText(font: .cc.baseBold, color: .cc.foreground)
++                            Text(update.releaseNotes)
++                                .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                            HStack {
++                                Link("在浏览器中下载", destination: update.downloadURL)
++                                    .font(.cc.smBold)
++                                    .foregroundStyle(Color.cc.primary)
++                                Spacer()
++                                Button("跳过此版本") { updates.skip() }
++                                    .font(.cc.sm)
++                                    .foregroundStyle(Color.cc.mutedForeground)
++                            }
++                        }
++                        .padding(14)
++                        .background(Color.cc.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
++                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
++                        .accessibilityIdentifier("settings.update.available")
++                    }
++
++                    CCFormSection("诊断日志") {
+                         CCFormRow("导出诊断信息", icon: nil, subtitle: "最近 500 条脱敏事件") {
+                             ChunUIBridge.presentShareSheet(items: [Diagnostics.shared.export()])
+                         }
+@@ -220,7 +431,7 @@
+                         }
+                         .accessibilityIdentifier("settings.crash.export")
+ 
+-                        CCFormRow("清空诊断日志", icon: nil, subtitle: "仅清除本机日志") {
++                        CCFormRow("清空诊断日志", icon: nil, subtitle: "仅清除本机日志", divider: false) {
+                             AppHelper.shared.showBottomAlert(
+                                 title: "清空本机诊断日志？",
+                                 message: "仅删除本机诊断记录，不影响对话与设置。",
+@@ -233,7 +444,9 @@
+                             )
+                         }
+                         .accessibilityIdentifier("settings.diagnostics.clear")
++                    }
+ 
++                    CCFormSection("数据备份") {
+                         CCFormRow("导出完整备份", icon: nil, subtitle: "会话、设置和服务器信息，不含密钥") {
+                             do {
+                                 let data = try store.exportBackupData()
+@@ -252,73 +465,16 @@
+                         .accessibilityIdentifier("settings.backup.import")
+                     }
+ 
+-                    if let update = updates.available {
+-                        VStack(alignment: .leading, spacing: 8) {
+-                            Text("发现新版本 Build \(update.build)")
+-                                .ccText(font: .cc.baseBold, color: .cc.foreground)
+-                            Text(update.releaseNotes)
+-                                .ccText(font: .cc.sm, color: .cc.mutedForeground)
+-                            HStack {
+-                                Link("在浏览器中下载", destination: update.downloadURL)
+-                                    .font(.cc.smBold)
+-                                    .foregroundStyle(Color.cc.primary)
+-                                Spacer()
+-                                Button("跳过此版本") { updates.skip() }
+-                                    .font(.cc.sm)
+-                                    .foregroundStyle(Color.cc.mutedForeground)
+-                            }
+-                        }
+-                        .padding(14)
+-                        .background(Color.cc.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+-                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
+-                        .accessibilityIdentifier("settings.update.available")
+-                    }
+-
+-                    VStack(alignment: .leading, spacing: 8) {
+-                        SectionTitle("外观")
+-                        CCSegmentedControl(
+-                            selection: Binding(
+-                                get: { store.appearance },
+-                                set: { store.setAppearance($0) }
+-                            ),
+-                            items: AppAppearance.allCases.map { ($0, $0.title) }
+-                        )
+-                    }
+-
+                     Text(appVersionText)
+                         .ccText(font: .cc.sm, color: .cc.mutedForeground.opacity(0.75))
+                         .frame(maxWidth: .infinity, alignment: .center)
+-                        .padding(.top, 8)
++                        .padding(.top, 4)
+                 }
+                 .padding(.horizontal, 14)
+                 .padding(.top, 14)
+                 .padding(.bottom, 28)
+             }
+         }
+-        .fileImporter(isPresented: $showBackupPicker, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
+-            guard case let .success(urls) = result, let url = urls.first else { return }
+-            let scoped = url.startAccessingSecurityScopedResource()
+-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+-            do {
+-                let package = try DataTransfer.decodeBackup(Data(contentsOf: url))
+-                AppHelper.shared.showBottomAlert(
+-                    title: "导入备份？",
+-                    message: "\(package.conversationCount) 个对话、\(package.servers.count) 台服务器。系统会先备份当前数据；备份不含访问密钥。",
+-                    actions: [
+-                        CCAlertAction(title: "导入并替换本机存档", role: .destructive) {
+-                            do {
+-                                let msg = try store.importBackupData(try DataTransfer.encode(package))
+-                                CCToastCenter.shared.show(.success, msg)
+-                            } catch {
+-                                CCToastCenter.shared.show(.error, "备份导入失败：\(error.localizedDescription)")
+-                            }
+-                        }
+-                    ]
+-                )
+-            } catch {
+-                CCToastCenter.shared.show(.error, "无法导入备份：\(error.localizedDescription)")
+-            }
+-        }
+     }
+ 
+     // MARK: - R-10 Notifications Section
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.25-界面改版与功能对齐.md' ../HermesPanel-1.24/HermesPanelTests/PanelTestsV125.swift ./HermesPanelTests/PanelTestsV125.swift
+--- ../HermesPanel-1.24/HermesPanelTests/PanelTestsV125.swift	1970-01-01 00:00:00.000000000 +0000
++++ ./HermesPanelTests/PanelTestsV125.swift	2026-12-15 17:23:08.255679813 +0000
+@@ -0,0 +1,108 @@
++import XCTest
++@testable import HermesPanel
++
++final class PanelTestsV125: XCTestCase {
++    func testRunEventParserExtractsReasoningAndToolDetails() {
++        let sse = """
++        data: {"event":"reasoning.available","seq":1,"text":"Step 1: check files"}
++        data: {"event":"tool.started","seq":2,"tool":"delegate_task","tool_call_id":"call_1","preview":"Inspecting repository","arguments":{"target":"HermesPanel"}}
++        data: {"event":"tool.completed","seq":3,"tool":"delegate_task","tool_call_id":"call_1","preview":"Done","output":"Found 14 SwiftUI views","duration":1.25}
++        """
++
++        let frames = RunEventParser.parse(sse)
++        XCTAssertEqual(frames.count, 3)
++
++        if case let .reasoning(text) = frames[0].kind {
++            XCTAssertEqual(text, "Step 1: check files")
++        } else {
++            XCTFail("Expected reasoning frame")
++        }
++
++        if case let .toolStarted(event) = frames[1].kind {
++            XCTAssertEqual(event.tool, "delegate_task")
++            XCTAssertEqual(event.callID, "call_1")
++            XCTAssertTrue(event.arguments?.contains("HermesPanel") == true)
++        } else {
++            XCTFail("Expected toolStarted frame")
++        }
++
++        if case let .toolCompleted(event) = frames[2].kind {
++            XCTAssertEqual(event.tool, "delegate_task")
++            XCTAssertEqual(event.output, "Found 14 SwiftUI views")
++            XCTAssertEqual(event.duration ?? 0, 1.25, accuracy: 0.001)
++            XCTAssertFalse(event.failed)
++        } else {
++            XCTFail("Expected toolCompleted frame")
++        }
++    }
++
++    func testTurnActivitySubagentDetectionAndExpandableDetail() {
++        let subagent = TurnActivity(
++            id: "sub-1",
++            tool: "delegate_task",
++            preview: "Short preview",
++            state: .done,
++            duration: 2.0,
++            arguments: "{\"task\":\"audit\"}",
++            output: "Full detailed output from delegated worker"
++        )
++        XCTAssertTrue(subagent.isSubagent)
++        XCTAssertTrue(subagent.hasExpandableDetail)
++        XCTAssertEqual(subagent.detailText, "Full detailed output from delegated worker")
++
++        let regular = TurnActivity(
++            id: "tool-1",
++            tool: "read_file",
++            preview: "short",
++            state: .done
++        )
++        XCTAssertFalse(regular.isSubagent)
++        XCTAssertFalse(regular.hasExpandableDetail)
++        XCTAssertNil(regular.detailText)
++
++        let longPreview = String(repeating: "a", count: 140)
++        let longTool = TurnActivity(
++            id: "tool-2",
++            tool: "terminal",
++            preview: longPreview,
++            state: .done
++        )
++        XCTAssertTrue(longTool.hasExpandableDetail)
++        XCTAssertEqual(longTool.detailText, longPreview)
++    }
++
++    func testChatMessageReasoningCodableBackwardCompatibility() throws {
++        // Legacy archive JSON without `reasoning`, `arguments`, or `output` keys must still decode cleanly.
++        let legacyJSON = """
++        {
++          "id": "m1",
++          "role": "assistant",
++          "text": "Hello",
++          "date": 0,
++          "attachments": [],
++          "failed": false,
++          "activity": [
++            {
++              "id": "a1",
++              "tool": "web_search",
++              "preview": "swiftui",
++              "state": "done"
++            }
++          ]
++        }
++        """.data(using: .utf8)!
++
++        let decoded = try JSONDecoder().decode(ChatMessage.self, from: legacyJSON)
++        XCTAssertNil(decoded.reasoning)
++        XCTAssertEqual(decoded.steps.count, 1)
++        XCTAssertNil(decoded.steps[0].arguments)
++        XCTAssertNil(decoded.steps[0].output)
++
++        // Round-trip with reasoning populated
++        var modern = decoded
++        modern.reasoning = "Thinking through options..."
++        let data = try JSONEncoder().encode(modern)
++        let roundTripped = try JSONDecoder().decode(ChatMessage.self, from: data)
++        XCTAssertEqual(roundTripped.reasoning, "Thinking through options...")
++    }
++}
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.25-界面改版与功能对齐.md' ../HermesPanel-1.24/HermesPanelUITests/ModelSwitchUITests.swift ./HermesPanelUITests/ModelSwitchUITests.swift
+--- ../HermesPanel-1.24/HermesPanelUITests/ModelSwitchUITests.swift	2026-12-15 14:45:21.424604250 +0000
++++ ./HermesPanelUITests/ModelSwitchUITests.swift	2026-12-15 17:23:08.840679813 +0000
+@@ -49,10 +49,26 @@
+         wait(for: [closed], timeout: 5)
+     }
+ 
++    func testDrawerHasManageBarAndPinnedSettingsButton() {
++        let app = launch()
++
++        let hamburger = app.buttons["drawer.button"]
++        XCTAssertTrue(hamburger.waitForExistence(timeout: 15), "hamburger button missing")
++        hamburger.tap()
++
++        let manageButton = app.buttons["drawer.selectMode"]
++        XCTAssertTrue(manageButton.waitForExistence(timeout: 5), "manage conversations bar missing")
++
++        let settingsButton = app.buttons["settings.button"]
++        XCTAssertTrue(settingsButton.waitForExistence(timeout: 5), "drawer settings button missing")
++        settingsButton.tap()
++
++        XCTAssertTrue(app.buttons["settings.models"].waitForExistence(timeout: 5),
++                      "settings hub did not open from drawer")
++    }
++
+     func testSettingsOpensModelManagement() {
+         let app = XCUIApplication()
+-        // The overflow Menu cannot be driven reliably through accessibility, so the
+-        // settings sheet is opened by its demo flag and only the navigation is tested.
+         app.launchArguments = ["-uiDemo", "1", "-uiDemoSettings"]
+         app.launch()
+ 
+@@ -64,6 +80,37 @@
+                       "add model button missing")
+     }
+ 
++    func testSettingsSubpagesNavigateAndReturn() {
++        let app = XCUIApplication()
++        app.launchArguments = ["-uiDemo", "1", "-uiDemoSettings"]
++        app.launch()
++
++        // Conversation settings sub-page
++        let conversationRow = app.buttons["settings.conversation"]
++        XCTAssertTrue(conversationRow.waitForExistence(timeout: 15), "conversation settings row missing")
++        conversationRow.tap()
++        XCTAssertTrue(app.otherElements["settings.imageBudget"].waitForExistence(timeout: 5)
++                      || app.steppers["settings.imageBudget"].exists,
++                      "image budget stepper missing in conversation subpage")
++        app.buttons["返回"].tap()
++
++        // Storage sub-page
++        let storageRow = app.buttons["settings.storage"]
++        XCTAssertTrue(storageRow.waitForExistence(timeout: 5), "storage row missing")
++        storageRow.tap()
++        XCTAssertTrue(app.buttons["settings.storage.clearMedia"].waitForExistence(timeout: 5),
++                      "clear media cache row missing in storage subpage")
++        app.buttons["返回"].tap()
++
++        // Diagnostics sub-page
++        let diagnosticsRow = app.buttons["settings.diagnostics"]
++        XCTAssertTrue(diagnosticsRow.waitForExistence(timeout: 5), "diagnostics row missing")
++        diagnosticsRow.tap()
++        XCTAssertTrue(app.buttons["settings.diagnostics.export"].waitForExistence(timeout: 5),
++                      "export diagnostics row missing in diagnostics subpage")
++        app.buttons["返回"].tap()
++    }
++
+     func testConnectionScreenHasStableSaveControl() {
+         let app = XCUIApplication()
+         app.launchArguments = ["-uiDemo", "1", "-uiDemoSettings", "-uiDemoConnect"]
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.25-界面改版与功能对齐.md' ../HermesPanel-1.24/README.md ./README.md
+--- ../HermesPanel-1.24/README.md	2026-12-15 14:56:21.320601352 +0000
++++ ./README.md	2026-12-15 17:23:27.326679835 +0000
+@@ -63,3 +63,10 @@
+ ### 网关与更新服务
+ 
+ 设置页会读取 `/v1/capabilities` 返回的 `version` 或 `gateway_version`。更新检查读取 `https://dl.lcorn.top/version.json`，字段为 `build`、`download_url`、`release_notes`、`minimum_supported_version`；服务端需另行托管该清单。
++
++## 1.25 界面改版与功能对齐（Build 40）
++
++- 完成小机器人 App 图标（默认/深色/Tinted，`scripts/generate-app-icon.py`）与顶栏小机器人回复动画（`TimelineView`，无 `repeatForever`）。
++- 抽屉顶栏精简为整行“管理对话”入口，设置入口移至抽屉左下角固定，重做左上角抽屉按钮。
++- 输入区重构为全宽多行输入 + 紧凑模型胶囊；设置页二级化，“外观”置顶，“网关版本”改名“Hermes 版本”。
++- 补齐现有 `/v1` 能力：可折叠“思考过程”、实时子代理任务监控与可展开工具参数/长输出详情。详见 `docs/实施状态-1.25.md`。
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.25-界面改版与功能对齐.md' "../HermesPanel-1.24/docs/\345\256\236\346\226\275\347\212\266\346\200\201-1.25.md" "./docs/\345\256\236\346\226\275\347\212\266\346\200\201-1.25.md"
+--- "../HermesPanel-1.24/docs/\345\256\236\346\226\275\347\212\266\346\200\201-1.25.md"	1970-01-01 00:00:00.000000000 +0000
++++ "./docs/\345\256\236\346\226\275\347\212\266\346\200\201-1.25.md"	2026-12-15 17:23:09.496679814 +0000
+@@ -0,0 +1,39 @@
++# Hermes Panel 1.25 实施状态（Build 40）
++
++- 基线：`HermesPanel-1.24`（ChunUI，iOS 18.6+，`1.24 / 39`）
++- 版本：`1.25` / `Build 40`
++- 更新日期：2026-12-15
++
++## 一、第一批：界面与图标改版（P0，已完成）
++
++| 编号 | 需求项 | 状态 | 实现说明 |
++| --- | --- | --- | --- |
++| 1.1 | 对话顶栏头像改为小机器人 + 回复动画 | 已完成 | `Theme.swift` `AvatarView` 替换为与 App 图标一致的矢量小机器人；`isStreaming == true` 且前台可见时用 `TimelineView(.animation(minimumInterval: 1/30))` 驱动天线光晕与眨眼微动效（零 `repeatForever`），空闲或切后台自动静止。 |
++| 1.2 | 设置入口移至抽屉左下角固定 | 已完成 | `ChatView.topBar` 移除右侧齿轮；`ConversationDrawer` 底部新增固定 `drawerBottomBar`（不随对话列表滚动、预留安全区），左下角放置 `PikaIcon.Name.settings` 线性图标按钮（`settings.button`，≥ 44×44pt），并由 `RootView` 接入设置面板。 |
++| 1.3 | 左上角抽屉按钮重做 | 已完成 | `ChatView.swift` 重做 `HamburgerButton`，采用三段错落圆角条 + 品牌色强调条 + ChunUI 卡片描边，外层保持 44×44pt 触控区域与 `drawer.button` / “对话列表” 无障碍标签。 |
++| 1.4 | 自制 App 图标（小机器人） | 已完成 | 新增 `scripts/generate-app-icon.py`，生成默认、深色与 Tinted 三套 1024×1024 不透明 RGB 无文字图标并更新 `AppIcon.appiconset/Contents.json`。 |
++| 1.5 | 输入区空间优化 | 已完成 | `ChatView.inputBar` 重构为上下两层圆角输入卡片：上方全宽多行输入框（`lineLimit(2...6)`，`minHeight: 46`），下方紧凑工具栏承载附件按钮、缩小后的模型胶囊（最多 10 字截断、`height: 28`）、语音与发送按钮。 |
++| 1.6 | 对话抽屉顶栏精简 + “管理对话” | 已完成 | `ConversationDrawer.headerBar` 移除“对话”标题与服务器名，改为顶部整行长条“管理对话”按钮（位于搜索框之上）；进入管理模式后保留全选/归档/删除/完成操作。 |
++| 1.7 | 设置页信息架构二级化 + 外观置顶 + 改名 | 已完成 | `SettingsView` 首页置顶“外观”分段控件，“网关版本”改名“Hermes 版本”；新增“对话设置”“存储”“通知”“诊断与更新”四个带返回按钮的二级子页，首页仅保留精简分组入口与摘要状态值。 |
++
++## 二、第二批：现有网关 `/v1` 能力对齐（P1，已完成）
++
++| 编号 | 需求项 | 状态 | 实现说明 |
++| --- | --- | --- | --- |
++| 2.2.1–2.2.3 | 服务端会话、技能启停、工具集启停与重启横幅 | 已有（1.24 基线保留） | 保持完整功能不变。 |
++| 2.2.4 | 实时子代理/委派监控 | 已完成 | `TurnActivity.isSubagent` 识别 `delegate`/`subagent`/`spawn_agent` 步骤，`MessageBubble` 新增独立“子代理任务”实时状态条。 |
++| 2.2.5 | 推理过程展示 | 已完成 | `ChatMessage` 新增向后兼容的 `reasoning` 字段，`AppStore` 接入 `reasoning.available` 增量/快照事件，`MessageBubble` 提供可折叠的“思考过程”区块。 |
++| 2.2.6 | 运行历史与工具详情 | 已完成 | `RunEventParser` 与 `TurnActivity` 补充 `arguments`/`output` 字段；`MessageBubble` 工具步骤支持点击展开参数与输出，超过 320 字自动折叠并提供“展开全部/收起长输出”切换。 |
++
++## 三、第三批：待服务端扩展项（P2，暂缓）
++
++- 智能体（Agents/Profiles）、群聊与 `@agent`、连接器/MCP、记忆写接口、定时任务写操作、模型提供商与密钥设置、看板/工作区均依赖 VPS `/v1` 新增端点与 `/v1/capabilities` 开关（见需求文档第三章），待服务端完成并验证探针后再对接。
++
++## 四、待验证项（需 macOS / CI / 真机）
++
++- Linux 沙盒环境无 `swiftc` 与 `xcodebuild`，尚未执行 XcodeGen 生成、编译、`unit-tests`、`ui-tests` 与 `HermesPanel-unsigned.ipa` 打包。
++- 需在 GitHub Actions（`workflow_dispatch`）及 iOS 18.6+ 真机上验证：
++  - 小机器人桌面图标（默认 / 深色 / Tinted）与顶栏回复动画观感；
++  - 抽屉左下角设置按钮在 Home indicator 安全区与长列表滚动下的固定效果；
++  - 新版输入区在键盘弹起与模型浮层展开时的高度与遮挡表现；
++  - `PanelTestsV125` 与新增 `ModelSwitchUITests` 全部通过。
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.25-界面改版与功能对齐.md' ../HermesPanel-1.24/project.yml ./project.yml
+--- ../HermesPanel-1.24/project.yml	2026-12-15 14:48:29.733602697 +0000
++++ ./project.yml	2026-12-15 17:23:27.326679835 +0000
+@@ -11,8 +11,8 @@
+ settings:
+   base:
+     SWIFT_VERSION: "5.9"
+-    MARKETING_VERSION: "1.24"
+-    CURRENT_PROJECT_VERSION: "39"
++    MARKETING_VERSION: "1.25"
++    CURRENT_PROJECT_VERSION: "40"
+     TARGETED_DEVICE_FAMILY: "1"
+     SUPPORTS_MACCATALYST: NO
+ targets:
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.25-界面改版与功能对齐.md' ../HermesPanel-1.24/scripts/generate-app-icon.py ./scripts/generate-app-icon.py
+--- ../HermesPanel-1.24/scripts/generate-app-icon.py	1970-01-01 00:00:00.000000000 +0000
++++ ./scripts/generate-app-icon.py	2026-12-15 17:18:57.153679588 +0000
+@@ -0,0 +1,348 @@
++#!/usr/bin/env python3
++"""Generate Hermes Panel 1.25 little-robot App Icons (Default, Dark, Tinted).
++
++Outputs opaque, unrounded, text-free 1024x1024 PNGs into
++HermesPanel/Assets.xcassets/AppIcon.appiconset/ and updates Contents.json
++for iOS 18+ Default / Dark / Tinted home screen appearances.
++"""
++
++from __future__ import annotations
++
++import json
++import math
++from pathlib import Path
++from PIL import Image, ImageDraw, ImageFilter
++
++ROOT = Path(__file__).resolve().parent.parent
++APPICON_DIR = ROOT / "HermesPanel" / "Assets.xcassets" / "AppIcon.appiconset"
++SIZE = 1024
++SCALE = 2  # Supersample at 2048x2048 and downsample with LANCZOS for crisp edges
++W = SIZE * SCALE
++
++
++def lerp(a: float, b: float, t: float) -> float:
++    return a + (b - a) * t
++
++
++def lerp_rgb(c1: tuple[int, int, int], c2: tuple[int, int, int], t: float) -> tuple[int, int, int]:
++    t = max(0.0, min(1.0, t))
++    return (
++        int(round(lerp(c1[0], c2[0], t))),
++        int(round(lerp(c1[1], c2[1], t))),
++        int(round(lerp(c1[2], c2[2], t))),
++    )
++
++
++def make_gradient_bg(
++    top_left: tuple[int, int, int],
++    bottom_right: tuple[int, int, int],
++    glow_center: tuple[float, float] | None = None,
++    glow_color: tuple[int, int, int] | None = None,
++    glow_strength: float = 0.0,
++) -> Image.Image:
++    # Build at 512x512 then smoothly upscale to WxW for fast, banding-free gradients
++    gsize = 512
++    img = Image.new("RGB", (gsize, gsize))
++    px = img.load()
++    for y in range(gsize):
++        ny = y / (gsize - 1)
++        for x in range(gsize):
++            nx = x / (gsize - 1)
++            t = 0.42 * nx + 0.58 * ny
++            r, g, b = lerp_rgb(top_left, bottom_right, t)
++            if glow_center and glow_color and glow_strength > 0:
++                dx = nx - glow_center[0]
++                dy = ny - glow_center[1]
++                dist = math.hypot(dx, dy)
++                falloff = max(0.0, 1.0 - dist / 0.62) ** 2
++                w = falloff * glow_strength
++                r = int(round(lerp(r, glow_color[0], w)))
++                g = int(round(lerp(g, glow_color[1], w)))
++                b = int(round(lerp(b, glow_color[2], w)))
++            px[x, y] = (r, g, b)
++    return img.resize((W, W), Image.Resampling.BICUBIC)
++
++
++def draw_robot(variant: str) -> Image.Image:
++    if variant == "default":
++        bg = make_gradient_bg(
++            top_left=(56, 165, 250),
++            bottom_right=(24, 92, 206),
++            glow_center=(0.50, 0.34),
++            glow_color=(122, 212, 255),
++            glow_strength=0.38,
++        )
++        head_fill = (250, 252, 255, 255)
++        head_shade = (224, 236, 252, 255)
++        head_stroke = (255, 255, 255, 255)
++        ear_fill = (218, 234, 252, 255)
++        visor_fill = (18, 34, 62, 255)
++        visor_stroke = (46, 84, 140, 255)
++        eye_fill = (84, 224, 255, 255)
++        eye_highlight = (232, 252, 255, 255)
++        smile_color = (118, 228, 255, 255)
++        stem_color = (235, 244, 255, 255)
++        orb_fill = (120, 236, 255, 255)
++        orb_core = (240, 253, 255, 255)
++        cheek_color = (90, 194, 255, 76)
++        shadow_color = (10, 44, 118, 92)
++    elif variant == "dark":
++        bg = make_gradient_bg(
++            top_left=(20, 30, 50),
++            bottom_right=(10, 15, 28),
++            glow_center=(0.50, 0.44),
++            glow_color=(42, 128, 232),
++            glow_strength=0.32,
++        )
++        head_fill = (32, 46, 72, 255)
++        head_shade = (24, 35, 58, 255)
++        head_stroke = (88, 178, 255, 220)
++        ear_fill = (44, 66, 102, 255)
++        visor_fill = (12, 20, 36, 255)
++        visor_stroke = (63, 165, 245, 200)
++        eye_fill = (82, 214, 255, 255)
++        eye_highlight = (230, 250, 255, 255)
++        smile_color = (82, 214, 255, 255)
++        stem_color = (94, 178, 252, 255)
++        orb_fill = (74, 210, 255, 255)
++        orb_core = (224, 248, 255, 255)
++        cheek_color = (63, 165, 245, 65)
++        shadow_color = (4, 8, 18, 150)
++    else:  # tinted (high-contrast monochrome for iOS 18 tinted icons)
++        bg = make_gradient_bg(
++            top_left=(34, 34, 38),
++            bottom_right=(16, 16, 20),
++            glow_center=(0.50, 0.42),
++            glow_color=(82, 82, 88),
++            glow_strength=0.28,
++        )
++        head_fill = (242, 242, 246, 255)
++        head_shade = (212, 212, 218, 255)
++        head_stroke = (255, 255, 255, 255)
++        ear_fill = (205, 205, 212, 255)
++        visor_fill = (24, 24, 28, 255)
++        visor_stroke = (74, 74, 82, 255)
++        eye_fill = (245, 245, 250, 255)
++        eye_highlight = (255, 255, 255, 255)
++        smile_color = (232, 232, 238, 255)
++        stem_color = (230, 230, 236, 255)
++        orb_fill = (248, 248, 252, 255)
++        orb_core = (255, 255, 255, 255)
++        cheek_color = (210, 210, 215, 55)
++        shadow_color = (0, 0, 0, 120)
++
++    canvas = bg.convert("RGBA")
++
++    # Soft drop shadow under robot head
++    shadow_layer = Image.new("RGBA", (W, W), (0, 0, 0, 0))
++    sd = ImageDraw.Draw(shadow_layer)
++    sd.rounded_rectangle(
++        [W * 0.19, W * 0.34, W * 0.81, W * 0.84],
++        radius=W * 0.18,
++        fill=shadow_color,
++    )
++    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=W * 0.032))
++    canvas.alpha_composite(shadow_layer)
++
++    # Main vector-like foreground layer
++    fg = Image.new("RGBA", (W, W), (0, 0, 0, 0))
++    d = ImageDraw.Draw(fg)
++
++    # Antenna glow halo
++    orb_cx, orb_cy = W * 0.50, W * 0.175
++    orb_r = W * 0.056
++    glow_layer = Image.new("RGBA", (W, W), (0, 0, 0, 0))
++    gd = ImageDraw.Draw(glow_layer)
++    gd.ellipse(
++        [orb_cx - orb_r * 2.1, orb_cy - orb_r * 2.1, orb_cx + orb_r * 2.1, orb_cy + orb_r * 2.1],
++        fill=(orb_fill[0], orb_fill[1], orb_fill[2], 125),
++    )
++    glow_layer = glow_layer.filter(ImageFilter.GaussianBlur(radius=W * 0.03))
++    canvas.alpha_composite(glow_layer)
++
++    # Antenna stem
++    stem_w = W * 0.036
++    d.rounded_rectangle(
++        [W * 0.50 - stem_w / 2, W * 0.20, W * 0.50 + stem_w / 2, W * 0.34],
++        radius=stem_w / 2,
++        fill=stem_color,
++    )
++
++    # Antenna orb
++    d.ellipse(
++        [orb_cx - orb_r, orb_cy - orb_r, orb_cx + orb_r, orb_cy + orb_r],
++        fill=orb_fill,
++        outline=head_stroke,
++        width=int(W * 0.008),
++    )
++    core_r = orb_r * 0.42
++    d.ellipse(
++        [orb_cx - core_r - orb_r * 0.14, orb_cy - core_r - orb_r * 0.16,
++         orb_cx + core_r - orb_r * 0.14, orb_cy + core_r - orb_r * 0.16],
++        fill=orb_core,
++    )
++
++    # Left & Right ear-pods
++    ear_top, ear_bottom = W * 0.455, W * 0.675
++    ear_r = W * 0.046
++    d.rounded_rectangle([W * 0.115, ear_top, W * 0.225, ear_bottom], radius=ear_r, fill=ear_fill)
++    d.rounded_rectangle([W * 0.775, ear_top, W * 0.885, ear_bottom], radius=ear_r, fill=ear_fill)
++
++    # Robot head outer chassis
++    head_box = [W * 0.185, W * 0.305, W * 0.815, W * 0.805]
++    head_rad = W * 0.175
++    d.rounded_rectangle(head_box, radius=head_rad, fill=head_fill)
++
++    # Subtle lower bevel shading inside head
++    bevel = Image.new("RGBA", (W, W), (0, 0, 0, 0))
++    bd = ImageDraw.Draw(bevel)
++    bd.rounded_rectangle(
++        [W * 0.185, W * 0.665, W * 0.815, W * 0.805],
++        radius=W * 0.09,
++        fill=head_shade,
++    )
++    mask = Image.new("L", (W, W), 0)
++    ImageDraw.Draw(mask).rounded_rectangle(head_box, radius=head_rad, fill=255)
++    bevel.putalpha(Image.composite(bevel.getchannel("A"), Image.new("L", (W, W), 0), mask))
++    fg.alpha_composite(bevel)
++
++    # Crisp outer head stroke on top of bevel
++    d = ImageDraw.Draw(fg)
++    d.rounded_rectangle(
++        head_box,
++        radius=head_rad,
++        outline=head_stroke,
++        width=int(W * 0.012 if variant == "dark" else W * 0.006),
++    )
++
++    # Face visor screen
++    d = ImageDraw.Draw(fg)
++    visor_box = [W * 0.265, W * 0.405, W * 0.735, W * 0.705]
++    d.rounded_rectangle(
++        visor_box,
++        radius=W * 0.11,
++        fill=visor_fill,
++        outline=visor_stroke,
++        width=int(W * 0.009),
++    )
++
++    # Expressive glowing eyes
++    eye_y = W * 0.535
++    eye_rx = W * 0.050
++    eye_ry = W * 0.062
++    for eye_cx in (W * 0.405, W * 0.595):
++        # Soft eye glow
++        eg = Image.new("RGBA", (W, W), (0, 0, 0, 0))
++        ImageDraw.Draw(eg).ellipse(
++            [eye_cx - eye_rx * 1.5, eye_y - eye_ry * 1.5, eye_cx + eye_rx * 1.5, eye_y + eye_ry * 1.5],
++            fill=(eye_fill[0], eye_fill[1], eye_fill[2], 95),
++        )
++        eg = eg.filter(ImageFilter.GaussianBlur(radius=W * 0.018))
++        fg.alpha_composite(eg)
++        d = ImageDraw.Draw(fg)
++
++        # Eye pill
++        d.rounded_rectangle(
++            [eye_cx - eye_rx, eye_y - eye_ry, eye_cx + eye_rx, eye_y + eye_ry],
++            radius=eye_rx,
++            fill=eye_fill,
++        )
++        # Specular highlight dot
++        hl_r = W * 0.017
++        d.ellipse(
++            [eye_cx - eye_rx * 0.48, eye_y - eye_ry * 0.56,
++             eye_cx - eye_rx * 0.48 + hl_r * 2, eye_y - eye_ry * 0.56 + hl_r * 2],
++            fill=eye_highlight,
++        )
++
++    # Subtle cheeks inside visor
++    for cheek_cx in (W * 0.33, W * 0.67):
++        d.ellipse(
++            [cheek_cx - W * 0.028, W * 0.595, cheek_cx + W * 0.028, W * 0.625],
++            fill=cheek_color,
++        )
++
++    # Friendly smooth smile curve (drawn with overlapping circles for crisp round caps)
++    scx, scy = W * 0.50, W * 0.608
++    srx, sry = W * 0.062, W * 0.036
++    cap_r = W * 0.0105
++    steps = 48
++    for i in range(steps + 1):
++        deg = lerp(22.0, 158.0, i / steps)
++        rad = math.radians(deg)
++        sx = scx + srx * math.cos(rad)
++        sy = scy + sry * math.sin(rad)
++        d.ellipse([sx - cap_r, sy - cap_r, sx + cap_r, sy + cap_r], fill=smile_color)
++
++    # Small chin collar / shoulder hint below head (keeps silhouette grounded)
++    d.rounded_rectangle(
++        [W * 0.355, W * 0.822, W * 0.645, W * 0.872],
++        radius=W * 0.025,
++        fill=ear_fill,
++    )
++
++    canvas.alpha_composite(fg)
++
++    # Downsample to 1024x1024 opaque RGB (Apple requires no alpha channel on App Store icons)
++    final_rgb = canvas.convert("RGB").resize((SIZE, SIZE), Image.Resampling.LANCZOS)
++    return final_rgb
++
++
++def main() -> None:
++    APPICON_DIR.mkdir(parents=True, exist_ok=True)
++    variants = [
++        ("default", "icon-1024.png"),
++        ("dark", "icon-1024-dark.png"),
++        ("tinted", "icon-1024-tinted.png"),
++    ]
++    for variant, filename in variants:
++        img = draw_robot(variant)
++        out_path = APPICON_DIR / filename
++        img.save(out_path, format="PNG", optimize=True)
++        print(f"Generated {out_path} ({img.size[0]}x{img.size[1]}, mode={img.mode})")
++
++    contents = {
++        "images": [
++            {
++                "filename": "icon-1024.png",
++                "idiom": "universal",
++                "platform": "ios",
++                "size": "1024x1024",
++            },
++            {
++                "appearances": [
++                    {
++                        "appearance": "luminosity",
++                        "value": "dark",
++                    }
++                ],
++                "filename": "icon-1024-dark.png",
++                "idiom": "universal",
++                "platform": "ios",
++                "size": "1024x1024",
++            },
++            {
++                "appearances": [
++                    {
++                        "appearance": "luminosity",
++                        "value": "tinted",
++                    }
++                ],
++                "filename": "icon-1024-tinted.png",
++                "idiom": "universal",
++                "platform": "ios",
++                "size": "1024x1024",
++            },
++        ],
++        "info": {
++            "author": "xcode",
++            "version": 1,
++        },
++    }
++    contents_path = APPICON_DIR / "Contents.json"
++    contents_path.write_text(json.dumps(contents, indent=2) + "\n", encoding="utf-8")
++    print(f"Updated {contents_path}")
++
++
++if __name__ == "__main__":
++    main()

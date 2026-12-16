@@ -1,0 +1,126 @@
+{
+  "sourceLanguage" : "zh-Hans",
+  "strings" : {
+    "系统设置" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Settings" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "系统设置" } }
+      }
+    },
+    "管理对话" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Manage Chats" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "管理对话" } }
+      }
+    },
+    "新建对话" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "New Chat" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "新建对话" } }
+      }
+    },
+    "本地对话" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Local Chats" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "本地对话" } }
+      }
+    },
+    "服务器会话" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Server Sessions" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "服务器会话" } }
+      }
+    },
+    "给 Hermes 发消息…" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Message Hermes…" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "给 Hermes 发消息…" } }
+      }
+    },
+    "外观" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Appearance" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "外观" } }
+      }
+    },
+    "聊天字号" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Chat Font Size" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "聊天字号" } }
+      }
+    },
+    "用量统计" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Usage Stats" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "用量统计" } }
+      }
+    },
+    "提示词模板" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Prompt Templates" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "提示词模板" } }
+      }
+    },
+    "收藏消息" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Favorites" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "收藏消息" } }
+      }
+    },
+    "模型管理" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Models" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "模型管理" } }
+      }
+    },
+    "服务器" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Servers" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "服务器" } }
+      }
+    },
+    "定时任务" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Routines" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "定时任务" } }
+      }
+    },
+    "通知" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Notifications" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "通知" } }
+      }
+    },
+    "存储" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Storage" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "存储" } }
+      }
+    },
+    "诊断与更新" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Diagnostics & Updates" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "诊断与更新" } }
+      }
+    },
+    "完成" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Done" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "完成" } }
+      }
+    },
+    "取消" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Cancel" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "取消" } }
+      }
+    },
+    "保存" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Save" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "保存" } }
+      }
+    }
+  },
+  "version" : "1.0"
+}

@@ -2,7 +2,7 @@ import Foundation
 
 enum StreamEvent: Equatable {
     case delta(String)
-    case usage(prompt: Int, completion: Int)
+    case usage(prompt: Int, completion: Int, cacheRead: Int = 0, cacheWrite: Int = 0, reasoning: Int = 0)
     case served(String)
     case done
 }
@@ -53,10 +53,19 @@ struct SSEParser {
             events.append(.delta(content))
         }
         if let usage = object["usage"] as? [String: Any] {
-            let prompt = (usage["prompt_tokens"] as? NSNumber)?.intValue ?? 0
-            let completion = (usage["completion_tokens"] as? NSNumber)?.intValue ?? 0
-            if prompt > 0 || completion > 0 {
-                events.append(.usage(prompt: prompt, completion: completion))
+            let prompt = (usage["prompt_tokens"] as? NSNumber)?.intValue
+                ?? (usage["input_tokens"] as? NSNumber)?.intValue ?? 0
+            let completion = (usage["completion_tokens"] as? NSNumber)?.intValue
+                ?? (usage["output_tokens"] as? NSNumber)?.intValue ?? 0
+            let promptDetails = usage["prompt_tokens_details"] as? [String: Any]
+            let cacheRead = (usage["cache_read_tokens"] as? NSNumber)?.intValue
+                ?? (usage["cache_read_input_tokens"] as? NSNumber)?.intValue
+                ?? (promptDetails?["cached_tokens"] as? NSNumber)?.intValue ?? 0
+            let cacheWrite = (usage["cache_write_tokens"] as? NSNumber)?.intValue
+                ?? (usage["cache_creation_input_tokens"] as? NSNumber)?.intValue ?? 0
+            let reasoning = (usage["reasoning_tokens"] as? NSNumber)?.intValue ?? 0
+            if prompt > 0 || completion > 0 || cacheRead > 0 || cacheWrite > 0 {
+                events.append(.usage(prompt: prompt, completion: completion, cacheRead: cacheRead, cacheWrite: cacheWrite, reasoning: reasoning))
             }
         }
         return events

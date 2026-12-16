@@ -1,6 +1,21 @@
 import SwiftUI
 import UIKit
 import UserNotifications
+import ChunUI
+
+/// Attaches ChunUI's dedicated Toast and BottomAlert overlay windows to each active scene.
+final class SceneDelegate: NSObject, UIWindowSceneDelegate {
+    func scene(
+        _ scene: UIScene,
+        willConnectTo session: UISceneSession,
+        options connectionOptions: UIScene.ConnectionOptions
+    ) {
+        guard let windowScene = scene as? UIWindowScene else { return }
+        Task { @MainActor in
+            ChunUIBridge.attachWindows(to: windowScene)
+        }
+    }
+}
 
 /// Reconnects the background URLSession on relaunch and routes local notification
 /// taps (including cold launches) to `AppStore`.
@@ -11,12 +26,25 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        MainActor.assumeIsolated {
+            ChunUIBridge.configure()
+        }
         UNUserNotificationCenter.current().delegate = self
         BackgroundTurnRunner.shared.activate()
         BackgroundTurnRunner.shared.requestNotificationPermission()
         CrashDiagnostics.shared.start()
         Diagnostics.shared.record(.lifecycle)
         return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        let config = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        config.delegateClass = SceneDelegate.self
+        return config
     }
 
     func application(_ application: UIApplication,
@@ -52,11 +80,21 @@ struct HermesPanelApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store = AppStore()
 
+    init() {
+        ChunUIBridge.configure()
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environmentObject(store)
-                .tint(Theme.accent)
+                .tint(Color.cc.primary)
+                .onAppear {
+                    ChunUIBridge.attachActiveSceneIfNeeded()
+                }
+                .onOpenURL { url in
+                    store.handleIncomingURL(url)
+                }
         }
     }
 }

@@ -89,25 +89,63 @@ struct UpdateManifest: Codable, Equatable {
 @MainActor
 final class UpdateChecker: ObservableObject {
     static let shared = UpdateChecker()
+    static let manifestURLString = "https://dl.lcorn.top:8443/version.json"
+    static let autoCheckKey = "updateAutoCheckEnabled"
+
     @Published var available: UpdateManifest?
-    func check() async {
+    @Published var isChecking = false
+    @Published var lastStatusText: String?
+
+    static var isAutoCheckEnabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: autoCheckKey) == nil { return true }
+            return UserDefaults.standard.bool(forKey: autoCheckKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: autoCheckKey) }
+    }
+
+    static func isNewer(manifestBuild: Int, currentBuild: Int) -> Bool {
+        manifestBuild > currentBuild
+    }
+
+    func check(force: Bool = false) async {
         let defaults = UserDefaults.standard
-        let last = defaults.object(forKey: "updateLastCheck") as? Date ?? .distantPast
-        guard Date().timeIntervalSince(last) >= 86_400 else { return }
+        if !force {
+            guard Self.isAutoCheckEnabled else { return }
+            let last = defaults.object(forKey: "updateLastCheck") as? Date ?? .distantPast
+            guard Date().timeIntervalSince(last) >= 86_400 else { return }
+        }
+        isChecking = true
+        defer { isChecking = false }
         defaults.set(Date(), forKey: "updateLastCheck")
-        guard let url = URL(string: "https://dl.lcorn.top/version.json") else { return }
+        guard let url = URL(string: Self.manifestURLString) else { return }
         do {
             var request = URLRequest(url: url)
             request.timeoutInterval = 10
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { return }
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard status == 200 else {
+                if force { lastStatusText = "检查失败（HTTP \(status)）" }
+                return
+            }
             let manifest = try JSONDecoder().decode(UpdateManifest.self, from: data)
             let current = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0") ?? 0
-            guard manifest.downloadURL.scheme == "https", manifest.build > current,
-                  manifest.build != defaults.integer(forKey: "updateSkippedBuild") else { return }
+            guard manifest.downloadURL.scheme == "https",
+                  Self.isNewer(manifestBuild: manifest.build, currentBuild: current) else {
+                available = nil
+                if force { lastStatusText = "已是最新版本（Build \(current)）" }
+                return
+            }
+            if !force && manifest.build == defaults.integer(forKey: "updateSkippedBuild") {
+                return
+            }
             available = manifest
-        } catch { /* Update checking is intentionally silent. */ }
+            lastStatusText = "发现新版本 Build \(manifest.build)"
+        } catch {
+            if force { lastStatusText = "检查失败：\(error.localizedDescription)" }
+        }
     }
+
     func skip() {
         if let available { UserDefaults.standard.set(available.build, forKey: "updateSkippedBuild") }
         available = nil

@@ -6,7 +6,7 @@
 
 **接手开发请先看 `开发接手说明.md`（构建、代码地图、约定、坑）与 `需求清单-待完成.md`（全部未完成需求的唯一清单，R-01～R-21）。**
 
-独立 SwiftUI App，当前客户端版本 1.22（Build 37）。1.22 增加 CI UI 测试门禁、回归清单、诊断导出、网关兼容提示、Markdown 消息与 PDF 附件提取。已实现项、外部依赖和后续工作见 `docs/实施状态-1.22.md`。
+独立 SwiftUI App，当前客户端版本 1.29（Build 44）。1.28 完成抽屉与三条杠按钮细节修正、arm64 CI 单测提速、技能详情配置编辑、MCP 连通性测试、多图一次发送、离线发送队列、长对话分页、记忆搜索统计、应用锁与本机朗读。已实现项与验证状态见 `docs/实施状态-1.28.md`。
 
 ## 结构
 
@@ -63,3 +63,16 @@ CI（GitHub Actions, macos-15）在 push 时运行单测和阻塞式 UI 测试�
 ### 网关与更新服务
 
 设置页会读取 `/v1/capabilities` 返回的 `version` 或 `gateway_version`。更新检查读取 `https://dl.lcorn.top/version.json`，字段为 `build`、`download_url`、`release_notes`、`minimum_supported_version`；服务端需另行托管该清单。
+
+## 1.25 界面改版与功能对齐（Build 40）
+
+- 完成小机器人 App 图标（默认/深色/Tinted，`scripts/generate-app-icon.py`）与顶栏小机器人回复动画（`TimelineView`，无 `repeatForever`）。
+- 抽屉顶栏精简为整行“管理对话”入口，设置入口移至抽屉左下角固定，重做左上角抽屉按钮。
+- 输入区重构为全宽多行输入 + 紧凑模型胶囊；设置页二级化，“外观”置顶，“网关版本”改名“Hermes 版本”。
+- 补齐现有 `/v1` 能力：可折叠“思考过程”、实时子代理任务监控与可展开工具参数/长输出详情。详见 `docs/实施状态-1.25.md`。
+
+## 1.26 端点接入与界面修正（Build 41）
+
+- 能力探测扩展 `agents_api`、`mcp_api`、`memory_read_api`、`memory_write_api` 及 `endpoints` 路径映射，旧网关安全降级隐藏入口。
+- 接入 `GET /v1/agents`（`AgentsView.swift`，只读）、`GET /v1/mcp/servers`（`MCPServersView.swift`，只读）与 `GET/POST /v1/memory`（`MemoryView.swift`，支持 `§` 拆分展示与 `add`/`patch`/`remove` 写入）。
+- 更换可爱橘猫三套 App 图标（`scripts/gen-appicon.py`），完成设置页 24pt 图标与层级整改，统一抽屉「管理对话 / 新建对话」样式并将搜索框下移。详见 `docs/实施状态-1.26.md`。

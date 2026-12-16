@@ -1,0 +1,3321 @@
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.26-端点接入与界面修正.md' ../HermesPanel-1.25/CHANGELOG.md ./CHANGELOG.md
+--- ../HermesPanel-1.25/CHANGELOG.md	2026-12-15 17:23:27.327679834 +0000
++++ ./CHANGELOG.md	2026-12-15 18:16:46.580392154 +0000
+@@ -1,5 +1,18 @@
+ # 更新记录
+ 
++## 1.26 (Build 41) - 2026-12-16
++
++### 端点接入（N-01 ～ N-06）
++- **能力探测与门控**：`GatewayCapabilities` 新增 `agents_api`、`mcp_api`、`memory_read_api`、`memory_write_api` 及 `endpoints` 路径解析，缺省降级为 `false` 并在设置页隐藏对应入口。
++- **智能体列表（只读）**：接入 `GET /v1/agents`（`Views/AgentsView.swift`），展示名称/别名/默认徽标/运行状态/独立环境锁图标与元信息。
++- **MCP 服务器列表（只读）**：接入 `GET /v1/mcp/servers`（`Views/MCPServersView.swift`），展示启用状态/手动覆盖/传输协议/地址或命令与工具过滤摘要，不展示任何环境变量或请求头值。
++- **记忆读取与写入**：接入 `GET/POST /v1/memory`（`Views/MemoryView.swift`），支持「记忆」与「用户画像」双标签、`§` 拆分展示、北京时间更新时间，以及 `add` / `patch` / `remove` 写入与服务端回拉刷新。
++
++### 图标与界面修正（N-07 ～ N-09）
++- **可爱橘猫 App 图标**：新增 `scripts/gen-appicon.py` 生成默认/深色/Tinted 三套 1024×1024 不透明橘猫图标替换 `AppIcon.appiconset/`。
++- **设置页视觉整改**：全量行补充 24pt 宽线性图标、统一 ≥ 52pt 行高与内缩分割线、20pt 分组节奏、主机名截断与「Hermes 版本」点击复制。
++- **对话抽屉优化**：统一「管理对话 / 新建对话」字体颜色与 42pt 高度，搜索框移至两按钮下方。
++
+ ## 1.25 (Build 40) - 2026-12-15
+ 
+ ### 界面与图标改版（P0）
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.26-端点接入与界面修正.md' ../HermesPanel-1.25/HermesPanel/Core/AppStore.swift ./HermesPanel/Core/AppStore.swift
+--- ../HermesPanel-1.25/HermesPanel/Core/AppStore.swift	2026-12-15 17:21:59.347679752 +0000
++++ ./HermesPanel/Core/AppStore.swift	2026-12-15 18:12:38.652392126 +0000
+@@ -276,6 +276,15 @@
+             toolsetsPendingRestart.removeAll()
+             toolsetRestartBannerVisible = false
+             capabilitiesLoaded = false
++        agents = []
++        agentsLoaded = false
++        agentsError = nil
++        mcpServers = []
++        mcpServersLoaded = false
++        mcpServersError = nil
++        memoryFiles = []
++        memoryLoaded = false
++        memoryError = nil
+             capabilitiesError = nil
+             runsProbed = false
+             applyGatewayEntries(entries)
+@@ -2459,6 +2468,154 @@
+         return (payload, omittedImages)
+     }
+ 
++    // MARK: - 1.26 Endpoints (Agents / MCP Servers / Memory)
++
++    @Published private(set) var agents: [AgentInfo] = []
++    @Published private(set) var agentsLoading = false
++    @Published private(set) var agentsLoaded = false
++    @Published var agentsError: String?
++
++    @Published private(set) var mcpServers: [MCPServerInfo] = []
++    @Published private(set) var mcpServersLoading = false
++    @Published private(set) var mcpServersLoaded = false
++    @Published var mcpServersError: String?
++
++    @Published private(set) var memoryFiles: [MemoryFile] = []
++    @Published private(set) var memoryLoading = false
++    @Published private(set) var memoryLoaded = false
++    @Published var memoryError: String?
++    @Published private(set) var memorySaving = false
++
++    func memoryFile(for target: MemoryTarget) -> MemoryFile {
++        if let found = memoryFiles.first(where: { $0.target == target }) {
++            return found
++        }
++        return MemoryFile(target: target, filename: target.defaultFilename, content: "", updatedAt: nil, exists: false)
++    }
++
++    func refreshAgents(force: Bool = false) async {
++        guard !Self.isDemoMode, gatewayCapabilities.agentsAPI, !serverURL.isEmpty,
++              let token = Keychain.value(account: serverTokenAccount) else { return }
++        if agentsLoading { return }
++        if agentsLoaded && !force { return }
++        agentsLoading = true
++        defer { agentsLoading = false }
++        let path = gatewayCapabilities.endpointPath(for: "agents", default: "/v1/agents")
++        do {
++            agents = try await client.fetchAgents(base: serverURL, token: token, path: path)
++            agentsError = nil
++            agentsLoaded = true
++        } catch is CancellationError {
++        } catch {
++            agentsError = Self.friendly(error)
++        }
++    }
++
++    func refreshMCPServers(force: Bool = false) async {
++        guard !Self.isDemoMode, gatewayCapabilities.mcpAPI, !serverURL.isEmpty,
++              let token = Keychain.value(account: serverTokenAccount) else { return }
++        if mcpServersLoading { return }
++        if mcpServersLoaded && !force { return }
++        mcpServersLoading = true
++        defer { mcpServersLoading = false }
++        let path = gatewayCapabilities.endpointPath(for: "mcp_servers", default: "/v1/mcp/servers")
++        do {
++            mcpServers = try await client.fetchMCPServers(base: serverURL, token: token, path: path)
++            mcpServersError = nil
++            mcpServersLoaded = true
++        } catch is CancellationError {
++        } catch {
++            mcpServersError = Self.friendly(error)
++        }
++    }
++
++    func refreshMemory(force: Bool = false) async {
++        guard !Self.isDemoMode, gatewayCapabilities.memoryReadAPI, !serverURL.isEmpty,
++              let token = Keychain.value(account: serverTokenAccount) else { return }
++        if memoryLoading { return }
++        if memoryLoaded && !force { return }
++        memoryLoading = true
++        defer { memoryLoading = false }
++        let path = gatewayCapabilities.endpointPath(for: "memory", default: "/v1/memory")
++        do {
++            memoryFiles = try await client.fetchMemory(base: serverURL, token: token, path: path)
++            memoryError = nil
++            memoryLoaded = true
++        } catch is CancellationError {
++        } catch {
++            memoryError = Self.friendly(error)
++        }
++    }
++
++    /// Writes a single memory operation (`add`, `patch`, `remove`) and refreshes from `GET /v1/memory` on success.
++    /// Returns `nil` on success, or the server's error message on failure (so the caller preserves user input).
++    func writeMemory(target: MemoryTarget,
++                     action: MemoryWriteAction,
++                     content: String? = nil,
++                     oldText: String? = nil) async -> String? {
++        guard gatewayCapabilities.memoryWriteAPI else {
++            return "当前网关未开启记忆写入能力"
++        }
++        if Self.isDemoMode {
++            var file = memoryFile(for: target)
++            var entries = file.entries
++            switch action {
++            case .add:
++                if let c = content?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
++                    entries.append(c)
++                }
++            case .patch:
++                if let old = oldText, let c = content?.trimmingCharacters(in: .whitespacesAndNewlines),
++                   let idx = entries.firstIndex(of: old) {
++                    entries[idx] = c
++                }
++            case .remove:
++                if let old = oldText, let idx = entries.firstIndex(of: old) {
++                    entries.remove(at: idx)
++                }
++            }
++            file.content = MemoryEntryParser.join(entries)
++            file.exists = true
++            file.updatedAt = Date().timeIntervalSince1970
++            if let i = memoryFiles.firstIndex(where: { $0.target == target }) {
++                memoryFiles[i] = file
++            } else {
++                memoryFiles.append(file)
++            }
++            return nil
++        }
++        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else {
++            return "未连接到服务器或缺少访问密钥"
++        }
++        guard !memorySaving else { return "正在保存中，请稍候" }
++        memorySaving = true
++        defer { memorySaving = false }
++        let writePath = gatewayCapabilities.endpointPath(for: "memory_write",
++                                                         default: gatewayCapabilities.endpointPath(for: "memory", default: "/v1/memory"))
++        do {
++            _ = try await client.writeMemory(
++                base: serverURL,
++                token: token,
++                path: writePath,
++                target: target,
++                action: action,
++                content: content,
++                oldText: oldText
++            )
++            await refreshMemory(force: true)
++            return nil
++        } catch let err as HermesError {
++            switch err {
++            case let .server(_, message):
++                return message.isEmpty ? err.message : message
++            default:
++                return err.message
++            }
++        } catch {
++            return Self.friendly(error)
++        }
++    }
++
+     // MARK: - Capabilities (skills / toolsets)
+ 
+     @Published private(set) var skills: [SkillInfo] = []
+@@ -2917,10 +3074,34 @@
+     }
+ 
+     private func loadDemo() {
+-        gatewayCapabilities = GatewayCapabilities(jobsRuns: true, skillsWrite: true, toolsetsWrite: true)
++        gatewayCapabilities = GatewayCapabilities(
++            jobsRuns: true,
++            skillsWrite: true,
++            toolsetsWrite: true,
++            agentsAPI: true,
++            mcpAPI: true,
++            memoryReadAPI: true,
++            memoryWriteAPI: true,
++            version: "1.0.0"
++        )
+         skills = [SkillInfo(name: "weather", description: "Weather lookup", enabled: true)]
+         jobs = [CronJob(id: "a1b2c3d4e5f6", name: "Demo task", prompt: "Local UI test fixture", schedule: "0 9 * * *")]
+         jobsLoaded = true
++        agents = [
++            AgentInfo(name: "default", displayName: "Hermes 主助手", description: "日常研发与运维主力智能体", isDefault: true, model: "deepseek-v4-1-flash", provider: "deepseek", alias: "main", skillCount: 12, gatewayRunning: true, hasEnv: true),
++            AgentInfo(name: "research", displayName: "调研助手", description: "深度资料检索与总结", isDefault: false, model: "claude-sonnet-4", provider: "anthropic", alias: "res", skillCount: 6, gatewayRunning: false, hasEnv: false)
++        ]
++        agentsLoaded = true
++        mcpServers = [
++            MCPServerInfo(name: "github", enabled: true, enabledOverride: nil, transport: "http", url: "https://mcp.github.example.com/v1/sse", command: nil, hasEnv: false, hasHeaders: true, toolsInclude: ["list_issues", "get_pr"], toolsExclude: []),
++            MCPServerInfo(name: "filesystem", enabled: false, enabledOverride: false, transport: "stdio", url: nil, command: "npx -y @modelcontextprotocol/server-filesystem /workspace", hasEnv: true, hasHeaders: false, toolsInclude: [], toolsExclude: ["delete_file"])
++        ]
++        mcpServersLoaded = true
++        memoryFiles = [
++            MemoryFile(target: .memory, filename: "MEMORY.md", content: "项目仓库使用 SwiftUI + ChunUI 设计系统，目标版本 iOS 18.6+。\n§\n发布前需通过 unit-tests 与 ui-tests。", updatedAt: 1765771200, exists: true),
++            MemoryFile(target: .user, filename: "USER.md", content: "偏好简洁直接的中文回复，不省略技术细节。", updatedAt: 1765771200, exists: true)
++        ]
++        memoryLoaded = true
+         models = [
+             .seeded(provider: "alpha", model: "deepseek-v4-1-flash-1017", displayName: "DeepSeek V4.1"),
+             .seeded(provider: "beta", model: "deepseek-v4-1-flash-1017", displayName: "DeepSeek V4.1"),
+@@ -3162,6 +3343,15 @@
+         toolsetRestartBannerVisible = false
+         capabilitiesLoading = false
+         capabilitiesLoaded = false
++        agents = []
++        agentsLoaded = false
++        agentsError = nil
++        mcpServers = []
++        mcpServersLoaded = false
++        mcpServersError = nil
++        memoryFiles = []
++        memoryLoaded = false
++        memoryError = nil
+         capabilitiesError = nil
+         jobs = []
+         jobsLoading = false
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.26-端点接入与界面修正.md' ../HermesPanel-1.25/HermesPanel/Core/Capabilities.swift ./HermesPanel/Core/Capabilities.swift
+--- ../HermesPanel-1.25/HermesPanel/Core/Capabilities.swift	2026-12-15 17:16:24.867679444 +0000
++++ ./HermesPanel/Core/Capabilities.swift	2026-12-15 18:11:07.805392127 +0000
+@@ -1,5 +1,11 @@
+ import Foundation
+ 
++/// Endpoint metadata advertised in `GET /v1/capabilities` under `endpoints`.
++struct EndpointSpec: Equatable, Hashable, Codable {
++    var method: String
++    var path: String
++}
++
+ /// Feature flags advertised by `GET /v1/capabilities`. Any missing or malformed
+ /// flag degrades safely to `false`.
+ struct GatewayCapabilities: Equatable {
+@@ -8,6 +14,13 @@
+     var skillsWrite: Bool = false
+     var toolsetsWrite: Bool = false
+     var runsMultimodal: Bool = false
++    /// N-01: newly exposed v1 gateway capability switches (default false for older gateways).
++    var agentsAPI: Bool = false
++    var mcpAPI: Bool = false
++    var memoryReadAPI: Bool = false
++    var memoryWriteAPI: Bool = false
++    /// N-01: endpoint path mapping keyed by capability endpoint name (e.g. "agents", "mcp_servers", "memory").
++    var endpoints: [String: EndpointSpec] = [:]
+     /// R-04: optional media endpoint path (e.g. `"/v1/media"`).
+     var mediaEndpoint: String? = nil
+     /// R-04: supported inline media types advertised by gateway (e.g. `["image", "audio", "video"]`).
+@@ -24,6 +37,63 @@
+         if let mediaEndpoint, !mediaEndpoint.isEmpty { return true }
+         return !inlineMedia.isEmpty
+     }
++
++    /// Resolves an advertised endpoint path by name, falling back to `defaultPath` when absent.
++    func endpointPath(for name: String, default defaultPath: String) -> String {
++        if let path = endpoints[name]?.path.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
++            return path
++        }
++        return defaultPath
++    }
++
++    /// Parses a raw `GET /v1/capabilities` JSON payload into capabilities + runs support.
++    /// Returns `nil` when the payload lacks a valid `features` dictionary.
++    static func parse(from data: Data) -> (capabilities: GatewayCapabilities, supportsRuns: Bool)? {
++        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
++              let features = object["features"] as? [String: Any] else {
++            return nil
++        }
++        let mediaEndpoint = (object["media_endpoint"] as? String) ?? (features["media_endpoint"] as? String)
++        let inlineMedia = (object["inline_media"] as? [String]) ?? (features["inline_media"] as? [String]) ?? []
++        var mediaMaxBytes: [String: Int64] = [:]
++        if let rawMax = (object["media_max_bytes"] as? [String: Any]) ?? (features["media_max_bytes"] as? [String: Any]) {
++            for (k, v) in rawMax {
++                if let n = v as? NSNumber { mediaMaxBytes[k] = n.int64Value }
++            }
++        }
++        var endpoints: [String: EndpointSpec] = [:]
++        if let rawEndpoints = object["endpoints"] as? [String: Any] {
++            for (name, value) in rawEndpoints {
++                if let dict = value as? [String: Any],
++                   let path = dict["path"] as? String, !path.isEmpty {
++                    let method = (dict["method"] as? String) ?? "GET"
++                    endpoints[name] = EndpointSpec(method: method, path: path)
++                } else if let path = value as? String, !path.isEmpty {
++                    endpoints[name] = EndpointSpec(method: "GET", path: path)
++                }
++            }
++        }
++        let caps = GatewayCapabilities(
++            sessionResources: (features["session_resources"] as? Bool) == true,
++            jobsRuns: (features["jobs_runs"] as? Bool) == true,
++            skillsWrite: (features["skills_write"] as? Bool) == true,
++            toolsetsWrite: (features["toolsets_write"] as? Bool) == true,
++            runsMultimodal: (features["runs_multimodal"] as? Bool) == true,
++            agentsAPI: (features["agents_api"] as? Bool) == true,
++            mcpAPI: (features["mcp_api"] as? Bool) == true,
++            memoryReadAPI: (features["memory_read_api"] as? Bool) == true,
++            memoryWriteAPI: (features["memory_write_api"] as? Bool) == true,
++            endpoints: endpoints,
++            mediaEndpoint: mediaEndpoint,
++            inlineMedia: inlineMedia,
++            mediaMaxBytes: mediaMaxBytes,
++            version: (object["version"] as? String) ?? (object["gateway_version"] as? String),
++            missingFields: Set(["jobs_runs", "skills_write", "toolsets_write", "runs_multimodal"].filter { !(features[$0] is Bool) })
++        )
++        let runs = (features["run_submission"] as? Bool) == true
++            && (features["run_events_sse"] as? Bool) == true
++        return (caps, runs)
++    }
+ }
+ 
+ /// Response from `PATCH /v1/skills/{name}` or `PUT /v1/toolsets/{name}`.
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.26-端点接入与界面修正.md' ../HermesPanel-1.25/HermesPanel/Core/HermesClient.swift ./HermesPanel/Core/HermesClient.swift
+--- ../HermesPanel-1.25/HermesPanel/Core/HermesClient.swift	2026-12-15 17:16:24.867679444 +0000
++++ ./HermesPanel/Core/HermesClient.swift	2026-12-15 18:11:53.236392129 +0000
+@@ -367,33 +367,10 @@
+                 let message = status == 401 ? "401 密钥错误，请检查访问密钥" : "能力探测失败（HTTP \(status)）"
+                 return (GatewayCapabilities(probeError: message), false)
+             }
+-            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+-                  let features = object["features"] as? [String: Any] else {
++            guard let parsed = GatewayCapabilities.parse(from: data) else {
+                 return (GatewayCapabilities(probeError: "网关未提供能力字段，请升级网关"), false)
+             }
+-            let mediaEndpoint = (object["media_endpoint"] as? String) ?? (features["media_endpoint"] as? String)
+-            let inlineMedia = (object["inline_media"] as? [String]) ?? (features["inline_media"] as? [String]) ?? []
+-            var mediaMaxBytes: [String: Int64] = [:]
+-            if let rawMax = (object["media_max_bytes"] as? [String: Any]) ?? (features["media_max_bytes"] as? [String: Any]) {
+-                for (k, v) in rawMax {
+-                    if let n = v as? NSNumber { mediaMaxBytes[k] = n.int64Value }
+-                }
+-            }
+-            let caps = GatewayCapabilities(
+-                sessionResources: (features["session_resources"] as? Bool) == true,
+-                jobsRuns: (features["jobs_runs"] as? Bool) == true,
+-                skillsWrite: (features["skills_write"] as? Bool) == true,
+-                toolsetsWrite: (features["toolsets_write"] as? Bool) == true,
+-                runsMultimodal: (features["runs_multimodal"] as? Bool) == true,
+-                mediaEndpoint: mediaEndpoint,
+-                inlineMedia: inlineMedia,
+-                mediaMaxBytes: mediaMaxBytes,
+-                version: (object["version"] as? String) ?? (object["gateway_version"] as? String),
+-                missingFields: Set(["jobs_runs", "skills_write", "toolsets_write", "runs_multimodal"].filter { !(features[$0] is Bool) })
+-            )
+-            let runs = (features["run_submission"] as? Bool) == true
+-                && (features["run_events_sse"] as? Bool) == true
+-            return (caps, runs)
++            return parsed
+         } catch {
+             Diagnostics.shared.record(.transport, duration: Date().timeIntervalSince(start))
+             return (GatewayCapabilities(probeError: "网络错误：" + Self.describe(error)), false)
+@@ -843,6 +820,124 @@
+         pathSegmentEscape(value)
+     }
+ 
++
++    // MARK: - 1.26 Endpoints (Agents / MCP Servers / Memory)
++
++    private struct AgentsEnvelope: Decodable {
++        var data: [AgentInfo]?
++        var agents: [AgentInfo]?
++    }
++
++    private struct MCPServersEnvelope: Decodable {
++        var data: [MCPServerInfo]?
++        var servers: [MCPServerInfo]?
++    }
++
++    private struct MemoryEnvelope: Decodable {
++        var files: [MemoryFile]?
++    }
++
++    func fetchAgents(base: String, token: String, path: String = "/v1/agents") async throws -> [AgentInfo] {
++        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
++        let data = try await sessionSend(request(url: url, token: token))
++        let envelope = try decode(AgentsEnvelope.self, from: data)
++        return envelope.data ?? envelope.agents ?? []
++    }
++
++    func fetchMCPServers(base: String, token: String, path: String = "/v1/mcp/servers") async throws -> [MCPServerInfo] {
++        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
++        let data = try await sessionSend(request(url: url, token: token))
++        let envelope = try decode(MCPServersEnvelope.self, from: data)
++        return envelope.data ?? envelope.servers ?? []
++    }
++
++    func fetchMemory(base: String, token: String, path: String = "/v1/memory") async throws -> [MemoryFile] {
++        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
++        let data = try await sessionSend(request(url: url, token: token))
++        let envelope = try decode(MemoryEnvelope.self, from: data)
++        return envelope.files ?? []
++    }
++
++    /// Encodes a single-operation `POST /v1/memory` body (`add` / `patch` / `remove`).
++    static func encodeMemoryWriteBody(target: MemoryTarget,
++                                      action: MemoryWriteAction,
++                                      content: String? = nil,
++                                      oldText: String? = nil) throws -> Data {
++        var payload: [String: Any] = [
++            "target": target.rawValue,
++            "action": action.rawValue
++        ]
++        if let content {
++            payload["content"] = content
++        }
++        if let oldText {
++            payload["old_text"] = oldText
++        }
++        return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
++    }
++
++    /// Parses `POST /v1/memory` responses:
++    /// - 200 `{"ok":true,"result":{...}}`
++    /// - 400 business error `{"ok":false,"result":{"success":false,"error":"..."}}`
++    /// - 400 standard envelope `{"error":{"message":"...","type":"..."}}`
++    /// - 401 unauthorized
++    static func decodeMemoryWriteResponse(status: Int, data: Data) -> Result<MemoryWriteOutcome, HermesError> {
++        if status == 401 {
++            return .failure(.server(status: 401, message: "访问密钥无效或未鉴权"))
++        }
++        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
++            if let ok = obj["ok"] as? Bool {
++                let resultObj = obj["result"] as? [String: Any]
++                let resultSuccess = (resultObj?["success"] as? Bool) ?? ok
++                let resultError = (resultObj?["error"] as? String) ?? (obj["error"] as? String)
++                if (200...299).contains(status) && ok && resultSuccess {
++                    return .success(MemoryWriteOutcome(ok: true, message: resultObj?["message"] as? String))
++                }
++                let msg = (resultError?.isEmpty == false ? resultError : nil) ?? errorMessage(data)
++                return .failure(.server(status: status, message: msg))
++            }
++            if let errDict = obj["error"] as? [String: Any],
++               let msg = errDict["message"] as? String, !msg.isEmpty {
++                return .failure(.server(status: status, message: msg))
++            }
++        }
++        if (200...299).contains(status) {
++            return .success(MemoryWriteOutcome(ok: true, message: nil))
++        }
++        return .failure(.server(status: status, message: errorMessage(data)))
++    }
++
++    func writeMemory(base: String,
++                     token: String,
++                     path: String = "/v1/memory",
++                     target: MemoryTarget,
++                     action: MemoryWriteAction,
++                     content: String? = nil,
++                     oldText: String? = nil) async throws -> MemoryWriteOutcome {
++        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
++        var req = request(url: url, token: token, method: "POST")
++        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
++        req.httpBody = try Self.encodeMemoryWriteBody(target: target, action: action, content: content, oldText: oldText)
++
++        let start = Date()
++        let data: Data
++        let response: URLResponse
++        do {
++            (data, response) = try await session.data(for: req)
++        } catch {
++            Diagnostics.shared.record(.transport, duration: Date().timeIntervalSince(start))
++            throw HermesError.transport(Self.describe(error))
++        }
++        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
++        Diagnostics.shared.record(.http, status: status, duration: Date().timeIntervalSince(start))
++        switch Self.decodeMemoryWriteResponse(status: status, data: data) {
++        case let .success(outcome):
++            return outcome
++        case let .failure(error):
++            throw error
++        }
++    }
++
+     static func errorMessage(_ data: Data) -> String {
+         if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+             if let error = object["error"] as? [String: Any], let message = error["message"] as? String {
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.26-端点接入与界面修正.md' ../HermesPanel-1.25/HermesPanel/Core/Models.swift ./HermesPanel/Core/Models.swift
+--- ../HermesPanel-1.25/HermesPanel/Core/Models.swift	2026-12-15 17:21:59.345679752 +0000
++++ ./HermesPanel/Core/Models.swift	2026-12-15 18:11:53.236392129 +0000
+@@ -606,3 +606,304 @@
+         return blocks.joined(separator: "\n\n")
+     }
+ }
++
++// MARK: - 1.26 Gateway Endpoint Models (N-02 / N-03 / N-04 / N-05)
++
++/// One Hermes Agent profile returned by `GET /v1/agents` (N-02, read-only).
++struct AgentInfo: Identifiable, Codable, Equatable, Hashable {
++    var name: String
++    var displayName: String?
++    var description: String?
++    var isDefault: Bool
++    var model: String?
++    var provider: String?
++    var alias: String?
++    var skillCount: Int
++    var gatewayRunning: Bool
++    var hasEnv: Bool
++
++    var id: String { name }
++
++    var title: String {
++        let trimmed = displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
++        return trimmed.isEmpty ? name : trimmed
++    }
++
++    var metaSummary: String {
++        let modelPart = (model?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "未指定模型"
++        let providerPart = (provider?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
++        var parts = [modelPart]
++        if let providerPart { parts.append(providerPart) }
++        parts.append("\(skillCount) 个技能")
++        return parts.joined(separator: " · ")
++    }
++
++    enum CodingKeys: String, CodingKey {
++        case name
++        case displayName = "display_name"
++        case description
++        case isDefault = "is_default"
++        case model
++        case provider
++        case alias
++        case skillCount = "skill_count"
++        case gatewayRunning = "gateway_running"
++        case hasEnv = "has_env"
++    }
++
++    init(name: String,
++         displayName: String? = nil,
++         description: String? = nil,
++         isDefault: Bool = false,
++         model: String? = nil,
++         provider: String? = nil,
++         alias: String? = nil,
++         skillCount: Int = 0,
++         gatewayRunning: Bool = false,
++         hasEnv: Bool = false) {
++        self.name = name
++        self.displayName = displayName
++        self.description = description
++        self.isDefault = isDefault
++        self.model = model
++        self.provider = provider
++        self.alias = alias
++        self.skillCount = skillCount
++        self.gatewayRunning = gatewayRunning
++        self.hasEnv = hasEnv
++    }
++
++    init(from decoder: Decoder) throws {
++        let c = try decoder.container(keyedBy: CodingKeys.self)
++        name = try c.decode(String.self, forKey: .name)
++        displayName = try c.decodeIfPresent(String.self, forKey: .displayName)
++        description = try c.decodeIfPresent(String.self, forKey: .description)
++        isDefault = (try c.decodeIfPresent(Bool.self, forKey: .isDefault)) ?? false
++        model = try c.decodeIfPresent(String.self, forKey: .model)
++        provider = try c.decodeIfPresent(String.self, forKey: .provider)
++        alias = try c.decodeIfPresent(String.self, forKey: .alias)
++        skillCount = (try c.decodeIfPresent(Int.self, forKey: .skillCount)) ?? 0
++        gatewayRunning = (try c.decodeIfPresent(Bool.self, forKey: .gatewayRunning)) ?? false
++        hasEnv = (try c.decodeIfPresent(Bool.self, forKey: .hasEnv)) ?? false
++    }
++}
++
++/// One MCP server returned by `GET /v1/mcp/servers` (N-03, read-only).
++struct MCPServerInfo: Identifiable, Codable, Equatable, Hashable {
++    var name: String
++    var enabled: Bool
++    var enabledOverride: Bool?
++    var transport: String
++    var url: String?
++    var command: String?
++    var hasEnv: Bool
++    var hasHeaders: Bool
++    var toolsInclude: [String]
++    var toolsExclude: [String]
++
++    var id: String { name }
++
++    var connectionSummary: (text: String, isURL: Bool) {
++        if let u = url?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty {
++            return (u, true)
++        }
++        if let cmd = command?.trimmingCharacters(in: .whitespacesAndNewlines), !cmd.isEmpty {
++            return (cmd, false)
++        }
++        return ("未配置地址", false)
++    }
++
++    var toolsFilterSummary: String? {
++        let inc = toolsInclude.count
++        let exc = toolsExclude.count
++        if inc == 0 && exc == 0 { return nil }
++        if inc > 0 && exc > 0 { return "包含 \(inc) / 排除 \(exc) 个工具" }
++        if inc > 0 { return "包含 \(inc) 个工具" }
++        return "排除 \(exc) 个工具"
++    }
++
++    enum CodingKeys: String, CodingKey {
++        case name
++        case enabled
++        case enabledOverride = "enabled_override"
++        case transport
++        case url
++        case command
++        case hasEnv = "has_env"
++        case hasHeaders = "has_headers"
++        case toolsInclude = "tools_include"
++        case toolsExclude = "tools_exclude"
++    }
++
++    init(name: String,
++         enabled: Bool = true,
++         enabledOverride: Bool? = nil,
++         transport: String = "stdio",
++         url: String? = nil,
++         command: String? = nil,
++         hasEnv: Bool = false,
++         hasHeaders: Bool = false,
++         toolsInclude: [String] = [],
++         toolsExclude: [String] = []) {
++        self.name = name
++        self.enabled = enabled
++        self.enabledOverride = enabledOverride
++        self.transport = transport
++        self.url = url
++        self.command = command
++        self.hasEnv = hasEnv
++        self.hasHeaders = hasHeaders
++        self.toolsInclude = toolsInclude
++        self.toolsExclude = toolsExclude
++    }
++
++    init(from decoder: Decoder) throws {
++        let c = try decoder.container(keyedBy: CodingKeys.self)
++        name = try c.decode(String.self, forKey: .name)
++        enabled = (try c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false
++        enabledOverride = try c.decodeIfPresent(Bool.self, forKey: .enabledOverride)
++        transport = (try c.decodeIfPresent(String.self, forKey: .transport)) ?? "unknown"
++        url = try c.decodeIfPresent(String.self, forKey: .url)
++        command = try c.decodeIfPresent(String.self, forKey: .command)
++        hasEnv = (try c.decodeIfPresent(Bool.self, forKey: .hasEnv)) ?? false
++        hasHeaders = (try c.decodeIfPresent(Bool.self, forKey: .hasHeaders)) ?? false
++        toolsInclude = (try c.decodeIfPresent([String].self, forKey: .toolsInclude)) ?? []
++        toolsExclude = (try c.decodeIfPresent([String].self, forKey: .toolsExclude)) ?? []
++    }
++}
++
++/// Target file for `/v1/memory` (N-04 / N-05).
++enum MemoryTarget: String, Codable, CaseIterable, Hashable {
++    case memory
++    case user
++
++    var title: String {
++        switch self {
++        case .memory: return "记忆"
++        case .user: return "用户画像"
++        }
++    }
++
++    var defaultFilename: String {
++        switch self {
++        case .memory: return "MEMORY.md"
++        case .user: return "USER.md"
++        }
++    }
++
++    /// Soft advisory character budget shown in UI (server enforces authoritative limit).
++    var softCharLimit: Int {
++        switch self {
++        case .memory: return 2200
++        case .user: return 1375
++        }
++    }
++}
++
++/// One memory file entry returned by `GET /v1/memory`.
++struct MemoryFile: Identifiable, Codable, Equatable, Hashable {
++    var target: MemoryTarget
++    var filename: String
++    var content: String
++    /// Epoch seconds (numeric, not RFC3339).
++    var updatedAt: Double?
++    var exists: Bool
++
++    var id: String { target.rawValue }
++
++    var entries: [String] {
++        MemoryEntryParser.split(content)
++    }
++
++    var charCount: Int {
++        content.count
++    }
++
++    enum CodingKeys: String, CodingKey {
++        case target, filename, content, exists
++        case updatedAt = "updated_at"
++    }
++
++    init(target: MemoryTarget,
++         filename: String? = nil,
++         content: String = "",
++         updatedAt: Double? = nil,
++         exists: Bool = false) {
++        self.target = target
++        self.filename = filename ?? target.defaultFilename
++        self.content = content
++        self.updatedAt = updatedAt
++        self.exists = exists
++    }
++
++    init(from decoder: Decoder) throws {
++        let c = try decoder.container(keyedBy: CodingKeys.self)
++        let rawTarget = (try c.decodeIfPresent(String.self, forKey: .target)) ?? "memory"
++        target = MemoryTarget(rawValue: rawTarget) ?? .memory
++        filename = (try c.decodeIfPresent(String.self, forKey: .filename)) ?? target.defaultFilename
++        content = (try c.decodeIfPresent(String.self, forKey: .content)) ?? ""
++        updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt)
++        exists = (try c.decodeIfPresent(Bool.self, forKey: .exists)) ?? !content.isEmpty
++    }
++}
++
++/// Utilities for `§`-delimited memory entries and Beijing time formatting (N-04 / N-05).
++enum MemoryEntryParser {
++    /// Splits a memory file's raw content on standalone `§` delimiter lines,
++    /// trimming leading/trailing whitespace on each entry and dropping empty entries.
++    static func split(_ content: String) -> [String] {
++        let normalized = content.replacingOccurrences(of: "\r\n", with: "\n")
++        let lines = normalized.components(separatedBy: "\n")
++        var entries: [String] = []
++        var buffer: [String] = []
++
++        func flush() {
++            let joined = buffer.joined(separator: "\n")
++                .trimmingCharacters(in: .whitespacesAndNewlines)
++            if !joined.isEmpty {
++                entries.append(joined)
++            }
++            buffer.removeAll(keepingCapacity: true)
++        }
++
++        for line in lines {
++            if line.trimmingCharacters(in: .whitespaces) == "§" {
++                flush()
++            } else {
++                buffer.append(line)
++            }
++        }
++        flush()
++        return entries
++    }
++
++    /// Rejoins trimmed non-empty entries with a standalone `§` delimiter line,
++    /// with no leading or trailing blank lines.
++    static func join(_ entries: [String]) -> String {
++        entries
++            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
++            .filter { !$0.isEmpty }
++            .joined(separator: "\n§\n")
++    }
++
++    /// Formats a Unix epoch-seconds timestamp in Beijing time (`Asia/Shanghai`).
++    static func formatBeijingTime(_ epochSeconds: Double) -> String {
++        let formatter = DateFormatter()
++        formatter.locale = Locale(identifier: "en_US_POSIX")
++        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? TimeZone(secondsFromGMT: 8 * 3600)
++        formatter.dateFormat = "yyyy-MM-dd HH:mm"
++        return formatter.string(from: Date(timeIntervalSince1970: epochSeconds))
++    }
++}
++
++/// Allowed write actions for `POST /v1/memory` (`replace` is deprecated and intentionally omitted).
++enum MemoryWriteAction: String, Codable, Equatable {
++    case add
++    case patch
++    case remove
++}
++
++struct MemoryWriteOutcome: Equatable {
++    var ok: Bool
++    var message: String?
++}
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.26-端点接入与界面修正.md' ../HermesPanel-1.25/HermesPanel/Views/AgentsView.swift ./HermesPanel/Views/AgentsView.swift
+--- ../HermesPanel-1.25/HermesPanel/Views/AgentsView.swift	1970-01-01 00:00:00.000000000 +0000
++++ ./HermesPanel/Views/AgentsView.swift	2026-12-15 18:15:03.717392145 +0000
+@@ -0,0 +1,203 @@
++import SwiftUI
++import ChunUI
++
++/// Read-only list of Hermes Agent profiles returned by `GET /v1/agents` (N-02).
++struct AgentsView: View {
++    @EnvironmentObject private var store: AppStore
++    let onBack: () -> Void
++
++    var body: some View {
++        VStack(spacing: 0) {
++            DarkHeader(
++                title: "智能体",
++                leadingTitle: "返回",
++                onLeading: onBack,
++                trailingTitle: store.agentsLoading ? "刷新中…" : "刷新",
++                onTrailing: {
++                    Task { await store.refreshAgents(force: true) }
++                }
++            )
++            .accessibilityElement(children: .contain)
++
++            ScrollView {
++                VStack(alignment: .leading, spacing: 16) {
++                    if let error = store.agentsError {
++                        errorBanner(error)
++                    }
++
++                    if store.agentsLoading && !store.agentsLoaded {
++                        loadingCard
++                    } else if store.agents.isEmpty {
++                        emptyCard
++                    } else {
++                        CCFormSection("智能体名册（只读）") {
++                            ForEach(Array(store.agents.enumerated()), id: \.element.id) { index, agent in
++                                agentRow(agent, isLast: index == store.agents.count - 1)
++                            }
++                        }
++                    }
++
++                    Button {
++                        Task { await store.refreshAgents(force: true) }
++                    } label: {
++                        HStack(spacing: 6) {
++                            PikaIcon(PikaIcon.Name.refresh, size: 15, color: .cc.mutedForeground)
++                            Text("刷新列表")
++                                .ccText(font: .cc.smBold, color: .cc.mutedForeground)
++                        }
++                        .frame(maxWidth: .infinity)
++                        .frame(height: 40)
++                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card))
++                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
++                    }
++                    .buttonStyle(CCNeoPressStyle())
++                    .disabled(store.agentsLoading)
++                    .accessibilityIdentifier("agents.refresh")
++                }
++                .padding(.horizontal, 16)
++                .padding(.top, 16)
++                .padding(.bottom, 32)
++            }
++            .refreshable {
++                await store.refreshAgents(force: true)
++            }
++            .accessibilityIdentifier("agents.list")
++        }
++        .background(Color.cc.background.ignoresSafeArea())
++        .task {
++            await store.refreshAgents()
++        }
++    }
++
++    private func agentRow(_ agent: AgentInfo, isLast: Bool) -> some View {
++        VStack(alignment: .leading, spacing: 6) {
++            HStack(alignment: .center, spacing: 8) {
++                Image(systemName: "person.crop.circle")
++                    .font(.system(size: 18, weight: .regular))
++                    .foregroundStyle(agent.isDefault ? Color.cc.primary : Color.cc.mutedForeground)
++                    .frame(width: 24, height: 24)
++
++                VStack(alignment: .leading, spacing: 2) {
++                    HStack(spacing: 6) {
++                        Text(agent.title)
++                            .ccText(font: .cc.baseBold, color: .cc.foreground)
++                            .lineLimit(1)
++                        if agent.isDefault {
++                            badge("默认", fg: .cc.primary, bg: Color.cc.primary.opacity(0.14))
++                        }
++                        if agent.hasEnv {
++                            Image(systemName: "lock.fill")
++                                .font(.system(size: 11, weight: .semibold))
++                                .foregroundStyle(Color.cc.mutedForeground)
++                                .accessibilityLabel("含独立环境配置")
++                        }
++                    }
++
++                    HStack(spacing: 6) {
++                        Text(agent.name)
++                            .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                            .lineLimit(1)
++                        if let alias = agent.alias?.trimmingCharacters(in: .whitespacesAndNewlines), !alias.isEmpty, alias != agent.name {
++                            Text("· \(alias)")
++                                .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                                .lineLimit(1)
++                        }
++                    }
++                }
++
++                Spacer(minLength: 6)
++
++                HStack(spacing: 5) {
++                    Circle()
++                        .fill(agent.gatewayRunning ? Color.cc.success : Color.cc.mutedForeground.opacity(0.45))
++                        .frame(width: 7, height: 7)
++                    Text(agent.gatewayRunning ? "运行中" : "未运行")
++                        .ccText(font: .cc.sm, color: agent.gatewayRunning ? .cc.success : .cc.mutedForeground)
++                }
++            }
++
++            if let desc = agent.description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
++                Text(desc)
++                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                    .lineLimit(1)
++                    .truncationMode(.tail)
++                    .padding(.leading, 32)
++            }
++
++            Text(agent.metaSummary)
++                .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                .lineLimit(1)
++                .truncationMode(.tail)
++                .padding(.leading, 32)
++        }
++        .padding(.horizontal, 16)
++        .padding(.vertical, 12)
++        .frame(minHeight: 52, alignment: .leading)
++        .overlay(alignment: .bottom) {
++            if !isLast {
++                Rectangle()
++                    .fill(Color.cc.border)
++                    .frame(height: 0.5)
++                    .padding(.leading, 48)
++            }
++        }
++        .accessibilityElement(children: .combine)
++        .accessibilityIdentifier("agents.row.\(agent.name)")
++    }
++
++    private func badge(_ title: String, fg: Color, bg: Color) -> some View {
++        Text(title)
++            .font(.system(size: 10.5, weight: .semibold))
++            .foregroundStyle(fg)
++            .padding(.horizontal, 6)
++            .padding(.vertical, 2)
++            .background(Capsule().fill(bg))
++    }
++
++    private func errorBanner(_ message: String) -> some View {
++        HStack(spacing: 10) {
++            Image(systemName: "exclamationmark.triangle.fill")
++                .font(.system(size: 14))
++                .foregroundStyle(Color.cc.destructive)
++            Text(message)
++                .ccText(font: .cc.sm, color: .cc.foreground)
++                .fixedSize(horizontal: false, vertical: true)
++            Spacer(minLength: 4)
++            Button("重试") {
++                Task { await store.refreshAgents(force: true) }
++            }
++            .font(.cc.smBold)
++            .foregroundStyle(Color.cc.primary)
++            .buttonStyle(.plain)
++        }
++        .padding(12)
++        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.cc.card))
++        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.cc.destructive.opacity(0.35), lineWidth: 1))
++    }
++
++    private var loadingCard: some View {
++        HStack(spacing: 10) {
++            ProgressView()
++            Text("正在加载智能体…")
++                .ccText(font: .cc.base, color: .cc.mutedForeground)
++        }
++        .frame(maxWidth: .infinity)
++        .padding(.vertical, 32)
++    }
++
++    private var emptyCard: some View {
++        VStack(spacing: 8) {
++            Image(systemName: "person.2.slash")
++                .font(.system(size: 24))
++                .foregroundStyle(Color.cc.mutedForeground)
++            Text("暂无智能体")
++                .ccText(font: .cc.baseBold, color: .cc.foreground)
++            Text("网关当前未返回已配置的智能体。")
++                .ccText(font: .cc.sm, color: .cc.mutedForeground)
++        }
++        .frame(maxWidth: .infinity)
++        .padding(.vertical, 36)
++        .background(Color.cc.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
++        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
++    }
++}
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.26-端点接入与界面修正.md' ../HermesPanel-1.25/HermesPanel/Views/ConversationDrawer.swift ./HermesPanel/Views/ConversationDrawer.swift
+--- ../HermesPanel-1.25/HermesPanel/Views/ConversationDrawer.swift	2026-12-15 17:20:35.770679677 +0000
++++ ./HermesPanel/Views/ConversationDrawer.swift	2026-12-15 18:12:56.165392134 +0000
+@@ -74,21 +74,11 @@
+             headerBar
+ 
+             if !selectMode {
+-                searchBar
+-                    .padding(.horizontal, 12)
+-                    .padding(.top, 8)
+-
+-                if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+-                    searchControls
+-                        .padding(.horizontal, 12)
+-                        .padding(.top, 6)
+-                }
+-
+                 Button(action: onNew) {
+                     HStack(spacing: 8) {
+-                        PikaIcon(PikaIcon.Name.plus, size: 15, color: .cc.primary)
++                        PikaIcon(PikaIcon.Name.plus, size: 15, color: .cc.foreground)
+                         Text("新建对话")
+-                            .ccText(font: .cc.baseBold, color: .cc.primary)
++                            .ccText(font: .cc.baseBold, color: .cc.foreground)
+                         Spacer(minLength: 0)
+                     }
+                     .padding(.horizontal, 12)
+@@ -107,6 +97,16 @@
+                 .padding(.top, 8)
+                 .accessibilityIdentifier("drawer.new")
+                 .accessibilityLabel("新建对话")
++
++                searchBar
++                    .padding(.horizontal, 12)
++                    .padding(.top, 8)
++
++                if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
++                    searchControls
++                        .padding(.horizontal, 12)
++                        .padding(.top, 6)
++                }
+             }
+ 
+             Rectangle()
+@@ -204,7 +204,7 @@
+                         }
+                     }
+                     .padding(.horizontal, 12)
+-                    .frame(height: 40)
++                    .frame(height: 42)
+                     .background(
+                         RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card)
+                     )
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.26-端点接入与界面修正.md' ../HermesPanel-1.25/HermesPanel/Views/MCPServersView.swift ./HermesPanel/Views/MCPServersView.swift
+--- ../HermesPanel-1.25/HermesPanel/Views/MCPServersView.swift	1970-01-01 00:00:00.000000000 +0000
++++ ./HermesPanel/Views/MCPServersView.swift	2026-12-15 18:15:04.080392146 +0000
+@@ -0,0 +1,178 @@
++import SwiftUI
++import ChunUI
++
++/// Read-only list of MCP servers returned by `GET /v1/mcp/servers` (N-03).
++/// Never displays or allows viewing environment variables or header values.
++struct MCPServersView: View {
++    @EnvironmentObject private var store: AppStore
++    let onBack: () -> Void
++
++    var body: some View {
++        VStack(spacing: 0) {
++            DarkHeader(
++                title: "MCP 服务器",
++                leadingTitle: "返回",
++                onLeading: onBack,
++                trailingTitle: store.mcpServersLoading ? "刷新中…" : "刷新",
++                onTrailing: {
++                    Task { await store.refreshMCPServers(force: true) }
++                }
++            )
++
++            ScrollView {
++                VStack(alignment: .leading, spacing: 16) {
++                    if let error = store.mcpServersError {
++                        errorBanner(error)
++                    }
++
++                    if store.mcpServersLoading && !store.mcpServersLoaded {
++                        loadingCard
++                    } else if store.mcpServers.isEmpty {
++                        emptyCard
++                    } else {
++                        CCFormSection("已配置的 MCP 服务器（只读）") {
++                            ForEach(Array(store.mcpServers.enumerated()), id: \.element.id) { index, server in
++                                serverRow(server, isLast: index == store.mcpServers.count - 1)
++                            }
++                        }
++                    }
++                }
++                .padding(.horizontal, 16)
++                .padding(.top, 16)
++                .padding(.bottom, 32)
++            }
++            .refreshable {
++                await store.refreshMCPServers(force: true)
++            }
++            .accessibilityIdentifier("mcp.list")
++        }
++        .background(Color.cc.background.ignoresSafeArea())
++        .task {
++            await store.refreshMCPServers()
++        }
++    }
++
++    private func serverRow(_ server: MCPServerInfo, isLast: Bool) -> some View {
++        let conn = server.connectionSummary
++        return VStack(alignment: .leading, spacing: 6) {
++            HStack(alignment: .center, spacing: 8) {
++                Image(systemName: "point.3.connected.trianglepath.dotted")
++                    .font(.system(size: 18, weight: .regular))
++                    .foregroundStyle(server.enabled ? Color.cc.primary : Color.cc.mutedForeground)
++                    .frame(width: 24, height: 24)
++
++                Text(server.name)
++                    .ccText(font: .cc.baseBold, color: .cc.foreground)
++                    .lineLimit(1)
++
++                badge(server.transport.uppercased(), fg: .cc.mutedForeground, bg: Color.cc.muted)
++
++                Spacer(minLength: 6)
++
++                HStack(spacing: 4) {
++                    Circle()
++                        .fill(server.enabled ? Color.cc.success : Color.cc.mutedForeground.opacity(0.45))
++                        .frame(width: 7, height: 7)
++                    Text(server.enabled ? "已启用" : "已禁用")
++                        .ccText(font: .cc.sm, color: server.enabled ? .cc.success : .cc.mutedForeground)
++                    if server.enabledOverride != nil {
++                        badge("手动", fg: .cc.mutedForeground, bg: Color.cc.muted)
++                    }
++                }
++            }
++
++            Text(conn.text)
++                .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                .lineLimit(1)
++                .truncationMode(conn.isURL ? .middle : .tail)
++                .padding(.leading, 32)
++
++            if server.hasEnv || server.hasHeaders || server.toolsFilterSummary != nil {
++                HStack(spacing: 6) {
++                    if server.hasEnv {
++                        badge("含环境变量", fg: .cc.mutedForeground, bg: Color.cc.muted)
++                    }
++                    if server.hasHeaders {
++                        badge("含请求头", fg: .cc.mutedForeground, bg: Color.cc.muted)
++                    }
++                    if let summary = server.toolsFilterSummary {
++                        Text(summary)
++                            .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                            .lineLimit(1)
++                    }
++                    Spacer(minLength: 0)
++                }
++                .padding(.leading, 32)
++            }
++        }
++        .padding(.horizontal, 16)
++        .padding(.vertical, 12)
++        .frame(minHeight: 52, alignment: .leading)
++        .overlay(alignment: .bottom) {
++            if !isLast {
++                Rectangle()
++                    .fill(Color.cc.border)
++                    .frame(height: 0.5)
++                    .padding(.leading, 48)
++            }
++        }
++        .accessibilityElement(children: .combine)
++        .accessibilityIdentifier("mcp.row.\(server.name)")
++    }
++
++    private func badge(_ title: String, fg: Color, bg: Color) -> some View {
++        Text(title)
++            .font(.system(size: 10.5, weight: .semibold))
++            .foregroundStyle(fg)
++            .padding(.horizontal, 6)
++            .padding(.vertical, 2)
++            .background(Capsule().fill(bg))
++    }
++
++    private func errorBanner(_ message: String) -> some View {
++        HStack(spacing: 10) {
++            Image(systemName: "exclamationmark.triangle.fill")
++                .font(.system(size: 14))
++                .foregroundStyle(Color.cc.destructive)
++            Text(message)
++                .ccText(font: .cc.sm, color: .cc.foreground)
++                .fixedSize(horizontal: false, vertical: true)
++            Spacer(minLength: 4)
++            Button("重试") {
++                Task { await store.refreshMCPServers(force: true) }
++            }
++            .font(.cc.smBold)
++            .foregroundStyle(Color.cc.primary)
++            .buttonStyle(.plain)
++        }
++        .padding(12)
++        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.cc.card))
++        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.cc.destructive.opacity(0.35), lineWidth: 1))
++    }
++
++    private var loadingCard: some View {
++        HStack(spacing: 10) {
++            ProgressView()
++            Text("正在加载 MCP 服务器…")
++                .ccText(font: .cc.base, color: .cc.mutedForeground)
++        }
++        .frame(maxWidth: .infinity)
++        .padding(.vertical, 32)
++    }
++
++    private var emptyCard: some View {
++        VStack(spacing: 8) {
++            Image(systemName: "point.3.connected.trianglepath.dotted")
++                .font(.system(size: 24))
++                .foregroundStyle(Color.cc.mutedForeground)
++            Text("暂无 MCP 服务器")
++                .ccText(font: .cc.baseBold, color: .cc.foreground)
++            Text("网关当前未配置任何 MCP 连接器。")
++                .ccText(font: .cc.sm, color: .cc.mutedForeground)
++        }
++        .frame(maxWidth: .infinity)
++        .padding(.vertical, 36)
++        .background(Color.cc.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
++        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
++    }
++}
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.26-端点接入与界面修正.md' ../HermesPanel-1.25/HermesPanel/Views/MemoryView.swift ./HermesPanel/Views/MemoryView.swift
+--- ../HermesPanel-1.25/HermesPanel/Views/MemoryView.swift	1970-01-01 00:00:00.000000000 +0000
++++ ./HermesPanel/Views/MemoryView.swift	2026-12-15 18:15:05.346392147 +0000
+@@ -0,0 +1,450 @@
++import SwiftUI
++import ChunUI
++
++/// Memory & User Profile reader/editor backed by `GET /v1/memory` and `POST /v1/memory` (N-04 / N-05).
++struct MemoryView: View {
++    @EnvironmentObject private var store: AppStore
++    let onBack: () -> Void
++
++    @State private var selectedTarget: MemoryTarget = .memory
++
++    private var currentFile: MemoryFile {
++        store.memoryFile(for: selectedTarget)
++    }
++
++    private var entries: [String] {
++        currentFile.entries
++    }
++
++    private var canWrite: Bool {
++        store.gatewayCapabilities.memoryWriteAPI
++    }
++
++    private var isNearCharLimit: Bool {
++        Double(currentFile.charCount) >= Double(selectedTarget.softCharLimit) * 0.85
++    }
++
++    var body: some View {
++        VStack(spacing: 0) {
++            headerBar
++
++            ScrollView {
++                VStack(alignment: .leading, spacing: 16) {
++                    tabBar
++
++                    Text("记忆是网关 Agent 长期保留的事实，修改会影响后续对话。")
++                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                        .fixedSize(horizontal: false, vertical: true)
++
++                    metaHeader
++
++                    if let error = store.memoryError {
++                        errorBanner(error)
++                    }
++
++                    if store.memoryLoading && !store.memoryLoaded {
++                        loadingCard
++                    } else if !currentFile.exists && entries.isEmpty {
++                        emptyCard(title: "尚未创建", detail: "\(currentFile.filename) 尚未在网关创建。")
++                    } else if entries.isEmpty {
++                        emptyCard(title: "暂无记忆", detail: "当前文件没有已保存的条目。")
++                    } else {
++                        VStack(spacing: 10) {
++                            ForEach(Array(entries.enumerated()), id: \.offset) { index, entry in
++                                entryCard(entry, index: index)
++                            }
++                        }
++                    }
++                }
++                .padding(.horizontal, 16)
++                .padding(.top, 14)
++                .padding(.bottom, 32)
++            }
++            .refreshable {
++                await store.refreshMemory(force: true)
++            }
++            .accessibilityIdentifier("memory.list")
++        }
++        .background(Color.cc.background.ignoresSafeArea())
++        .task {
++            await store.refreshMemory()
++        }
++    }
++
++    // MARK: - Header & Tabs
++
++    private var headerBar: some View {
++        ZStack {
++            Text("记忆")
++                .ccText(font: .cc.baseBold, color: .cc.foreground)
++
++            HStack {
++                Button(action: onBack) {
++                    Text("返回")
++                        .ccText(font: .cc.base, color: .cc.primary)
++                }
++                .buttonStyle(.plain)
++
++                Spacer()
++
++                if canWrite {
++                    Button {
++                        presentEditor(mode: .add)
++                    } label: {
++                        PikaIcon(PikaIcon.Name.plus, size: 18, color: .cc.primary)
++                            .frame(width: 36, height: 36)
++                            .contentShape(Rectangle())
++                    }
++                    .buttonStyle(.plain)
++                    .disabled(store.memorySaving)
++                    .accessibilityIdentifier("memory.add")
++                    .accessibilityLabel("新增记忆")
++                }
++            }
++        }
++        .padding(.horizontal, 16)
++        .frame(height: 52)
++        .background(Color.cc.panel)
++        .overlay(alignment: .bottom) {
++            Rectangle().fill(Color.cc.border).frame(height: 1)
++        }
++    }
++
++    private var tabBar: some View {
++        HStack(spacing: 8) {
++            tabButton(.memory, identifier: "memory.tab.memory")
++            tabButton(.user, identifier: "memory.tab.user")
++        }
++        .padding(4)
++        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.cc.muted))
++    }
++
++    private func tabButton(_ target: MemoryTarget, identifier: String) -> some View {
++        let active = selectedTarget == target
++        return Button {
++            withAnimation(.easeInOut(duration: 0.16)) {
++                selectedTarget = target
++            }
++        } label: {
++            Text(target.title)
++                .ccText(font: active ? .cc.baseBold : .cc.base, color: active ? .cc.foreground : .cc.mutedForeground)
++                .frame(maxWidth: .infinity)
++                .frame(height: 36)
++                .background(
++                    RoundedRectangle(cornerRadius: 10, style: .continuous)
++                        .fill(active ? Color.cc.card : Color.clear)
++                )
++                .contentShape(Rectangle())
++        }
++        .buttonStyle(.plain)
++        .accessibilityIdentifier(identifier)
++    }
++
++    private var metaHeader: some View {
++        HStack(spacing: 8) {
++            if let updatedAt = currentFile.updatedAt {
++                Text("更新于 北京时间 \(MemoryEntryParser.formatBeijingTime(updatedAt))")
++                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                    .lineLimit(1)
++            }
++            Spacer(minLength: 4)
++            Text("字数 \(currentFile.charCount) / \(selectedTarget.softCharLimit)")
++                .ccText(font: .cc.sm, color: isNearCharLimit ? .cc.warning : .cc.mutedForeground)
++                .lineLimit(1)
++        }
++    }
++
++    // MARK: - Entry Card
++
++    private func entryCard(_ entry: String, index: Int) -> some View {
++        VStack(alignment: .leading, spacing: 8) {
++            Text(entry)
++                .ccText(font: .cc.base, color: .cc.foreground)
++                .fixedSize(horizontal: false, vertical: true)
++                .frame(maxWidth: .infinity, alignment: .leading)
++
++            HStack(spacing: 10) {
++                Text("字数 \(entry.count)")
++                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
++
++                Spacer(minLength: 4)
++
++                if canWrite {
++                    Button {
++                        presentEditor(mode: .edit(original: entry))
++                    } label: {
++                        HStack(spacing: 4) {
++                            PikaIcon(PikaIcon.Name.edit, size: 13, color: .cc.mutedForeground)
++                            Text("编辑")
++                                .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                        }
++                    }
++                    .buttonStyle(.plain)
++
++                    Button {
++                        confirmDelete(entry)
++                    } label: {
++                        HStack(spacing: 4) {
++                            PikaIcon(PikaIcon.Name.trash, size: 13, color: .cc.destructive)
++                            Text("删除")
++                                .ccText(font: .cc.sm, color: .cc.destructive)
++                        }
++                    }
++                    .buttonStyle(.plain)
++                }
++            }
++        }
++        .padding(14)
++        .background(Color.cc.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
++        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
++        .contentShape(Rectangle())
++        .onTapGesture {
++            guard canWrite else { return }
++            presentEditor(mode: .edit(original: entry))
++        }
++        .accessibilityElement(children: .contain)
++        .accessibilityIdentifier("memory.row.\(index)")
++    }
++
++    // MARK: - Write Actions (N-05)
++
++    private enum EditorMode {
++        case add
++        case edit(original: String)
++    }
++
++    private func presentEditor(mode: EditorMode) {
++        let target = selectedTarget
++        let isAdd: Bool
++        let initial: String
++        switch mode {
++        case .add:
++            isAdd = true
++            initial = ""
++        case let .edit(original):
++            isAdd = false
++            initial = original
++        }
++
++        AppHelper.shared.presentSheet(.sheet) {
++            MemoryEditorSheet(
++                title: isAdd ? "新增\(target.title)" : "编辑\(target.title)",
++                target: target,
++                initialText: initial,
++                onSave: { newText in
++                    let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
++                    if trimmed.isEmpty {
++                        return "内容不能为空"
++                    }
++                    if !isAdd && trimmed == initial.trimmingCharacters(in: .whitespacesAndNewlines) {
++                        // Content unchanged: close cleanly without sending a request.
++                        return nil
++                    }
++                    let err = await store.writeMemory(
++                        target: target,
++                        action: isAdd ? .add : .patch,
++                        content: trimmed,
++                        oldText: isAdd ? nil : initial
++                    )
++                    if err == nil {
++                        CCToastCenter.shared.show(.success, isAdd ? "已添加记忆" : "已更新记忆")
++                    }
++                    return err
++                }
++            )
++            .environmentObject(store)
++        }
++    }
++
++    private func confirmDelete(_ entry: String) {
++        let target = selectedTarget
++        AppHelper.shared.showBottomAlert(
++            title: "删除这条\(target.title)？",
++            message: "删除后将立即同步到网关，并影响后续对话。",
++            actions: [
++                CCAlertAction(title: "删除", role: .destructive) {
++                    Task {
++                        if let err = await store.writeMemory(target: target, action: .remove, oldText: entry) {
++                            CCToastCenter.shared.show(.error, err)
++                        } else {
++                            CCToastCenter.shared.show(.success, "已删除记忆")
++                        }
++                    }
++                }
++            ]
++        )
++    }
++
++    // MARK: - States
++
++    private func errorBanner(_ message: String) -> some View {
++        HStack(spacing: 10) {
++            Image(systemName: "exclamationmark.triangle.fill")
++                .font(.system(size: 14))
++                .foregroundStyle(Color.cc.destructive)
++            Text(message)
++                .ccText(font: .cc.sm, color: .cc.foreground)
++                .fixedSize(horizontal: false, vertical: true)
++            Spacer(minLength: 4)
++            Button("重试") {
++                Task { await store.refreshMemory(force: true) }
++            }
++            .font(.cc.smBold)
++            .foregroundStyle(Color.cc.primary)
++            .buttonStyle(.plain)
++        }
++        .padding(12)
++        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.cc.card))
++        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.cc.destructive.opacity(0.35), lineWidth: 1))
++    }
++
++    private var loadingCard: some View {
++        HStack(spacing: 10) {
++            ProgressView()
++            Text("正在加载记忆…")
++                .ccText(font: .cc.base, color: .cc.mutedForeground)
++        }
++        .frame(maxWidth: .infinity)
++        .padding(.vertical, 32)
++    }
++
++    private func emptyCard(title: String, detail: String) -> some View {
++        VStack(spacing: 8) {
++            Image(systemName: "brain")
++                .font(.system(size: 24))
++                .foregroundStyle(Color.cc.mutedForeground)
++            Text(title)
++                .ccText(font: .cc.baseBold, color: .cc.foreground)
++            Text(detail)
++                .ccText(font: .cc.sm, color: .cc.mutedForeground)
++        }
++        .frame(maxWidth: .infinity)
++        .padding(.vertical, 36)
++        .background(Color.cc.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
++        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
++    }
++}
++
++/// Imperative ChunUI sheet for adding or editing a single memory entry (N-05).
++/// Preserves user input on server error and disables submission while in flight.
++private struct MemoryEditorSheet: View {
++    let title: String
++    let target: MemoryTarget
++    let initialText: String
++    let onSave: (String) async -> String?
++
++    @State private var text: String
++    @State private var saving = false
++    @State private var errorMessage: String?
++
++    init(title: String, target: MemoryTarget, initialText: String, onSave: @escaping (String) async -> String?) {
++        self.title = title
++        self.target = target
++        self.initialText = initialText
++        self.onSave = onSave
++        _text = State(initialValue: initialText)
++    }
++
++    private var trimmed: String {
++        text.trimmingCharacters(in: .whitespacesAndNewlines)
++    }
++
++    private var nearLimit: Bool {
++        Double(text.count) >= Double(target.softCharLimit) * 0.85
++    }
++
++    var body: some View {
++        VStack(spacing: 0) {
++            ZStack {
++                Text(title)
++                    .ccText(font: .cc.baseBold, color: .cc.foreground)
++
++                HStack {
++                    Button("取消") {
++                        AppHelper.shared.dismissSheet()
++                    }
++                    .font(.cc.base)
++                    .foregroundStyle(Color.cc.mutedForeground)
++                    .buttonStyle(.plain)
++                    .disabled(saving)
++
++                    Spacer()
++
++                    Button {
++                        submit()
++                    } label: {
++                        if saving {
++                            ProgressView()
++                                .controlSize(.small)
++                        } else {
++                            Text("保存")
++                                .ccText(font: .cc.baseBold, color: trimmed.isEmpty ? .cc.mutedForeground : .cc.primary)
++                        }
++                    }
++                    .buttonStyle(.plain)
++                    .disabled(saving || trimmed.isEmpty)
++                    .accessibilityIdentifier("memory.editor.save")
++                }
++            }
++            .padding(.horizontal, 16)
++            .frame(height: 52)
++            .background(Color.cc.panel)
++            .overlay(alignment: .bottom) {
++                Rectangle().fill(Color.cc.border).frame(height: 1)
++            }
++
++            VStack(alignment: .leading, spacing: 12) {
++                if let errorMessage {
++                    HStack(spacing: 8) {
++                        Image(systemName: "exclamationmark.triangle.fill")
++                            .font(.system(size: 13))
++                            .foregroundStyle(Color.cc.destructive)
++                        Text(errorMessage)
++                            .ccText(font: .cc.sm, color: .cc.destructive)
++                            .fixedSize(horizontal: false, vertical: true)
++                    }
++                    .padding(10)
++                    .frame(maxWidth: .infinity, alignment: .leading)
++                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.destructive.opacity(0.10)))
++                }
++
++                TextEditor(text: $text)
++                    .font(.cc.base)
++                    .foregroundStyle(Color.cc.foreground)
++                    .scrollContentBackground(.hidden)
++                    .padding(10)
++                    .frame(minHeight: 180)
++                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.cc.input))
++                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
++                    .disabled(saving)
++                    .accessibilityIdentifier("memory.editor.input")
++
++                HStack {
++                    Text("单条字数 \(text.count)（\(target.title)参考上限 \(target.softCharLimit) 字）")
++                        .ccText(font: .cc.sm, color: nearLimit ? .cc.warning : .cc.mutedForeground)
++                    Spacer()
++                }
++
++                Spacer(minLength: 0)
++            }
++            .padding(16)
++        }
++        .background(Color.cc.background.ignoresSafeArea())
++    }
++
++    private func submit() {
++        guard !saving, !trimmed.isEmpty else { return }
++        saving = true
++        errorMessage = nil
++        Task {
++            let err = await onSave(text)
++            saving = false
++            if let err {
++                // Keep user text intact so they can adjust and retry.
++                errorMessage = err
++            } else {
++                AppHelper.shared.dismissSheet()
++            }
++        }
++    }
++}
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.26-端点接入与界面修正.md' ../HermesPanel-1.25/HermesPanel/Views/SettingsView.swift ./HermesPanel/Views/SettingsView.swift
+--- ../HermesPanel-1.25/HermesPanel/Views/SettingsView.swift	2026-12-15 17:21:16.358679713 +0000
++++ ./HermesPanel/Views/SettingsView.swift	2026-12-15 18:15:49.929392146 +0000
+@@ -4,8 +4,9 @@
+ import UserNotifications
+ import ChunUI
+ 
+-/// Settings hub built with ChunUI CCFormSection / CCFormRow / CCSegmentedControl,
+-/// two-level navigation sub-pages, imperative BottomAlert confirmations, and UIKit share sheets.
++/// Settings hub built with ChunUI CCFormSection / CCSegmentedControl, unified 24pt icon rows (N-08),
++/// capability-gated Agents / MCP / Memory routes (N-01 / N-06), two-level sub-pages,
++/// imperative BottomAlert confirmations, and UIKit share sheets.
+ struct SettingsView: View {
+     @EnvironmentObject private var store: AppStore
+ 
+@@ -33,6 +34,9 @@
+         case server
+         case capabilities
+         case routines
++        case agents
++        case mcpServers
++        case memory
+         case servers
+         case storage
+         case notifications
+@@ -63,6 +67,15 @@
+             case .routines:
+                 RoutinesView(onBack: { route = .root })
+                     .environmentObject(store)
++            case .agents:
++                AgentsView(onBack: { route = .root })
++                    .environmentObject(store)
++            case .mcpServers:
++                MCPServersView(onBack: { route = .root })
++                    .environmentObject(store)
++            case .memory:
++                MemoryView(onBack: { route = .root })
++                    .environmentObject(store)
+             case .servers:
+                 BackendsView(onBack: { route = .root })
+                     .environmentObject(store)
+@@ -103,6 +116,9 @@
+             if args.contains("-uiDemoConnect") { route = .server }
+             if args.contains("-uiDemoCapabilities") { route = .capabilities }
+             if args.contains("-uiDemoRoutines") { route = .routines }
++            if args.contains("-uiDemoAgents") { route = .agents }
++            if args.contains("-uiDemoMCP") { route = .mcpServers }
++            if args.contains("-uiDemoMemory") { route = .memory }
+             if args.contains("-uiDemoArchive") { route = .archive }
+             if args.contains("-uiDemoServers") { route = .servers }
+             if args.contains("-uiDemoConversation") { route = .conversation }
+@@ -134,7 +150,83 @@
+         return "已开启"
+     }
+ 
+-    // MARK: - Root Hub (One-Screen Compact IA)
++    private var mcpSummaryText: String? {
++        guard store.mcpServersLoaded else { return nil }
++        let enabledCount = store.mcpServers.filter(\.enabled).count
++        return "\(enabledCount)/\(store.mcpServers.count)"
++    }
++
++    // MARK: - Unified N-08 Row Component
++
++    private func settingsRow(
++        _ title: String,
++        systemImage: String,
++        iconTint: Color = .cc.mutedForeground,
++        subtitle: String? = nil,
++        value: String? = nil,
++        valueTruncation: Text.TruncationMode = .tail,
++        chevron: Bool = true,
++        destructive: Bool = false,
++        divider: Bool = true,
++        action: (() -> Void)? = nil
++    ) -> some View {
++        let rowContent = HStack(spacing: 12) {
++            Image(systemName: systemImage)
++                .font(.system(size: 18, weight: .regular))
++                .foregroundStyle(destructive ? Color.cc.destructive : iconTint)
++                .frame(width: 24, height: 24, alignment: .center)
++
++            VStack(alignment: .leading, spacing: 2) {
++                Text(title)
++                    .ccText(font: .cc.baseBold, color: destructive ? .cc.destructive : .cc.foreground)
++                    .lineLimit(1)
++                if let subtitle, !subtitle.isEmpty {
++                    Text(subtitle)
++                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                        .lineLimit(2)
++                }
++            }
++            .layoutPriority(1)
++
++            Spacer(minLength: 8)
++
++            if let value, !value.isEmpty {
++                Text(value)
++                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                    .lineLimit(1)
++                    .truncationMode(valueTruncation)
++            }
++
++            if chevron {
++                PikaIcon(PikaIcon.Name.chevronRight, size: 16, color: .cc.mutedForeground.opacity(0.65))
++            }
++        }
++        .padding(.horizontal, 16)
++        .padding(.vertical, subtitle == nil ? 0 : 10)
++        .frame(minHeight: 52)
++        .contentShape(Rectangle())
++        .overlay(alignment: .bottom) {
++            if divider {
++                Rectangle()
++                    .fill(Color.cc.border)
++                    .frame(height: 0.5)
++                    .padding(.leading, 52)
++            }
++        }
++
++        return Group {
++            if let action {
++                Button(action: action) {
++                    rowContent
++                }
++                .buttonStyle(CCFormRowPressStyle())
++            } else {
++                rowContent
++            }
++        }
++    }
++
++    // MARK: - Root Hub (N-08 Visual Polish + N-01/N-06 Capability-Gated Rows)
+ 
+     private var rootView: some View {
+         VStack(spacing: 0) {
+@@ -143,8 +235,8 @@
+             })
+ 
+             ScrollView {
+-                VStack(alignment: .leading, spacing: 16) {
+-                    // 1. 外观（置顶）
++                VStack(alignment: .leading, spacing: 20) {
++                    // 1. 外观（置顶，与卡片同宽同圆角，无多余外框）
+                     VStack(alignment: .leading, spacing: 8) {
+                         SectionTitle("外观")
+                         CCSegmentedControl(
+@@ -160,20 +252,27 @@
+                     // 2. 服务器
+                     CCFormSection(
+                         "服务器",
+-                        footer: "客户端最低版本：\(GatewayCapabilities.minimumVersion) · 协议 \(GatewayCapabilities.requiredProtocol)"
++                        footer: "最低客户端版本：\(GatewayCapabilities.minimumVersion)\n协议要求：\(GatewayCapabilities.requiredProtocol)"
+                     ) {
+-                        CCFormRow(
++                        let versionValue = store.gatewayCapabilities.version ?? "未提供"
++                        settingsRow(
+                             "Hermes 版本",
+-                            icon: nil,
+-                            value: store.gatewayCapabilities.version ?? "未提供",
++                            systemImage: "cpu",
++                            value: versionValue,
++                            valueTruncation: .middle,
+                             chevron: false
+-                        )
++                        ) {
++                            guard let v = store.gatewayCapabilities.version, !v.isEmpty else { return }
++                            UIPasteboard.general.string = v
++                            CCToastCenter.shared.show(.success, "已复制 Hermes 版本")
++                        }
+                         .accessibilityIdentifier("settings.hermesVersion")
+ 
+-                        CCFormRow(
++                        settingsRow(
+                             "服务器",
+-                            icon: nil,
++                            systemImage: "server.rack",
+                             value: serverDetail,
++                            valueTruncation: .middle,
+                             divider: false
+                         ) {
+                             route = .servers
+@@ -183,18 +282,18 @@
+ 
+                     // 3. 对话与模型
+                     CCFormSection("对话与模型") {
+-                        CCFormRow(
++                        settingsRow(
+                             "模型管理",
+-                            icon: nil,
++                            systemImage: "sparkles",
+                             value: "\(store.models.count)"
+                         ) {
+                             route = .models
+                         }
+                         .accessibilityIdentifier("settings.models")
+ 
+-                        CCFormRow(
++                        settingsRow(
+                             "对话设置",
+-                            icon: nil,
++                            systemImage: "bubble.left.and.bubble.right",
+                             value: "保留 \(store.imageTurnBudget) 轮图片",
+                             divider: false
+                         ) {
+@@ -203,29 +302,62 @@
+                         .accessibilityIdentifier("settings.conversation")
+                     }
+ 
+-                    // 4. 功能
++                    // 4. 功能（智能体 / MCP / 记忆按 capabilities 门控显示）
+                     CCFormSection("功能") {
+-                        CCFormRow(
++                        if store.gatewayCapabilities.agentsAPI {
++                            settingsRow(
++                                "智能体",
++                                systemImage: "person.crop.circle",
++                                value: store.agentsLoaded ? "\(store.agents.count)" : nil
++                            ) {
++                                route = .agents
++                            }
++                            .accessibilityIdentifier("settings.agents")
++                        }
++
++                        if store.gatewayCapabilities.mcpAPI {
++                            settingsRow(
++                                "MCP 服务器",
++                                systemImage: "point.3.connected.trianglepath.dotted",
++                                value: mcpSummaryText
++                            ) {
++                                route = .mcpServers
++                            }
++                            .accessibilityIdentifier("settings.mcp")
++                        }
++
++                        if store.gatewayCapabilities.memoryReadAPI {
++                            settingsRow(
++                                "记忆",
++                                systemImage: "brain",
++                                value: "2 个文件"
++                            ) {
++                                route = .memory
++                            }
++                            .accessibilityIdentifier("settings.memory")
++                        }
++
++                        settingsRow(
+                             "技能与工具",
+-                            icon: nil,
++                            systemImage: "wrench.and.screwdriver",
+                             value: store.capabilitiesLoaded ? "\(store.skills.count) / \(store.toolsets.count)" : nil
+                         ) {
+                             route = .capabilities
+                         }
+                         .accessibilityIdentifier("settings.capabilities")
+ 
+-                        CCFormRow(
++                        settingsRow(
+                             "定时任务",
+-                            icon: nil,
++                            systemImage: "clock",
+                             value: store.jobsLoaded ? "\(store.jobs.count)" : nil
+                         ) {
+                             route = .routines
+                         }
+                         .accessibilityIdentifier("settings.routines")
+ 
+-                        CCFormRow(
++                        settingsRow(
+                             "已归档的对话",
+-                            icon: nil,
++                            systemImage: "archivebox",
+                             value: "\(store.archivedConversations.count)",
+                             divider: false
+                         ) {
+@@ -236,27 +368,28 @@
+ 
+                     // 5. 本机
+                     CCFormSection("本机") {
+-                        CCFormRow(
++                        settingsRow(
+                             "存储",
+-                            icon: nil,
++                            systemImage: "internaldrive",
+                             value: mediaCacheSizeText
+                         ) {
+                             route = .storage
+                         }
+                         .accessibilityIdentifier("settings.storage")
+ 
+-                        CCFormRow(
++                        settingsRow(
+                             "通知",
+-                            icon: nil,
++                            systemImage: "bell",
+                             value: notificationSummaryText
+                         ) {
+                             route = .notifications
+                         }
+                         .accessibilityIdentifier("settings.notifications")
+ 
+-                        CCFormRow(
++                        settingsRow(
+                             "诊断与更新",
+-                            icon: nil,
++                            systemImage: "stethoscope",
++                            iconTint: updates.available != nil ? .cc.primary : .cc.mutedForeground,
+                             value: updates.available != nil ? "有新版本" : nil,
+                             divider: false
+                         ) {
+@@ -270,9 +403,9 @@
+                         .frame(maxWidth: .infinity, alignment: .center)
+                         .padding(.top, 4)
+                 }
+-                .padding(.horizontal, 14)
+-                .padding(.top, 14)
+-                .padding(.bottom, 28)
++                .padding(.horizontal, 16)
++                .padding(.top, 16)
++                .padding(.bottom, 32)
+             }
+         }
+     }
+@@ -286,7 +419,7 @@
+             })
+ 
+             ScrollView {
+-                VStack(alignment: .leading, spacing: 16) {
++                VStack(alignment: .leading, spacing: 20) {
+                     CCFormSection(
+                         "图片上下文",
+                         footer: "仅控制发送给模型的最近图片轮数，本地消息中的原图不会被删除。"
+@@ -294,9 +427,9 @@
+                         imageBudgetRow
+                     }
+                 }
+-                .padding(.horizontal, 14)
+-                .padding(.top, 14)
+-                .padding(.bottom, 28)
++                .padding(.horizontal, 16)
++                .padding(.top, 16)
++                .padding(.bottom, 32)
+             }
+         }
+     }
+@@ -310,15 +443,16 @@
+             })
+ 
+             ScrollView {
+-                VStack(alignment: .leading, spacing: 16) {
++                VStack(alignment: .leading, spacing: 20) {
+                     CCFormSection(
+                         "本机缓存与草稿",
+                         footer: "清理缓存不会影响服务器会话与本地文字聊天记录。"
+                     ) {
+-                        CCFormRow(
++                        settingsRow(
+                             "清理媒体缓存",
+-                            icon: nil,
+-                            value: mediaCacheSizeText
++                            systemImage: "photo.stack",
++                            value: mediaCacheSizeText,
++                            chevron: false
+                         ) {
+                             AppHelper.shared.showBottomAlert(
+                                 title: "清理媒体缓存？",
+@@ -334,10 +468,11 @@
+                         }
+                         .accessibilityIdentifier("settings.storage.clearMedia")
+ 
+-                        CCFormRow(
++                        settingsRow(
+                             "清空未发送草稿",
+-                            icon: nil,
++                            systemImage: "doc.text",
+                             value: "\(store.drafts.count) 条",
++                            chevron: false,
+                             divider: false
+                         ) {
+                             guard !store.drafts.isEmpty else { return }
+@@ -356,9 +491,9 @@
+                         .accessibilityIdentifier("settings.storage.clearDrafts")
+                     }
+                 }
+-                .padding(.horizontal, 14)
+-                .padding(.top, 14)
+-                .padding(.bottom, 28)
++                .padding(.horizontal, 16)
++                .padding(.top, 16)
++                .padding(.bottom, 32)
+             }
+         }
+         .task {
+@@ -375,12 +510,12 @@
+             })
+ 
+             ScrollView {
+-                VStack(alignment: .leading, spacing: 16) {
++                VStack(alignment: .leading, spacing: 20) {
+                     notificationsSection
+                 }
+-                .padding(.horizontal, 14)
+-                .padding(.top, 14)
+-                .padding(.bottom, 28)
++                .padding(.horizontal, 16)
++                .padding(.top, 16)
++                .padding(.bottom, 32)
+             }
+         }
+         .task {
+@@ -397,7 +532,7 @@
+             })
+ 
+             ScrollView {
+-                VStack(alignment: .leading, spacing: 16) {
++                VStack(alignment: .leading, spacing: 20) {
+                     if let update = updates.available {
+                         VStack(alignment: .leading, spacing: 8) {
+                             Text("发现新版本 Build \(update.build)")
+@@ -415,23 +550,40 @@
+                             }
+                         }
+                         .padding(14)
+-                        .background(Color.cc.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+-                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
++                        .background(Color.cc.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
++                        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
+                         .accessibilityIdentifier("settings.update.available")
+                     }
+ 
+                     CCFormSection("诊断日志") {
+-                        CCFormRow("导出诊断信息", icon: nil, subtitle: "最近 500 条脱敏事件") {
++                        settingsRow(
++                            "导出诊断信息",
++                            systemImage: "square.and.arrow.up",
++                            subtitle: "最近 500 条脱敏事件",
++                            chevron: false
++                        ) {
+                             ChunUIBridge.presentShareSheet(items: [Diagnostics.shared.export()])
+                         }
+                         .accessibilityIdentifier("settings.diagnostics.export")
+ 
+-                        CCFormRow("分享异常退出诊断", icon: nil, subtitle: "MetricKit 本机记录") {
++                        settingsRow(
++                            "分享异常退出诊断",
++                            systemImage: "exclamationmark.bubble",
++                            subtitle: "MetricKit 本机记录",
++                            chevron: false
++                        ) {
+                             ChunUIBridge.presentShareSheet(items: [CrashDiagnostics.export()])
+                         }
+                         .accessibilityIdentifier("settings.crash.export")
+ 
+-                        CCFormRow("清空诊断日志", icon: nil, subtitle: "仅清除本机日志", divider: false) {
++                        settingsRow(
++                            "清空诊断日志",
++                            systemImage: "trash",
++                            subtitle: "仅清除本机日志",
++                            chevron: false,
++                            destructive: true,
++                            divider: false
++                        ) {
+                             AppHelper.shared.showBottomAlert(
+                                 title: "清空本机诊断日志？",
+                                 message: "仅删除本机诊断记录，不影响对话与设置。",
+@@ -447,7 +599,12 @@
+                     }
+ 
+                     CCFormSection("数据备份") {
+-                        CCFormRow("导出完整备份", icon: nil, subtitle: "会话、设置和服务器信息，不含密钥") {
++                        settingsRow(
++                            "导出完整备份",
++                            systemImage: "externaldrive.badge.plus",
++                            subtitle: "会话、设置和服务器信息，不含密钥",
++                            chevron: false
++                        ) {
+                             do {
+                                 let data = try store.exportBackupData()
+                                 let url = FileManager.default.temporaryDirectory.appendingPathComponent("HermesPanel-Backup.json")
+@@ -459,7 +616,13 @@
+                         }
+                         .accessibilityIdentifier("settings.backup.export")
+ 
+-                        CCFormRow("导入备份", icon: nil, subtitle: "导入前自动备份现有数据", divider: false) {
++                        settingsRow(
++                            "导入备份",
++                            systemImage: "tray.and.arrow.down",
++                            subtitle: "导入前自动备份现有数据",
++                            chevron: false,
++                            divider: false
++                        ) {
+                             showBackupPicker = true
+                         }
+                         .accessibilityIdentifier("settings.backup.import")
+@@ -470,9 +633,9 @@
+                         .frame(maxWidth: .infinity, alignment: .center)
+                         .padding(.top, 4)
+                 }
+-                .padding(.horizontal, 14)
+-                .padding(.top, 14)
+-                .padding(.bottom, 28)
++                .padding(.horizontal, 16)
++                .padding(.top, 16)
++                .padding(.bottom, 32)
+             }
+         }
+     }
+@@ -485,7 +648,12 @@
+             footer: "免打扰时段内通知保持静音；同一对话 10 分钟内完成多次回复会自动合并提示。"
+         ) {
+             if notificationAuthStatus == .denied {
+-                CCFormRow("系统通知权限已关闭", icon: nil, value: "去设置") {
++                settingsRow(
++                    "系统通知权限已关闭",
++                    systemImage: "bell.slash",
++                    iconTint: .cc.warning,
++                    value: "去设置"
++                ) {
+                     if let url = URL(string: UIApplication.openSettingsURLString) {
+                         UIApplication.shared.open(url)
+                     }
+@@ -493,9 +661,13 @@
+                 .accessibilityIdentifier("settings.notifications.denied")
+             }
+ 
+-            HStack {
++            HStack(spacing: 12) {
++                Image(systemName: "checkmark.circle")
++                    .font(.system(size: 18))
++                    .foregroundStyle(Color.cc.mutedForeground)
++                    .frame(width: 24, height: 24)
+                 Text("后台任务完成通知")
+-                    .ccText(font: .cc.base, color: .cc.foreground)
++                    .ccText(font: .cc.baseBold, color: .cc.foreground)
+                 Spacer()
+                 Toggle("", isOn: $notificationsEnabled)
+                     .labelsHidden()
+@@ -504,13 +676,17 @@
+             .padding(.horizontal, 16)
+             .frame(minHeight: 52)
+             .overlay(alignment: .bottom) {
+-                Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
++                Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 52)
+             }
+             .accessibilityIdentifier("settings.notifications.completion")
+ 
+-            HStack {
++            HStack(spacing: 12) {
++                Image(systemName: "exclamationmark.triangle")
++                    .font(.system(size: 18))
++                    .foregroundStyle(Color.cc.mutedForeground)
++                    .frame(width: 24, height: 24)
+                 Text("定时任务失败通知")
+-                    .ccText(font: .cc.base, color: .cc.foreground)
++                    .ccText(font: .cc.baseBold, color: .cc.foreground)
+                 Spacer()
+                 Toggle("", isOn: $jobFailureNotifications)
+                     .labelsHidden()
+@@ -519,14 +695,18 @@
+             .padding(.horizontal, 16)
+             .frame(minHeight: 52)
+             .overlay(alignment: .bottom) {
+-                Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
++                Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 52)
+             }
+             .accessibilityIdentifier("settings.notifications.jobFailure")
+ 
+             VStack(spacing: 10) {
+-                HStack {
++                HStack(spacing: 12) {
++                    Image(systemName: "moon")
++                        .font(.system(size: 18))
++                        .foregroundStyle(Color.cc.mutedForeground)
++                        .frame(width: 24, height: 24)
+                     Text("免打扰时段")
+-                        .ccText(font: .cc.base, color: .cc.foreground)
++                        .ccText(font: .cc.baseBold, color: .cc.foreground)
+                     Spacer()
+                     Toggle("", isOn: $quietEnabled)
+                         .labelsHidden()
+@@ -535,7 +715,7 @@
+                 .accessibilityIdentifier("settings.notifications.quiet")
+ 
+                 if quietEnabled {
+-                    Rectangle().fill(Color.cc.border).frame(height: 0.5)
++                    Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 36)
+                     HStack {
+                         Text("开始时间")
+                             .ccText(font: .cc.base, color: .cc.foreground)
+@@ -543,6 +723,7 @@
+                         DatePicker("", selection: timeBinding(for: $quietStart), displayedComponents: .hourAndMinute)
+                             .labelsHidden()
+                     }
++                    .padding(.leading, 36)
+                     HStack {
+                         Text("结束时间")
+                             .ccText(font: .cc.base, color: .cc.foreground)
+@@ -550,6 +731,7 @@
+                         DatePicker("", selection: timeBinding(for: $quietEnd), displayedComponents: .hourAndMinute)
+                             .labelsHidden()
+                     }
++                    .padding(.leading, 36)
+                 }
+             }
+             .padding(.horizontal, 16)
+@@ -574,19 +756,32 @@
+         )
+     }
+ 
+-    /// Shows the active server's name, or the bare address before names exist.
++    /// Shows the active server's name, or the bare host name when falling back to URL (N-08).
+     private var serverDetail: String {
+         if let active = store.activeBackend {
+-            return active.name.isEmpty ? active.url : active.name
++            let name = active.name.trimmingCharacters(in: .whitespacesAndNewlines)
++            if !name.isEmpty { return name }
++            return Self.hostOnly(active.url)
++        }
++        return store.serverURL.isEmpty ? "未连接" : Self.hostOnly(store.serverURL)
++    }
++
++    private static func hostOnly(_ raw: String) -> String {
++        if let host = URL(string: raw)?.host, !host.isEmpty {
++            return host
+         }
+-        return store.serverURL.isEmpty ? "未连接" : store.serverURL
++        return raw
+     }
+ 
+     private var imageBudgetRow: some View {
+-        HStack(spacing: 10) {
++        HStack(spacing: 12) {
++            Image(systemName: "photo.on.rectangle.angled")
++                .font(.system(size: 18))
++                .foregroundStyle(Color.cc.mutedForeground)
++                .frame(width: 24, height: 24)
+             VStack(alignment: .leading, spacing: 3) {
+                 Text("历史图片保留轮数")
+-                    .ccText(font: .cc.base, color: .cc.foreground)
++                    .ccText(font: .cc.baseBold, color: .cc.foreground)
+                 Text("更早的图片发送时以文字占位替代，原图仍保留在本地")
+                     .ccText(font: .cc.sm, color: .cc.mutedForeground)
+             }
+@@ -599,7 +794,7 @@
+                 in: 1...12
+             ) {
+                 Text("\(store.imageTurnBudget) 轮")
+-                    .ccText(font: .cc.base, color: .cc.mutedForeground)
++                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
+             }
+             .fixedSize()
+             .accessibilityIdentifier("settings.imageBudget")
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.26-端点接入与界面修正.md' ../HermesPanel-1.25/HermesPanelTests/PanelTestsV126.swift ./HermesPanelTests/PanelTestsV126.swift
+--- ../HermesPanel-1.25/HermesPanelTests/PanelTestsV126.swift	1970-01-01 00:00:00.000000000 +0000
++++ ./HermesPanelTests/PanelTestsV126.swift	2026-12-15 18:16:22.343392144 +0000
+@@ -0,0 +1,190 @@
++import XCTest
++@testable import HermesPanel
++
++final class PanelTestsV126: XCTestCase {
++
++    // MARK: - N-01: Capabilities parsing (legacy vs new)
++
++    func testCapabilitiesParseLegacyPayloadDegradesSafely() {
++        let json = """
++        {
++          "version": "1.22.0",
++          "features": {
++            "run_submission": true,
++            "run_events_sse": true,
++            "jobs_runs": true
++          }
++        }
++        """.data(using: .utf8)!
++
++        let parsed = GatewayCapabilities.parse(from: json)
++        XCTAssertNotNil(parsed)
++        let caps = parsed!.capabilities
++        XCTAssertTrue(parsed!.supportsRuns)
++        XCTAssertFalse(caps.agentsAPI)
++        XCTAssertFalse(caps.mcpAPI)
++        XCTAssertFalse(caps.memoryReadAPI)
++        XCTAssertFalse(caps.memoryWriteAPI)
++        XCTAssertEqual(caps.endpointPath(for: "agents", default: "/v1/agents"), "/v1/agents")
++        XCTAssertEqual(caps.endpointPath(for: "mcp_servers", default: "/v1/mcp/servers"), "/v1/mcp/servers")
++        XCTAssertEqual(caps.endpointPath(for: "memory", default: "/v1/memory"), "/v1/memory")
++    }
++
++    func testCapabilitiesParseNewPayloadWithEndpoints() {
++        let json = """
++        {
++          "version": "1.0.0",
++          "features": {
++            "run_submission": true,
++            "run_events_sse": true,
++            "jobs_runs": true,
++            "skills_write": true,
++            "toolsets_write": true,
++            "runs_multimodal": true,
++            "agents_api": true,
++            "mcp_api": true,
++            "memory_read_api": true,
++            "memory_write_api": true
++          },
++          "endpoints": {
++            "agents": { "method": "GET", "path": "/v1/custom/agents" },
++            "mcp_servers": { "method": "GET", "path": "/v1/custom/mcp" },
++            "memory": { "method": "GET", "path": "/v1/custom/memory" },
++            "memory_write": { "method": "POST", "path": "/v1/custom/memory/write" }
++          }
++        }
++        """.data(using: .utf8)!
++
++        let parsed = GatewayCapabilities.parse(from: json)
++        XCTAssertNotNil(parsed)
++        let caps = parsed!.capabilities
++        XCTAssertTrue(caps.agentsAPI)
++        XCTAssertTrue(caps.mcpAPI)
++        XCTAssertTrue(caps.memoryReadAPI)
++        XCTAssertTrue(caps.memoryWriteAPI)
++        XCTAssertEqual(caps.endpointPath(for: "agents", default: "/v1/agents"), "/v1/custom/agents")
++        XCTAssertEqual(caps.endpointPath(for: "mcp_servers", default: "/v1/mcp/servers"), "/v1/custom/mcp")
++        XCTAssertEqual(caps.endpointPath(for: "memory", default: "/v1/memory"), "/v1/custom/memory")
++        XCTAssertEqual(caps.endpointPath(for: "memory_write", default: "/v1/memory"), "/v1/custom/memory/write")
++    }
++
++    // MARK: - N-02 & N-03: Agents & MCP decoding
++
++    func testAgentAndMCPDecoding() throws {
++        let agentJSON = """
++        {
++          "name": "default",
++          "display_name": "",
++          "description": "Main assistant",
++          "is_default": true,
++          "model": null,
++          "provider": "deepseek",
++          "alias": "main",
++          "skill_count": 5,
++          "gateway_running": true,
++          "has_env": true
++        }
++        """.data(using: .utf8)!
++        let agent = try JSONDecoder().decode(AgentInfo.self, from: agentJSON)
++        XCTAssertEqual(agent.title, "default")
++        XCTAssertTrue(agent.isDefault)
++        XCTAssertTrue(agent.hasEnv)
++        XCTAssertEqual(agent.metaSummary, "未指定模型 · deepseek · 5 个技能")
++
++        let mcpJSON = """
++        {
++          "name": "github",
++          "enabled": true,
++          "enabled_override": true,
++          "transport": "http",
++          "url": "https://mcp.example.com/sse",
++          "command": null,
++          "has_env": false,
++          "has_headers": true,
++          "tools_include": ["a", "b"],
++          "tools_exclude": ["c"]
++        }
++        """.data(using: .utf8)!
++        let server = try JSONDecoder().decode(MCPServerInfo.self, from: mcpJSON)
++        XCTAssertEqual(server.connectionSummary.text, "https://mcp.example.com/sse")
++        XCTAssertTrue(server.connectionSummary.isURL)
++        XCTAssertEqual(server.toolsFilterSummary, "包含 2 / 排除 1 个工具")
++    }
++
++    // MARK: - N-04 & N-05: Memory § parsing, Beijing time, write body & response decoding
++
++    func testMemoryEntryParserSplitAndJoinAndBeijingTime() {
++        let raw = "\n  第一条事实\n多行说明  \n§\n\n第二条事实\n§\n   \n"
++        let entries = MemoryEntryParser.split(raw)
++        XCTAssertEqual(entries, ["第一条事实\n多行说明", "第二条事实"])
++
++        let rejoined = MemoryEntryParser.join(entries)
++        XCTAssertEqual(rejoined, "第一条事实\n多行说明\n§\n第二条事实")
++        XCTAssertFalse(rejoined.hasPrefix("\n"))
++        XCTAssertFalse(rejoined.hasSuffix("\n"))
++
++        // 2026-01-01 00:00:00 UTC == 2026-01-01 08:00 Beijing Time
++        XCTAssertEqual(MemoryEntryParser.formatBeijingTime(1767225600), "2026-01-01 08:00")
++    }
++
++    func testMemoryWriteRequestShapes() throws {
++        let patchData = try HermesClient.encodeMemoryWriteBody(
++            target: .memory,
++            action: .patch,
++            content: "新条目内容",
++            oldText: "旧条目完整原文"
++        )
++        let patchObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: patchData) as? [String: Any])
++        XCTAssertEqual(patchObj["target"] as? String, "memory")
++        XCTAssertEqual(patchObj["action"] as? String, "patch")
++        XCTAssertEqual(patchObj["content"] as? String, "新条目内容")
++        XCTAssertEqual(patchObj["old_text"] as? String, "旧条目完整原文")
++
++        let removeData = try HermesClient.encodeMemoryWriteBody(
++            target: .user,
++            action: .remove,
++            content: nil,
++            oldText: "待删除条目"
++        )
++        let removeObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: removeData) as? [String: Any])
++        XCTAssertEqual(removeObj["target"] as? String, "user")
++        XCTAssertEqual(removeObj["action"] as? String, "remove")
++        XCTAssertEqual(removeObj["old_text"] as? String, "待删除条目")
++        XCTAssertNil(removeObj["content"])
++    }
++
++    func testMemoryWriteResponseDecodingAllStatuses() {
++        // 200 success
++        let okData = #"{"ok":true,"result":{"success":true}}"#.data(using: .utf8)!
++        if case let .success(outcome) = HermesClient.decodeMemoryWriteResponse(status: 200, data: okData) {
++            XCTAssertTrue(outcome.ok)
++        } else {
++            XCTFail("Expected 200 success")
++        }
++
++        // 400 business error
++        let bizData = #"{"ok":false,"result":{"success":false,"error":"Memory entry exceeds 2200 char limit"}}"#.data(using: .utf8)!
++        if case let .failure(.server(status, message)) = HermesClient.decodeMemoryWriteResponse(status: 400, data: bizData) {
++            XCTAssertEqual(status, 400)
++            XCTAssertEqual(message, "Memory entry exceeds 2200 char limit")
++        } else {
++            XCTFail("Expected 400 business failure")
++        }
++
++        // 400 standard envelope error
++        let paramData = #"{"error":{"message":"invalid target","type":"invalid_request_error"}}"#.data(using: .utf8)!
++        if case let .failure(.server(status, message)) = HermesClient.decodeMemoryWriteResponse(status: 400, data: paramData) {
++            XCTAssertEqual(status, 400)
++            XCTAssertEqual(message, "invalid target")
++        } else {
++            XCTFail("Expected 400 standard envelope failure")
++        }
++
++        // 401 unauthorized
++        if case let .failure(.server(status, _)) = HermesClient.decodeMemoryWriteResponse(status: 401, data: Data()) {
++            XCTAssertEqual(status, 401)
++        } else {
++            XCTFail("Expected 401 unauthorized failure")
++        }
++    }
++}
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.26-端点接入与界面修正.md' ../HermesPanel-1.25/HermesPanelUITests/ModelSwitchUITests.swift ./HermesPanelUITests/ModelSwitchUITests.swift
+--- ../HermesPanel-1.25/HermesPanelUITests/ModelSwitchUITests.swift	2026-12-15 17:23:08.840679813 +0000
++++ ./HermesPanelUITests/ModelSwitchUITests.swift	2026-12-15 18:16:24.602392144 +0000
+@@ -144,4 +144,38 @@
+         XCTAssertTrue(app.buttons["routine.filter.all"].waitForExistence(timeout: 15))
+         XCTAssertTrue(app.buttons["jobruns.open.a1b2c3d4e5f6"].exists)
+     }
++
++    func testSettingsOpensAgentsMCPAndMemory() {
++        let app = XCUIApplication()
++        app.launchArguments = ["-uiDemo", "1", "-uiDemoSettings"]
++        app.launch()
++
++        // Agents (N-02)
++        let agentsRow = app.buttons["settings.agents"]
++        XCTAssertTrue(agentsRow.waitForExistence(timeout: 15), "agents row missing")
++        agentsRow.tap()
++        XCTAssertTrue(app.scrollViews["agents.list"].waitForExistence(timeout: 5)
++                      || app.otherElements["agents.list"].exists,
++                      "agents list missing")
++        app.buttons["返回"].tap()
++
++        // MCP Servers (N-03)
++        let mcpRow = app.buttons["settings.mcp"]
++        XCTAssertTrue(mcpRow.waitForExistence(timeout: 5), "mcp row missing")
++        mcpRow.tap()
++        XCTAssertTrue(app.scrollViews["mcp.list"].waitForExistence(timeout: 5)
++                      || app.otherElements["mcp.list"].exists,
++                      "mcp list missing")
++        app.buttons["返回"].tap()
++
++        // Memory (N-04 / N-05)
++        let memoryRow = app.buttons["settings.memory"]
++        XCTAssertTrue(memoryRow.waitForExistence(timeout: 5), "memory row missing")
++        memoryRow.tap()
++        XCTAssertTrue(app.buttons["memory.tab.memory"].waitForExistence(timeout: 5), "memory tab missing")
++        XCTAssertTrue(app.buttons["memory.tab.user"].exists, "user profile tab missing")
++        XCTAssertTrue(app.buttons["memory.add"].exists, "memory add button missing")
++        app.buttons["memory.tab.user"].tap()
++        app.buttons["返回"].tap()
++    }
+ }
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.26-端点接入与界面修正.md' ../HermesPanel-1.25/README.md ./README.md
+--- ../HermesPanel-1.25/README.md	2026-12-15 17:23:27.326679835 +0000
++++ ./README.md	2026-12-15 18:16:46.572392154 +0000
+@@ -70,3 +70,9 @@
+ - 抽屉顶栏精简为整行“管理对话”入口，设置入口移至抽屉左下角固定，重做左上角抽屉按钮。
+ - 输入区重构为全宽多行输入 + 紧凑模型胶囊；设置页二级化，“外观”置顶，“网关版本”改名“Hermes 版本”。
+ - 补齐现有 `/v1` 能力：可折叠“思考过程”、实时子代理任务监控与可展开工具参数/长输出详情。详见 `docs/实施状态-1.25.md`。
++
++## 1.26 端点接入与界面修正（Build 41）
++
++- 能力探测扩展 `agents_api`、`mcp_api`、`memory_read_api`、`memory_write_api` 及 `endpoints` 路径映射，旧网关安全降级隐藏入口。
++- 接入 `GET /v1/agents`（`AgentsView.swift`，只读）、`GET /v1/mcp/servers`（`MCPServersView.swift`，只读）与 `GET/POST /v1/memory`（`MemoryView.swift`，支持 `§` 拆分展示与 `add`/`patch`/`remove` 写入）。
++- 更换可爱橘猫三套 App 图标（`scripts/gen-appicon.py`），完成设置页 24pt 图标与层级整改，统一抽屉「管理对话 / 新建对话」样式并将搜索框下移。详见 `docs/实施状态-1.26.md`。
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.26-端点接入与界面修正.md' "../HermesPanel-1.25/docs/\345\256\236\346\226\275\347\212\266\346\200\201-1.26.md" "./docs/\345\256\236\346\226\275\347\212\266\346\200\201-1.26.md"
+--- "../HermesPanel-1.25/docs/\345\256\236\346\226\275\347\212\266\346\200\201-1.26.md"	1970-01-01 00:00:00.000000000 +0000
++++ "./docs/\345\256\236\346\226\275\347\212\266\346\200\201-1.26.md"	2026-12-15 18:16:24.876392144 +0000
+@@ -0,0 +1,31 @@
++# Hermes Panel 1.26 实施状态（Build 41）
++
++- 基线：`HermesPanel-1.25`（ChunUI，iOS 18.6+，`1.25 / 40`）
++- 版本：`1.26` / `Build 41`
++- 更新日期：2026-12-16
++
++## 一、端点接入（N-01 ～ N-06，已完成）
++
++| 编号 | 需求项 | 状态 | 实现说明 |
++| --- | --- | --- | --- |
++| N-01 | 能力探测扩展与端点门控 | 已完成 | `Capabilities.swift` 扩展 `agentsAPI`、`mcpAPI`、`memoryReadAPI`、`memoryWriteAPI` 与 `endpoints` 路径映射（缺省 `false` 与默认路径回退，旧网关不报错）；`SettingsView`「功能」分区按开关显隐三项入口。 |
++| N-02 | 智能体列表（只读） | 已完成 | 新增 `AgentInfo`、`HermesClient.fetchAgents`、`AppStore.refreshAgents` 与 `Views/AgentsView.swift`；展示名称/别名/默认徽标/运行状态/独立环境锁图标/元信息行，支持下拉刷新与错误重试，严格只读且不展示任何密钥。 |
++| N-03 | MCP 服务器列表（只读） | 已完成 | 新增 `MCPServerInfo`、`HermesClient.fetchMCPServers`、`AppStore.refreshMCPServers` 与 `Views/MCPServersView.swift`；展示名称/启用状态/手动覆盖/传输方式/URL 或命令单行截断/含环境变量与含请求头徽标/工具过滤摘要，严格只读且不展示敏感值。 |
++| N-04 | 记忆读取 | 已完成 | 新增 `MemoryTarget`、`MemoryFile`、`MemoryEntryParser`、`HermesClient.fetchMemory` 与 `Views/MemoryView.swift`；支持「记忆（MEMORY.md）」与「用户画像（USER.md）」双标签、`§` 独立行拆分卡片、北京时间更新时间与 `exists: false` 空态。 |
++| N-05 | 记忆写入（新增/编辑/删除） | 已完成 | 新增 `HermesClient.writeMemory`（仅支持 `add` / `patch` / `remove`，不使用废弃 `replace`）与 `MemoryEditorSheet`；编辑/删除以整条条目作为 `old_text`，未改动不发请求，提交中禁重复点击，失败保留用户输入并展示服务端错误原文，成功后重新 `GET /v1/memory` 刷新；无 `memory_write_api` 时自动只读。 |
++| N-06 | 设置入口与文档 | 已完成 | `SettingsView` 接入三个入口与摘要值，更新 `README.md`、`开发接手说明.md`、`CHANGELOG.md` 并补充 `PanelTestsV126.swift` 与 `ModelSwitchUITests.swift`。 |
++
++## 二、图标与界面修正（N-07 ～ N-09，已完成）
++
++| 编号 | 需求项 | 状态 | 实现说明 |
++| --- | --- | --- | --- |
++| N-07 | App 图标改为可爱橘猫 | 已完成 | 新增 `scripts/gen-appicon.py`（Pillow 2x 超采样），生成圆脸橘猫抱聊天小气泡的默认（奶油暖白底）、深色（深炭蓝底）、Tinted（单色高对比）三套 1024×1024 不透明 RGB 无文字图标，直接替换 `AppIcon.appiconset/` 三文件并保持 `Contents.json` 不变。 |
++| N-08 | 设置页视觉整改 | 已完成 | 保留全部现有分区顺序与路由；所有行增加固定 24pt 宽的 18pt 线性图标、统一 ≥ 52pt 行高、`.cc.baseBold` 标题与 `.cc.sm` 右侧值（服务器地址仅显示主机名）、文本对齐的内缩分割线；卡片间距 20pt；服务器区脚注分两行，「Hermes 版本」支持中间省略与点击复制。 |
++| N-09 | 抽屉按钮统一与搜索框下移 | 已完成 | `ConversationDrawer` 顶部调整为「管理对话 → 新建对话 → 搜索框 → 分割线 → 列表」，两按钮统一 `Color.cc.foreground`、`.cc.baseBold`、42pt 高度与 12pt 圆角卡片样式。 |
++
++## 三、待验证项（需 macOS / CI / 真机）
++
++- Linux 沙盒无 `swiftc` 与 `xcodebuild`，需在 GitHub Actions（`workflow_dispatch`）与 iOS 18.6+ 真机上验证：
++  - `xcodegen generate`、编译、`PanelTestsV126` 单元测试与 `ModelSwitchUITests` UI 测试全部通过；
++  - 橘猫三套桌面图标（浅色 / 深色 / 着色）及 60×60 清晰度；
++  - 对接真实 VPS 网关验证 `/v1/agents`、`/v1/mcp/servers`、`GET/POST /v1/memory` 读写闭环与超字数错误提示。
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.26-端点接入与界面修正.md' ../HermesPanel-1.25/project.yml ./project.yml
+--- ../HermesPanel-1.25/project.yml	2026-12-15 17:23:27.326679835 +0000
++++ ./project.yml	2026-12-15 18:16:46.571392154 +0000
+@@ -11,8 +11,8 @@
+ settings:
+   base:
+     SWIFT_VERSION: "5.9"
+-    MARKETING_VERSION: "1.25"
+-    CURRENT_PROJECT_VERSION: "40"
++    MARKETING_VERSION: "1.26"
++    CURRENT_PROJECT_VERSION: "41"
+     TARGETED_DEVICE_FAMILY: "1"
+     SUPPORTS_MACCATALYST: NO
+ targets:
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.26-端点接入与界面修正.md' ../HermesPanel-1.25/scripts/gen-appicon.py ./scripts/gen-appicon.py
+--- ../HermesPanel-1.25/scripts/gen-appicon.py	1970-01-01 00:00:00.000000000 +0000
++++ ./scripts/gen-appicon.py	2026-12-15 18:14:02.459392131 +0000
+@@ -0,0 +1,292 @@
++#!/usr/bin/env python3
++"""Generate Hermes Panel 1.26 cute orange cat App Icons (Default, Dark, Tinted).
++
++Outputs opaque, unrounded, text-free 1024x1024 RGB PNGs into
++HermesPanel/Assets.xcassets/AppIcon.appiconset/ while preserving existing
++Contents.json filenames (`icon-1024.png`, `icon-1024-dark.png`, `icon-1024-tinted.png`).
++"""
++
++from __future__ import annotations
++
++import math
++from pathlib import Path
++from PIL import Image, ImageDraw, ImageFilter
++
++ROOT = Path(__file__).resolve().parent.parent
++APPICON_DIR = ROOT / "HermesPanel" / "Assets.xcassets" / "AppIcon.appiconset"
++SIZE = 1024
++SCALE = 2  # Supersample at 2048x2048 and downsample with LANCZOS for silky edges
++W = SIZE * SCALE
++
++
++def lerp(a: float, b: float, t: float) -> float:
++    return a + (b - a) * t
++
++
++def lerp_rgb(c1: tuple[int, int, int], c2: tuple[int, int, int], t: float) -> tuple[int, int, int]:
++    t = max(0.0, min(1.0, t))
++    return (
++        int(round(lerp(c1[0], c2[0], t))),
++        int(round(lerp(c1[1], c2[1], t))),
++        int(round(lerp(c1[2], c2[2], t))),
++    )
++
++
++def make_bg(
++    top: tuple[int, int, int],
++    bottom: tuple[int, int, int],
++    glow_center: tuple[float, float],
++    glow_color: tuple[int, int, int],
++    glow_strength: float,
++) -> Image.Image:
++    gsize = 512
++    img = Image.new("RGB", (gsize, gsize))
++    px = img.load()
++    for y in range(gsize):
++        ny = y / (gsize - 1)
++        for x in range(gsize):
++            nx = x / (gsize - 1)
++            t = 0.25 * nx + 0.75 * ny
++            r, g, b = lerp_rgb(top, bottom, t)
++            dx = nx - glow_center[0]
++            dy = ny - glow_center[1]
++            dist = math.hypot(dx, dy)
++            falloff = max(0.0, 1.0 - dist / 0.68) ** 2
++            w = falloff * glow_strength
++            px[x, y] = (
++                int(round(lerp(r, glow_color[0], w))),
++                int(round(lerp(g, glow_color[1], w))),
++                int(round(lerp(b, glow_color[2], w))),
++            )
++    return img.resize((W, W), Image.Resampling.BICUBIC)
++
++
++def draw_thick_curve(
++    draw: ImageDraw.ImageDraw,
++    points: list[tuple[float, float]],
++    radius: float,
++    fill: tuple[int, int, int, int],
++) -> None:
++    """Draw a smooth round-capped curve by stamping anti-aliased circles along segments."""
++    for i in range(len(points) - 1):
++        x0, y0 = points[i]
++        x1, y1 = points[i + 1]
++        dist = math.hypot(x1 - x0, y1 - y0)
++        steps = max(1, int(dist / max(1.0, radius * 0.35)))
++        for s in range(steps + 1):
++            t = s / steps
++            x = lerp(x0, x1, t)
++            y = lerp(y0, y1, t)
++            draw.ellipse([x - radius, y - radius, x + radius, y + radius], fill=fill)
++
++
++def draw_cat_icon(variant: str) -> Image.Image:
++    if variant == "default":
++        bg = make_bg(
++            top=(255, 249, 238),
++            bottom=(252, 232, 206),
++            glow_center=(0.50, 0.42),
++            glow_color=(255, 255, 252),
++            glow_strength=0.45,
++        )
++        fur_main = (246, 158, 72, 255)
++        fur_shade = (228, 128, 48, 255)
++        fur_stripe = (206, 104, 34, 255)
++        ear_inner = (252, 184, 174, 255)
++        muzzle_fill = (255, 244, 228, 255)
++        eye_dark = (42, 30, 26, 255)
++        eye_shine = (255, 255, 255, 255)
++        nose_fill = (238, 120, 118, 255)
++        mouth_color = (96, 56, 40, 255)
++        cheek_fill = (255, 146, 136, 120)
++        bubble_fill = (52, 152, 242, 255)
++        bubble_dot = (255, 255, 255, 255)
++        paw_fill = (255, 242, 224, 255)
++        shadow_fill = (182, 114, 62, 68)
++    elif variant == "dark":
++        bg = make_bg(
++            top=(30, 34, 46),
++            bottom=(16, 19, 28),
++            glow_center=(0.50, 0.48),
++            glow_color=(56, 62, 86),
++            glow_strength=0.35,
++        )
++        fur_main = (244, 152, 68, 255)
++        fur_shade = (218, 118, 42, 255)
++        fur_stripe = (186, 88, 26, 255)
++        ear_inner = (244, 166, 158, 255)
++        muzzle_fill = (252, 236, 214, 255)
++        eye_dark = (26, 20, 22, 255)
++        eye_shine = (255, 255, 255, 255)
++        nose_fill = (236, 116, 116, 255)
++        mouth_color = (82, 46, 34, 255)
++        cheek_fill = (255, 138, 130, 115)
++        bubble_fill = (68, 170, 252, 255)
++        bubble_dot = (255, 255, 255, 255)
++        paw_fill = (252, 234, 210, 255)
++        shadow_fill = (6, 8, 14, 135)
++    else:  # tinted (crisp high-contrast monochrome for iOS 18 system tinting)
++        bg = make_bg(
++            top=(36, 36, 40),
++            bottom=(18, 18, 22),
++            glow_center=(0.50, 0.46),
++            glow_color=(72, 72, 78),
++            glow_strength=0.30,
++        )
++        fur_main = (232, 232, 236, 255)
++        fur_shade = (202, 202, 208, 255)
++        fur_stripe = (164, 164, 172, 255)
++        ear_inner = (182, 182, 190, 255)
++        muzzle_fill = (248, 248, 252, 255)
++        eye_dark = (24, 24, 28, 255)
++        eye_shine = (255, 255, 255, 255)
++        nose_fill = (128, 128, 136, 255)
++        mouth_color = (56, 56, 62, 255)
++        cheek_fill = (180, 180, 186, 95)
++        bubble_fill = (244, 244, 248, 255)
++        bubble_dot = (42, 42, 48, 255)
++        paw_fill = (246, 246, 250, 255)
++        shadow_fill = (0, 0, 0, 120)
++
++    canvas = bg.convert("RGBA")
++
++    # Soft ground shadow under cat
++    shadow = Image.new("RGBA", (W, W), (0, 0, 0, 0))
++    sd = ImageDraw.Draw(shadow)
++    sd.ellipse([W * 0.21, W * 0.27, W * 0.79, W * 0.85], fill=shadow_fill)
++    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=W * 0.032))
++    canvas.alpha_composite(shadow)
++
++    fg = Image.new("RGBA", (W, W), (0, 0, 0, 0))
++    d = ImageDraw.Draw(fg)
++
++    # --- 1. Smooth rounded kitten ears ---
++    def draw_rounded_triangle(draw_obj, pts, radius, fill):
++        draw_obj.polygon(pts, fill=fill)
++        for px, py in pts:
++            draw_obj.ellipse([px - radius, py - radius, px + radius, py + radius], fill=fill)
++        draw_thick_curve(draw_obj, [pts[0], pts[1], pts[2], pts[0]], radius, fill)
++
++    ear_r = W * 0.026
++    draw_rounded_triangle(d, [(W * 0.22, W * 0.43), (W * 0.25, W * 0.195), (W * 0.43, W * 0.29)], ear_r, fur_main)
++    draw_rounded_triangle(d, [(W * 0.78, W * 0.43), (W * 0.75, W * 0.195), (W * 0.57, W * 0.29)], ear_r, fur_main)
++
++    inner_r = W * 0.014
++    draw_rounded_triangle(d, [(W * 0.258, W * 0.39), (W * 0.274, W * 0.242), (W * 0.388, W * 0.305)], inner_r, ear_inner)
++    draw_rounded_triangle(d, [(W * 0.742, W * 0.39), (W * 0.726, W * 0.242), (W * 0.612, W * 0.305)], inner_r, ear_inner)
++
++    # --- 2. Round chubby cat head (~68% of canvas, plenty of corner margin) ---
++    head_box = [W * 0.18, W * 0.25, W * 0.82, W * 0.79]
++    d.ellipse(head_box, fill=fur_main)
++
++    # Lower cheek shading clipped to head
++    head_mask = Image.new("L", (W, W), 0)
++    ImageDraw.Draw(head_mask).ellipse(head_box, fill=255)
++    shade_layer = Image.new("RGBA", (W, W), (0, 0, 0, 0))
++    ImageDraw.Draw(shade_layer).ellipse([W * 0.16, W * 0.57, W * 0.84, W * 0.84], fill=fur_shade)
++    shade_layer.putalpha(Image.composite(shade_layer.getchannel("A"), Image.new("L", (W, W), 0), head_mask))
++    fg.alpha_composite(shade_layer)
++
++    # Tabby forehead stripes (3 soft rounded stripes, clipped to head)
++    stripes_layer = Image.new("RGBA", (W, W), (0, 0, 0, 0))
++    std = ImageDraw.Draw(stripes_layer)
++    # Center stripe
++    std.rounded_rectangle([W * 0.478, W * 0.24, W * 0.522, W * 0.365], radius=W * 0.022, fill=fur_stripe)
++    # Left forehead stripe
++    std.rounded_rectangle([W * 0.405, W * 0.255, W * 0.445, W * 0.35], radius=W * 0.020, fill=fur_stripe)
++    # Right forehead stripe
++    std.rounded_rectangle([W * 0.555, W * 0.255, W * 0.595, W * 0.35], radius=W * 0.020, fill=fur_stripe)
++    # Side cheek stripes (bold enough to read at small size)
++    std.rounded_rectangle([W * 0.17, W * 0.485, W * 0.255, W * 0.520], radius=W * 0.018, fill=fur_stripe)
++    std.rounded_rectangle([W * 0.745, W * 0.485, W * 0.83, W * 0.520], radius=W * 0.018, fill=fur_stripe)
++    stripes_layer.putalpha(Image.composite(stripes_layer.getchannel("A"), Image.new("L", (W, W), 0), head_mask))
++    fg.alpha_composite(stripes_layer)
++
++    d = ImageDraw.Draw(fg)
++
++    # --- 3. Cream muzzle patch ---
++    d.ellipse([W * 0.33, W * 0.52, W * 0.67, W * 0.755], fill=muzzle_fill)
++
++    # --- 4. Rosy cheeks (alpha-composited for soft warm blush on all variants) ---
++    cheeks_layer = Image.new("RGBA", (W, W), (0, 0, 0, 0))
++    cd = ImageDraw.Draw(cheeks_layer)
++    cd.ellipse([W * 0.245, W * 0.548, W * 0.360, W * 0.615], fill=cheek_fill)
++    cd.ellipse([W * 0.640, W * 0.548, W * 0.755, W * 0.615], fill=cheek_fill)
++    fg.alpha_composite(cheeks_layer)
++    d = ImageDraw.Draw(fg)
++
++    # --- 5. Big round glossy eyes (super expressive & legible at 60x60) ---
++    eye_y = W * 0.495
++    eye_r = W * 0.068
++    for ex in (W * 0.375, W * 0.625):
++        d.ellipse([ex - eye_r, eye_y - eye_r, ex + eye_r, eye_y + eye_r], fill=eye_dark)
++        # Main large specular highlight
++        hr1 = eye_r * 0.36
++        d.ellipse(
++            [ex - eye_r * 0.46 - hr1, eye_y - eye_r * 0.38 - hr1,
++             ex - eye_r * 0.46 + hr1, eye_y - eye_r * 0.38 + hr1],
++            fill=eye_shine,
++        )
++        # Secondary tiny sparkle
++        hr2 = eye_r * 0.16
++        d.ellipse(
++            [ex + eye_r * 0.32 - hr2, eye_y + eye_r * 0.32 - hr2,
++             ex + eye_r * 0.32 + hr2, eye_y + eye_r * 0.32 + hr2],
++            fill=eye_shine,
++        )
++
++    # --- 6. Cute nose + cat ":3" smile ---
++    d.ellipse([W * 0.468, W * 0.555, W * 0.532, W * 0.602], fill=nose_fill)
++    # Left & right smile curves
++    mouth_r = W * 0.011
++    left_mouth = [
++        (W * 0.422, W * 0.615),
++        (W * 0.448, W * 0.640),
++        (W * 0.478, W * 0.634),
++        (W * 0.500, W * 0.608),
++    ]
++    right_mouth = [
++        (W * 0.500, W * 0.608),
++        (W * 0.522, W * 0.634),
++        (W * 0.552, W * 0.640),
++        (W * 0.578, W * 0.615),
++    ]
++    draw_thick_curve(d, left_mouth, mouth_r, mouth_color)
++    draw_thick_curve(d, right_mouth, mouth_r, mouth_color)
++
++    # --- 7. Small chat speech bubble held at bottom-center with cute paws ---
++    # Chat bubble
++    bx0, by0, bx1, by1 = W * 0.355, W * 0.705, W * 0.645, W * 0.865
++    d.rounded_rectangle([bx0, by0, bx1, by1], radius=W * 0.072, fill=bubble_fill)
++    # Bubble tail pointing slightly right-down
++    d.polygon([(W * 0.56, W * 0.845), (W * 0.645, W * 0.885), (W * 0.625, W * 0.815)], fill=bubble_fill)
++    # Three crisp chat dots inside bubble
++    dot_r = W * 0.022
++    dot_y = (by0 + by1) * 0.50
++    for dx in (W * 0.432, W * 0.500, W * 0.568):
++        d.ellipse([dx - dot_r, dot_y - dot_r, dx + dot_r, dot_y + dot_r], fill=bubble_dot)
++
++    # Two tiny cream paws hugging the sides of the chat bubble
++    d.ellipse([W * 0.290, W * 0.725, W * 0.405, W * 0.825], fill=paw_fill)
++    d.ellipse([W * 0.595, W * 0.725, W * 0.710, W * 0.825], fill=paw_fill)
++
++    canvas.alpha_composite(fg)
++    return canvas.convert("RGB").resize((SIZE, SIZE), Image.Resampling.LANCZOS)
++
++
++def main() -> None:
++    APPICON_DIR.mkdir(parents=True, exist_ok=True)
++    variants = [
++        ("default", "icon-1024.png"),
++        ("dark", "icon-1024-dark.png"),
++        ("tinted", "icon-1024-tinted.png"),
++    ]
++    for variant, filename in variants:
++        img = draw_cat_icon(variant)
++        out = APPICON_DIR / filename
++        img.save(out, format="PNG", optimize=True)
++        print(f"Generated {out} ({img.size[0]}x{img.size[1]}, mode={img.mode})")
++
++
++if __name__ == "__main__":
++    main()
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.26-端点接入与界面修正.md' ../HermesPanel-1.25/scripts/generate-app-icon.py ./scripts/generate-app-icon.py
+--- ../HermesPanel-1.25/scripts/generate-app-icon.py	2026-12-15 17:18:57.153679588 +0000
++++ ./scripts/generate-app-icon.py	1970-01-01 00:00:00.000000000 +0000
+@@ -1,348 +0,0 @@
+-#!/usr/bin/env python3
+-"""Generate Hermes Panel 1.25 little-robot App Icons (Default, Dark, Tinted).
+-
+-Outputs opaque, unrounded, text-free 1024x1024 PNGs into
+-HermesPanel/Assets.xcassets/AppIcon.appiconset/ and updates Contents.json
+-for iOS 18+ Default / Dark / Tinted home screen appearances.
+-"""
+-
+-from __future__ import annotations
+-
+-import json
+-import math
+-from pathlib import Path
+-from PIL import Image, ImageDraw, ImageFilter
+-
+-ROOT = Path(__file__).resolve().parent.parent
+-APPICON_DIR = ROOT / "HermesPanel" / "Assets.xcassets" / "AppIcon.appiconset"
+-SIZE = 1024
+-SCALE = 2  # Supersample at 2048x2048 and downsample with LANCZOS for crisp edges
+-W = SIZE * SCALE
+-
+-
+-def lerp(a: float, b: float, t: float) -> float:
+-    return a + (b - a) * t
+-
+-
+-def lerp_rgb(c1: tuple[int, int, int], c2: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+-    t = max(0.0, min(1.0, t))
+-    return (
+-        int(round(lerp(c1[0], c2[0], t))),
+-        int(round(lerp(c1[1], c2[1], t))),
+-        int(round(lerp(c1[2], c2[2], t))),
+-    )
+-
+-
+-def make_gradient_bg(
+-    top_left: tuple[int, int, int],
+-    bottom_right: tuple[int, int, int],
+-    glow_center: tuple[float, float] | None = None,
+-    glow_color: tuple[int, int, int] | None = None,
+-    glow_strength: float = 0.0,
+-) -> Image.Image:
+-    # Build at 512x512 then smoothly upscale to WxW for fast, banding-free gradients
+-    gsize = 512
+-    img = Image.new("RGB", (gsize, gsize))
+-    px = img.load()
+-    for y in range(gsize):
+-        ny = y / (gsize - 1)
+-        for x in range(gsize):
+-            nx = x / (gsize - 1)
+-            t = 0.42 * nx + 0.58 * ny
+-            r, g, b = lerp_rgb(top_left, bottom_right, t)
+-            if glow_center and glow_color and glow_strength > 0:
+-                dx = nx - glow_center[0]
+-                dy = ny - glow_center[1]
+-                dist = math.hypot(dx, dy)
+-                falloff = max(0.0, 1.0 - dist / 0.62) ** 2
+-                w = falloff * glow_strength
+-                r = int(round(lerp(r, glow_color[0], w)))
+-                g = int(round(lerp(g, glow_color[1], w)))
+-                b = int(round(lerp(b, glow_color[2], w)))
+-            px[x, y] = (r, g, b)
+-    return img.resize((W, W), Image.Resampling.BICUBIC)
+-
+-
+-def draw_robot(variant: str) -> Image.Image:
+-    if variant == "default":
+-        bg = make_gradient_bg(
+-            top_left=(56, 165, 250),
+-            bottom_right=(24, 92, 206),
+-            glow_center=(0.50, 0.34),
+-            glow_color=(122, 212, 255),
+-            glow_strength=0.38,
+-        )
+-        head_fill = (250, 252, 255, 255)
+-        head_shade = (224, 236, 252, 255)
+-        head_stroke = (255, 255, 255, 255)
+-        ear_fill = (218, 234, 252, 255)
+-        visor_fill = (18, 34, 62, 255)
+-        visor_stroke = (46, 84, 140, 255)
+-        eye_fill = (84, 224, 255, 255)
+-        eye_highlight = (232, 252, 255, 255)
+-        smile_color = (118, 228, 255, 255)
+-        stem_color = (235, 244, 255, 255)
+-        orb_fill = (120, 236, 255, 255)
+-        orb_core = (240, 253, 255, 255)
+-        cheek_color = (90, 194, 255, 76)
+-        shadow_color = (10, 44, 118, 92)
+-    elif variant == "dark":
+-        bg = make_gradient_bg(
+-            top_left=(20, 30, 50),
+-            bottom_right=(10, 15, 28),
+-            glow_center=(0.50, 0.44),
+-            glow_color=(42, 128, 232),
+-            glow_strength=0.32,
+-        )
+-        head_fill = (32, 46, 72, 255)
+-        head_shade = (24, 35, 58, 255)
+-        head_stroke = (88, 178, 255, 220)
+-        ear_fill = (44, 66, 102, 255)
+-        visor_fill = (12, 20, 36, 255)
+-        visor_stroke = (63, 165, 245, 200)
+-        eye_fill = (82, 214, 255, 255)
+-        eye_highlight = (230, 250, 255, 255)
+-        smile_color = (82, 214, 255, 255)
+-        stem_color = (94, 178, 252, 255)
+-        orb_fill = (74, 210, 255, 255)
+-        orb_core = (224, 248, 255, 255)
+-        cheek_color = (63, 165, 245, 65)
+-        shadow_color = (4, 8, 18, 150)
+-    else:  # tinted (high-contrast monochrome for iOS 18 tinted icons)
+-        bg = make_gradient_bg(
+-            top_left=(34, 34, 38),
+-            bottom_right=(16, 16, 20),
+-            glow_center=(0.50, 0.42),
+-            glow_color=(82, 82, 88),
+-            glow_strength=0.28,
+-        )
+-        head_fill = (242, 242, 246, 255)
+-        head_shade = (212, 212, 218, 255)
+-        head_stroke = (255, 255, 255, 255)
+-        ear_fill = (205, 205, 212, 255)
+-        visor_fill = (24, 24, 28, 255)
+-        visor_stroke = (74, 74, 82, 255)
+-        eye_fill = (245, 245, 250, 255)
+-        eye_highlight = (255, 255, 255, 255)
+-        smile_color = (232, 232, 238, 255)
+-        stem_color = (230, 230, 236, 255)
+-        orb_fill = (248, 248, 252, 255)
+-        orb_core = (255, 255, 255, 255)
+-        cheek_color = (210, 210, 215, 55)
+-        shadow_color = (0, 0, 0, 120)
+-
+-    canvas = bg.convert("RGBA")
+-
+-    # Soft drop shadow under robot head
+-    shadow_layer = Image.new("RGBA", (W, W), (0, 0, 0, 0))
+-    sd = ImageDraw.Draw(shadow_layer)
+-    sd.rounded_rectangle(
+-        [W * 0.19, W * 0.34, W * 0.81, W * 0.84],
+-        radius=W * 0.18,
+-        fill=shadow_color,
+-    )
+-    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=W * 0.032))
+-    canvas.alpha_composite(shadow_layer)
+-
+-    # Main vector-like foreground layer
+-    fg = Image.new("RGBA", (W, W), (0, 0, 0, 0))
+-    d = ImageDraw.Draw(fg)
+-
+-    # Antenna glow halo
+-    orb_cx, orb_cy = W * 0.50, W * 0.175
+-    orb_r = W * 0.056
+-    glow_layer = Image.new("RGBA", (W, W), (0, 0, 0, 0))
+-    gd = ImageDraw.Draw(glow_layer)
+-    gd.ellipse(
+-        [orb_cx - orb_r * 2.1, orb_cy - orb_r * 2.1, orb_cx + orb_r * 2.1, orb_cy + orb_r * 2.1],
+-        fill=(orb_fill[0], orb_fill[1], orb_fill[2], 125),
+-    )
+-    glow_layer = glow_layer.filter(ImageFilter.GaussianBlur(radius=W * 0.03))
+-    canvas.alpha_composite(glow_layer)
+-
+-    # Antenna stem
+-    stem_w = W * 0.036
+-    d.rounded_rectangle(
+-        [W * 0.50 - stem_w / 2, W * 0.20, W * 0.50 + stem_w / 2, W * 0.34],
+-        radius=stem_w / 2,
+-        fill=stem_color,
+-    )
+-
+-    # Antenna orb
+-    d.ellipse(
+-        [orb_cx - orb_r, orb_cy - orb_r, orb_cx + orb_r, orb_cy + orb_r],
+-        fill=orb_fill,
+-        outline=head_stroke,
+-        width=int(W * 0.008),
+-    )
+-    core_r = orb_r * 0.42
+-    d.ellipse(
+-        [orb_cx - core_r - orb_r * 0.14, orb_cy - core_r - orb_r * 0.16,
+-         orb_cx + core_r - orb_r * 0.14, orb_cy + core_r - orb_r * 0.16],
+-        fill=orb_core,
+-    )
+-
+-    # Left & Right ear-pods
+-    ear_top, ear_bottom = W * 0.455, W * 0.675
+-    ear_r = W * 0.046
+-    d.rounded_rectangle([W * 0.115, ear_top, W * 0.225, ear_bottom], radius=ear_r, fill=ear_fill)
+-    d.rounded_rectangle([W * 0.775, ear_top, W * 0.885, ear_bottom], radius=ear_r, fill=ear_fill)
+-
+-    # Robot head outer chassis
+-    head_box = [W * 0.185, W * 0.305, W * 0.815, W * 0.805]
+-    head_rad = W * 0.175
+-    d.rounded_rectangle(head_box, radius=head_rad, fill=head_fill)
+-
+-    # Subtle lower bevel shading inside head
+-    bevel = Image.new("RGBA", (W, W), (0, 0, 0, 0))
+-    bd = ImageDraw.Draw(bevel)
+-    bd.rounded_rectangle(
+-        [W * 0.185, W * 0.665, W * 0.815, W * 0.805],
+-        radius=W * 0.09,
+-        fill=head_shade,
+-    )
+-    mask = Image.new("L", (W, W), 0)
+-    ImageDraw.Draw(mask).rounded_rectangle(head_box, radius=head_rad, fill=255)
+-    bevel.putalpha(Image.composite(bevel.getchannel("A"), Image.new("L", (W, W), 0), mask))
+-    fg.alpha_composite(bevel)
+-
+-    # Crisp outer head stroke on top of bevel
+-    d = ImageDraw.Draw(fg)
+-    d.rounded_rectangle(
+-        head_box,
+-        radius=head_rad,
+-        outline=head_stroke,
+-        width=int(W * 0.012 if variant == "dark" else W * 0.006),
+-    )
+-
+-    # Face visor screen
+-    d = ImageDraw.Draw(fg)
+-    visor_box = [W * 0.265, W * 0.405, W * 0.735, W * 0.705]
+-    d.rounded_rectangle(
+-        visor_box,
+-        radius=W * 0.11,
+-        fill=visor_fill,
+-        outline=visor_stroke,
+-        width=int(W * 0.009),
+-    )
+-
+-    # Expressive glowing eyes
+-    eye_y = W * 0.535
+-    eye_rx = W * 0.050
+-    eye_ry = W * 0.062
+-    for eye_cx in (W * 0.405, W * 0.595):
+-        # Soft eye glow
+-        eg = Image.new("RGBA", (W, W), (0, 0, 0, 0))
+-        ImageDraw.Draw(eg).ellipse(
+-            [eye_cx - eye_rx * 1.5, eye_y - eye_ry * 1.5, eye_cx + eye_rx * 1.5, eye_y + eye_ry * 1.5],
+-            fill=(eye_fill[0], eye_fill[1], eye_fill[2], 95),
+-        )
+-        eg = eg.filter(ImageFilter.GaussianBlur(radius=W * 0.018))
+-        fg.alpha_composite(eg)
+-        d = ImageDraw.Draw(fg)
+-
+-        # Eye pill
+-        d.rounded_rectangle(
+-            [eye_cx - eye_rx, eye_y - eye_ry, eye_cx + eye_rx, eye_y + eye_ry],
+-            radius=eye_rx,
+-            fill=eye_fill,
+-        )
+-        # Specular highlight dot
+-        hl_r = W * 0.017
+-        d.ellipse(
+-            [eye_cx - eye_rx * 0.48, eye_y - eye_ry * 0.56,
+-             eye_cx - eye_rx * 0.48 + hl_r * 2, eye_y - eye_ry * 0.56 + hl_r * 2],
+-            fill=eye_highlight,
+-        )
+-
+-    # Subtle cheeks inside visor
+-    for cheek_cx in (W * 0.33, W * 0.67):
+-        d.ellipse(
+-            [cheek_cx - W * 0.028, W * 0.595, cheek_cx + W * 0.028, W * 0.625],
+-            fill=cheek_color,
+-        )
+-
+-    # Friendly smooth smile curve (drawn with overlapping circles for crisp round caps)
+-    scx, scy = W * 0.50, W * 0.608
+-    srx, sry = W * 0.062, W * 0.036
+-    cap_r = W * 0.0105
+-    steps = 48
+-    for i in range(steps + 1):
+-        deg = lerp(22.0, 158.0, i / steps)
+-        rad = math.radians(deg)
+-        sx = scx + srx * math.cos(rad)
+-        sy = scy + sry * math.sin(rad)
+-        d.ellipse([sx - cap_r, sy - cap_r, sx + cap_r, sy + cap_r], fill=smile_color)
+-
+-    # Small chin collar / shoulder hint below head (keeps silhouette grounded)
+-    d.rounded_rectangle(
+-        [W * 0.355, W * 0.822, W * 0.645, W * 0.872],
+-        radius=W * 0.025,
+-        fill=ear_fill,
+-    )
+-
+-    canvas.alpha_composite(fg)
+-
+-    # Downsample to 1024x1024 opaque RGB (Apple requires no alpha channel on App Store icons)
+-    final_rgb = canvas.convert("RGB").resize((SIZE, SIZE), Image.Resampling.LANCZOS)
+-    return final_rgb
+-
+-
+-def main() -> None:
+-    APPICON_DIR.mkdir(parents=True, exist_ok=True)
+-    variants = [
+-        ("default", "icon-1024.png"),
+-        ("dark", "icon-1024-dark.png"),
+-        ("tinted", "icon-1024-tinted.png"),
+-    ]
+-    for variant, filename in variants:
+-        img = draw_robot(variant)
+-        out_path = APPICON_DIR / filename
+-        img.save(out_path, format="PNG", optimize=True)
+-        print(f"Generated {out_path} ({img.size[0]}x{img.size[1]}, mode={img.mode})")
+-
+-    contents = {
+-        "images": [
+-            {
+-                "filename": "icon-1024.png",
+-                "idiom": "universal",
+-                "platform": "ios",
+-                "size": "1024x1024",
+-            },
+-            {
+-                "appearances": [
+-                    {
+-                        "appearance": "luminosity",
+-                        "value": "dark",
+-                    }
+-                ],
+-                "filename": "icon-1024-dark.png",
+-                "idiom": "universal",
+-                "platform": "ios",
+-                "size": "1024x1024",
+-            },
+-            {
+-                "appearances": [
+-                    {
+-                        "appearance": "luminosity",
+-                        "value": "tinted",
+-                    }
+-                ],
+-                "filename": "icon-1024-tinted.png",
+-                "idiom": "universal",
+-                "platform": "ios",
+-                "size": "1024x1024",
+-            },
+-        ],
+-        "info": {
+-            "author": "xcode",
+-            "version": 1,
+-        },
+-    }
+-    contents_path = APPICON_DIR / "Contents.json"
+-    contents_path.write_text(json.dumps(contents, indent=2) + "\n", encoding="utf-8")
+-    print(f"Updated {contents_path}")
+-
+-
+-if __name__ == "__main__":
+-    main()
+diff '--color=auto' -ruN '--exclude=*.png' '--exclude=*.diff' '--exclude=需求-1.26-端点接入与界面修正.md' "../HermesPanel-1.25/\345\274\200\345\217\221\346\216\245\346\211\213\350\257\264\346\230\216.md" "./\345\274\200\345\217\221\346\216\245\346\211\213\350\257\264\346\230\216.md"
+--- "../HermesPanel-1.25/\345\274\200\345\217\221\346\216\245\346\211\213\350\257\264\346\230\216.md"	2026-12-15 17:16:24.864679444 +0000
++++ "./\345\274\200\345\217\221\346\216\245\346\211\213\350\257\264\346\230\216.md"	2026-12-15 18:16:46.572392154 +0000
+@@ -105,3 +105,10 @@
+ 3. **P2**：R-19 测试、R-21 诊断、R-20 文档随发版；R-15～R-18 后续版本。
+ 
+ 每完成一项：跑 `make test`（或让 CI 跑）→ 更新 `CHANGELOG.md` 与需求状态 → 真机回归 → 在 `project.yml` 提版本号与 build → 发版。
++
++## 1.26 新增端点与代码地图
++
++- **能力探测**：`Core/Capabilities.swift`（`GatewayCapabilities.parse(from:)`、`endpointPath(for:default:)`）
++- **端点模型与请求**：`Core/Models.swift`（`AgentInfo`、`MCPServerInfo`、`MemoryFile`、`MemoryEntryParser`）、`Core/HermesClient.swift`（`fetchAgents`、`fetchMCPServers`、`fetchMemory`、`writeMemory`）
++- **页面视图**：`Views/AgentsView.swift`（只读）、`Views/MCPServersView.swift`（只读）、`Views/MemoryView.swift`（记忆与用户画像读写）
++- **图标生成**：`scripts/gen-appicon.py`（橘猫默认 / 深色 / Tinted 三套 1024×1024 PNG）
