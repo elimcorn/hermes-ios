@@ -853,7 +853,7 @@ struct ChatView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(pending) { attachment in
-                    if attachment.kind == .image, let uiImage = UIImage(data: attachment.data) {
+                    if attachment.kind == .image, let data = attachment.data, let uiImage = UIImage(data: data) {
                         ZStack(alignment: .topTrailing) {
                             Image(uiImage: uiImage)
                                 .resizable()
@@ -1252,15 +1252,15 @@ enum ImagePrep {
 
     /// C-06: Validates that combined image attachments do not exceed 5 MB, naming oversized items.
     static func validateBatchSize(_ attachments: [ChatAttachment], maxTotalBytes: Int = maxBatchBytes) -> String? {
-        let images = attachments.filter { $0.kind == .image }
+        let images = attachments.filter { $0.kind == .image && $0.data != nil }
         guard !images.isEmpty else { return nil }
-        let total = images.reduce(0) { $0 + $1.data.count }
+        let total = images.reduce(0) { $0 + ($1.data?.count ?? 0) }
         guard total > maxTotalBytes else { return nil }
         let totalMB = String(format: "%.1f", Double(total) / 1_048_576.0)
         let largest = images
-            .sorted { $0.data.count > $1.data.count }
+            .sorted { ($0.data?.count ?? 0) > ($1.data?.count ?? 0) }
             .prefix(2)
-            .map { "\($0.name)（\(String(format: "%.1f", Double($0.data.count) / 1_048_576.0))MB）" }
+            .map { "\($0.name)（\(String(format: "%.1f", Double($0.data?.count ?? 0) / 1_048_576.0))MB）" }
             .joined(separator: "、")
         return "待发图片总大小 \(totalMB) MB 超过 5 MB 上限（较大：\(largest)），请移除部分图片后重试"
     }
