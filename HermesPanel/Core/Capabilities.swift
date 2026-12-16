@@ -14,12 +14,17 @@ struct GatewayCapabilities: Equatable {
     var skillsWrite: Bool = false
     var toolsetsWrite: Bool = false
     var runsMultimodal: Bool = false
-    /// N-01: newly exposed v1 gateway capability switches (default false for older gateways).
+    /// N-01 (1.26): newly exposed v1 gateway capability switches (default false for older gateways).
     var agentsAPI: Bool = false
     var mcpAPI: Bool = false
     var memoryReadAPI: Bool = false
     var memoryWriteAPI: Bool = false
-    /// N-01: endpoint path mapping keyed by capability endpoint name (e.g. "agents", "mcp_servers", "memory").
+    /// N-12 (1.27): Agents & MCP write capability switches (default false for older gateways).
+    var agentsWrite: Bool = false
+    var mcpWrite: Bool = false
+    /// N-01 / N-12: endpoint path mapping keyed by capability endpoint name
+    /// (e.g. "agents", "agents_create", "agents_update", "agents_delete",
+    /// "mcp_servers", "mcp_create", "mcp_update", "mcp_delete", "memory").
     var endpoints: [String: EndpointSpec] = [:]
     /// R-04: optional media endpoint path (e.g. `"/v1/media"`).
     var mediaEndpoint: String? = nil
@@ -44,6 +49,29 @@ struct GatewayCapabilities: Equatable {
             return path
         }
         return defaultPath
+    }
+
+    /// Resolves an advertised endpoint path and substitutes percent-encoded path parameters
+    /// (e.g. `["{agent_name}": name]`, `["{server_name}": name]`).
+    func endpointPath(for name: String,
+                      default defaultPath: String,
+                      substituting replacements: [String: String]) -> String {
+        var resolved = endpointPath(for: name, default: defaultPath)
+        for (placeholder, rawValue) in replacements {
+            let escaped = Self.escapePathSegment(rawValue)
+            resolved = resolved.replacingOccurrences(of: placeholder, with: escaped)
+        }
+        return resolved
+    }
+
+    private static let pathSegmentAllowed: CharacterSet = {
+        var set = CharacterSet.alphanumerics
+        set.insert(charactersIn: "-._~")
+        return set
+    }()
+
+    static func escapePathSegment(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) ?? value
     }
 
     /// Parses a raw `GET /v1/capabilities` JSON payload into capabilities + runs support.
@@ -83,6 +111,8 @@ struct GatewayCapabilities: Equatable {
             mcpAPI: (features["mcp_api"] as? Bool) == true,
             memoryReadAPI: (features["memory_read_api"] as? Bool) == true,
             memoryWriteAPI: (features["memory_write_api"] as? Bool) == true,
+            agentsWrite: (features["agents_write"] as? Bool) == true,
+            mcpWrite: (features["mcp_write"] as? Bool) == true,
             endpoints: endpoints,
             mediaEndpoint: mediaEndpoint,
             inlineMedia: inlineMedia,

@@ -12,8 +12,8 @@ struct MemoryView: View {
         store.memoryFile(for: selectedTarget)
     }
 
-    private var entries: [String] {
-        currentFile.entries
+    private var entries: [MemoryEntry] {
+        currentFile.rawEntries
     }
 
     private var canWrite: Bool {
@@ -50,8 +50,8 @@ struct MemoryView: View {
                         emptyCard(title: "暂无记忆", detail: "当前文件没有已保存的条目。")
                     } else {
                         VStack(spacing: 10) {
-                            ForEach(Array(entries.enumerated()), id: \.offset) { index, entry in
-                                entryCard(entry, index: index)
+                            ForEach(entries) { entry in
+                                entryCard(entry)
                             }
                         }
                     }
@@ -156,15 +156,15 @@ struct MemoryView: View {
 
     // MARK: - Entry Card
 
-    private func entryCard(_ entry: String, index: Int) -> some View {
+    private func entryCard(_ entry: MemoryEntry) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(entry)
+            Text(entry.displayText)
                 .ccText(font: .cc.base, color: .cc.foreground)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 10) {
-                Text("字数 \(entry.count)")
+                Text("字数 \(entry.displayText.count)")
                     .ccText(font: .cc.sm, color: .cc.mutedForeground)
 
                 Spacer(minLength: 4)
@@ -203,48 +203,52 @@ struct MemoryView: View {
             presentEditor(mode: .edit(original: entry))
         }
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("memory.row.\(index)")
+        .accessibilityIdentifier("memory.row.\(entry.index)")
     }
 
     // MARK: - Write Actions (N-05)
 
     private enum EditorMode {
         case add
-        case edit(original: String)
+        case edit(original: MemoryEntry)
     }
 
     private func presentEditor(mode: EditorMode) {
         let target = selectedTarget
         let isAdd: Bool
-        let initial: String
+        let initialDisplay: String
+        let rawOldText: String?
         switch mode {
         case .add:
             isAdd = true
-            initial = ""
+            initialDisplay = ""
+            rawOldText = nil
         case let .edit(original):
             isAdd = false
-            initial = original
+            initialDisplay = original.displayText
+            rawOldText = original.rawText
         }
 
         AppHelper.shared.presentSheet(.sheet) {
             MemoryEditorSheet(
                 title: isAdd ? "新增\(target.title)" : "编辑\(target.title)",
                 target: target,
-                initialText: initial,
+                initialText: initialDisplay,
                 onSave: { newText in
                     let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
                     if trimmed.isEmpty {
                         return "内容不能为空"
                     }
-                    if !isAdd && trimmed == initial.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    if !isAdd && trimmed == initialDisplay {
                         // Content unchanged: close cleanly without sending a request.
                         return nil
                     }
+                    // N-17: pass exact raw text between `§` delimiters as `old_text`.
                     let err = await store.writeMemory(
                         target: target,
                         action: isAdd ? .add : .patch,
                         content: trimmed,
-                        oldText: isAdd ? nil : initial
+                        oldText: rawOldText
                     )
                     if err == nil {
                         CCToastCenter.shared.show(.success, isAdd ? "已添加记忆" : "已更新记忆")
@@ -256,7 +260,7 @@ struct MemoryView: View {
         }
     }
 
-    private func confirmDelete(_ entry: String) {
+    private func confirmDelete(_ entry: MemoryEntry) {
         let target = selectedTarget
         AppHelper.shared.showBottomAlert(
             title: "删除这条\(target.title)？",
@@ -264,7 +268,7 @@ struct MemoryView: View {
             actions: [
                 CCAlertAction(title: "删除", role: .destructive) {
                     Task {
-                        if let err = await store.writeMemory(target: target, action: .remove, oldText: entry) {
+                        if let err = await store.writeMemory(target: target, action: .remove, oldText: entry.rawText) {
                             CCToastCenter.shared.show(.error, err)
                         } else {
                             CCToastCenter.shared.show(.success, "已删除记忆")

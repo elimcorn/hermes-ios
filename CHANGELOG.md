@@ -1,5 +1,22 @@
 # 更新记录
 
+## 1.27 (Build 42) - 2026-12-15
+
+### 交互与视觉修正（N-09 ～ N-11）
+- **键盘收起按钮防遮挡（N-09）**：移除与输入栏重叠的 `.toolbar(placement: .keyboard)`，在输入栏操作行聚焦时提供独立收起键盘按钮（`chat.keyboard.dismiss`）。
+- **顶栏橘猫头像（N-10）**：`AvatarView` 切换为与 App 图标一致的橘猫矢量形象，仅在流式回复且可见前台状态下以 `TimelineView` 播放轻动画，空闲或切后台静止。
+- **抽屉「系统设置」置顶（N-11）**：抽屉内「设置」更名为「系统设置」并移至「管理对话」上方，顺序统一为「系统设置 → 管理对话 → 新建对话 → 搜索框 → 列表」。
+
+### 写管理能力补全（N-12 ～ N-17）
+- **能力探测与路径替换（N-12）**：`GatewayCapabilities` 新增 `agentsWrite`（`agents_write`）与 `mcpWrite`（`mcp_write`）及 `endpointPath(for:default:substituting:)`，旧网关安全降级只读。
+- **智能体 CRUD（N-13 / N-14）**：接入 `POST/PATCH/DELETE /v1/agents`，提供 `AgentEditorSheet`（成对 `provider`+`model` 校验、`clone_from`、`no_skills`）、默认智能体删除保护与二次确认弹窗。
+- **MCP 服务器 CRUD 与启停（N-15 / N-16）**：接入 `POST/PATCH/DELETE /v1/mcp/servers`，行内启停开关仅发送 `{"enabled": bool}`；编辑弹窗默认留空 `env`/`headers` 以保留原密钥，支持显式清空发送 `{}`。
+- **记忆首尾空白匹配修正（N-17）**：新增 `MemoryEntry` 与 `MemoryEntryParser.splitRaw(_:)` 保留 `§` 分隔行之间的原始文本用于 `patch`/`remove` 匹配。
+
+### 工程与可观测性（N-29 / N-31）
+- **CI 模拟器重试（N-29）**：`.github/workflows/ios.yml` 为 `simctl bootstatus` 增加 1 次自动 `shutdown` + 重启重试。
+- **诊断埋点（N-31）**：全部新增 1.27 端点记录 `.http` 与 `.transport` 诊断指标，不记录请求体与密钥。
+
 ## 1.26 (Build 41) - 2026-12-16
 
 ### 端点接入（N-01 ～ N-06）

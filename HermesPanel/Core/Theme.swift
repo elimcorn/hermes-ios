@@ -71,9 +71,20 @@ enum Theme {
     static var bubbleStroke: Color { Color.cc.border.opacity(0.75) }
 }
 
-/// Hermes little-robot avatar matching the 1.25 App Icon.
+private struct CatEarTriangle: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: rect.midX, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        p.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        p.closeSubpath()
+        return p
+    }
+}
+
+/// Hermes cute orange-cat avatar matching the 1.26/1.27 App Icon (N-10).
 /// Animates lightly with `TimelineView` only while `isStreaming` is true and the view is active/visible;
-/// completely static when idle, off-screen, or backgrounded.
+/// completely static when idle, off-screen, or backgrounded (zero `repeatForever`).
 struct AvatarView: View {
     var size: CGFloat = 34
     var isStreaming: Bool = false
@@ -85,116 +96,137 @@ struct AvatarView: View {
         isStreaming && isVisible && scenePhase == .active
     }
 
+    private static let badgeBG = Color.adaptive(light: 0xFFF4E2, dark: 0x202634)
+    private static let furMain = Color(hex: 0xF69E48)
+    private static let furStripe = Color(hex: 0xCE6822)
+    private static let earInner = Color(hex: 0xFCB8AE)
+    private static let muzzle = Color(hex: 0xFFF4E4)
+    private static let eyeDark = Color(hex: 0x2A1E1A)
+    private static let nosePink = Color(hex: 0xEE7876)
+    private static let cheekPink = Color(hex: 0xFF9288)
+
     var body: some View {
         Group {
             if shouldAnimate {
                 TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-                    robotBadge(time: timeline.date.timeIntervalSinceReferenceDate, active: true)
+                    catBadge(time: timeline.date.timeIntervalSinceReferenceDate, active: true)
                 }
             } else {
-                robotBadge(time: 0, active: false)
+                catBadge(time: 0, active: false)
             }
         }
         .frame(width: size, height: size)
         .onAppear { isVisible = true }
         .onDisappear { isVisible = false }
         .accessibilityIdentifier("chat.avatar")
-        .accessibilityLabel(isStreaming ? "Hermes 正在回复" : "Hermes 头像")
+        .accessibilityLabel(isStreaming ? "Hermes 正在回复" : "Hermes 橘猫头像")
     }
 
-    private func robotBadge(time: TimeInterval, active: Bool) -> some View {
-        // Gentle 1.6s breathing cycle for antenna orb & eye luminance, plus an occasional soft blink.
-        let pulse = active ? (0.5 + 0.5 * sin(time * (.pi * 2.0 / 1.6))) : 0.0
-        let blinkCycle = active ? time.truncatingRemainder(dividingBy: 3.4) : 0.0
-        let eyeScaleY: CGFloat = (active && blinkCycle > 3.22) ? 0.25 : 1.0
-        let orbScale: CGFloat = active ? (0.94 + 0.16 * pulse) : 1.0
-        let haloOpacity: Double = active ? (0.28 + 0.42 * pulse) : 0.0
-        let eyeOpacity: Double = active ? (0.82 + 0.18 * pulse) : 1.0
+    private func catBadge(time: TimeInterval, active: Bool) -> some View {
+        // Gentle 1.5s happy bob & subtle occasional blink while streaming; static when idle.
+        let pulse = active ? (0.5 + 0.5 * sin(time * (.pi * 2.0 / 1.5))) : 0.0
+        let bobY: CGFloat = active ? CGFloat(-sin(time * (.pi * 2.0 / 1.5))) * (size * 0.032) : 0
+        let tiltDeg: Double = active ? sin(time * (.pi * 2.0 / 2.2)) * 3.5 : 0
+        let blinkCycle = active ? time.truncatingRemainder(dividingBy: 3.2) : 0.0
+        let eyeScaleY: CGFloat = (active && blinkCycle > 3.04) ? 0.22 : 1.0
 
         return ZStack {
             Circle()
-                .fill(
-                    LinearGradient(
-                        colors: [Color.cc.primary.opacity(0.86), Color.cc.primary],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
+                .fill(Self.badgeBG)
 
-            // Vector little robot matching AppIcon proportions
             ZStack {
-                // Antenna pulse halo when streaming
-                Circle()
-                    .fill(Color(hex: 0x78ECFF).opacity(haloOpacity))
-                    .frame(width: size * 0.30, height: size * 0.30)
-                    .offset(y: -size * 0.30)
-                    .scaleEffect(orbScale)
-
-                // Antenna stem
-                Capsule()
-                    .fill(Color.white.opacity(0.94))
-                    .frame(width: max(1.4, size * 0.055), height: size * 0.15)
-                    .offset(y: -size * 0.21)
-
-                // Antenna orb
-                Circle()
-                    .fill(active ? Color(hex: 0x8CF2FF) : Color(hex: 0xB8F5FF))
-                    .overlay(Circle().stroke(Color.white, lineWidth: max(0.8, size * 0.025)))
-                    .frame(width: size * 0.135, height: size * 0.135)
-                    .scaleEffect(orbScale)
-                    .offset(y: -size * 0.30)
-
-                // Ear pods
-                HStack(spacing: size * 0.50) {
-                    RoundedRectangle(cornerRadius: size * 0.05, style: .continuous)
-                        .fill(Color.white.opacity(0.84))
-                        .frame(width: size * 0.095, height: size * 0.20)
-                    RoundedRectangle(cornerRadius: size * 0.05, style: .continuous)
-                        .fill(Color.white.opacity(0.84))
-                        .frame(width: size * 0.095, height: size * 0.20)
-                }
-                .offset(y: size * 0.06)
-
-                // Head shell
-                RoundedRectangle(cornerRadius: size * 0.18, style: .continuous)
-                    .fill(Color.white)
-                    .frame(width: size * 0.58, height: size * 0.46)
-                    .offset(y: size * 0.06)
-
-                // Dark visor
-                RoundedRectangle(cornerRadius: size * 0.11, style: .continuous)
-                    .fill(Color(hex: 0x12223E))
-                    .frame(width: size * 0.44, height: size * 0.28)
-                    .offset(y: size * 0.06)
-
-                // Eyes + smile inside visor
-                VStack(spacing: size * 0.035) {
-                    HStack(spacing: size * 0.085) {
-                        Capsule()
-                            .fill(Color(hex: 0x54E0FF).opacity(eyeOpacity))
-                            .frame(width: size * 0.085, height: size * 0.105)
-                            .scaleEffect(y: eyeScaleY)
-                        Capsule()
-                            .fill(Color(hex: 0x54E0FF).opacity(eyeOpacity))
-                            .frame(width: size * 0.085, height: size * 0.105)
-                            .scaleEffect(y: eyeScaleY)
+                // Ears
+                HStack(spacing: size * 0.16) {
+                    ZStack {
+                        CatEarTriangle()
+                            .fill(Self.furMain)
+                            .frame(width: size * 0.24, height: size * 0.24)
+                        CatEarTriangle()
+                            .fill(Self.earInner)
+                            .frame(width: size * 0.13, height: size * 0.13)
+                            .offset(y: size * 0.025)
                     }
-                    Capsule()
-                        .fill(Color(hex: 0x76E4FF).opacity(0.92))
-                        .frame(width: size * 0.11, height: max(1.2, size * 0.032))
+                    .rotationEffect(.degrees(-14))
+
+                    ZStack {
+                        CatEarTriangle()
+                            .fill(Self.furMain)
+                            .frame(width: size * 0.24, height: size * 0.24)
+                        CatEarTriangle()
+                            .fill(Self.earInner)
+                            .frame(width: size * 0.13, height: size * 0.13)
+                            .offset(y: size * 0.025)
+                    }
+                    .rotationEffect(.degrees(14))
                 }
-                .offset(y: size * 0.065)
+                .offset(y: -size * 0.18)
+
+                // Round orange cat head
+                Ellipse()
+                    .fill(Self.furMain)
+                    .frame(width: size * 0.68, height: size * 0.58)
+                    .offset(y: size * 0.05)
+
+                // Forehead tabby stripes
+                HStack(spacing: size * 0.04) {
+                    Capsule().fill(Self.furStripe).frame(width: max(1.3, size * 0.042), height: size * 0.11)
+                    Capsule().fill(Self.furStripe).frame(width: max(1.5, size * 0.048), height: size * 0.14)
+                    Capsule().fill(Self.furStripe).frame(width: max(1.3, size * 0.042), height: size * 0.11)
+                }
+                .offset(y: -size * 0.16)
+
+                // Cream muzzle
+                Ellipse()
+                    .fill(Self.muzzle)
+                    .frame(width: size * 0.36, height: size * 0.25)
+                    .offset(y: size * 0.17)
+
+                // Rosy cheeks
+                HStack(spacing: size * 0.30) {
+                    Ellipse().fill(Self.cheekPink.opacity(0.55)).frame(width: size * 0.11, height: size * 0.065)
+                    Ellipse().fill(Self.cheekPink.opacity(0.55)).frame(width: size * 0.11, height: size * 0.065)
+                }
+                .offset(y: size * 0.14)
+
+                // Big glossy eyes
+                HStack(spacing: size * 0.14) {
+                    catEye(eyeScaleY: eyeScaleY)
+                    catEye(eyeScaleY: eyeScaleY)
+                }
+                .offset(y: size * 0.04)
+
+                // Tiny pink nose
+                Ellipse()
+                    .fill(Self.nosePink)
+                    .frame(width: size * 0.08, height: size * 0.055)
+                    .offset(y: size * 0.13)
             }
+            .offset(y: bobY)
+            .rotationEffect(.degrees(tiltDeg))
         }
         .frame(width: size, height: size)
+        .clipShape(Circle())
         .overlay(
             Circle()
                 .stroke(
-                    active ? Color(hex: 0x8CF2FF).opacity(0.45 + 0.35 * pulse) : Color.white.opacity(0.22),
-                    lineWidth: active ? 1.5 : 1
+                    active ? Color.cc.primary.opacity(0.55 + 0.35 * pulse) : Color.cc.border,
+                    lineWidth: active ? 1.8 : 1
                 )
         )
-        .shadow(color: Color.cc.primary.opacity(active ? (0.28 + 0.18 * pulse) : 0.22), radius: 6, y: 2)
+        .shadow(color: (active ? Color.cc.primary : Self.furMain).opacity(active ? (0.28 + 0.18 * pulse) : 0.16), radius: 5, y: 2)
+    }
+
+    private func catEye(eyeScaleY: CGFloat) -> some View {
+        ZStack(alignment: .topLeading) {
+            Circle()
+                .fill(Self.eyeDark)
+                .frame(width: size * 0.13, height: size * 0.13)
+            Circle()
+                .fill(Color.white)
+                .frame(width: size * 0.048, height: size * 0.048)
+                .offset(x: size * 0.02, y: size * 0.018)
+        }
+        .scaleEffect(y: eyeScaleY)
     }
 }
 

@@ -2474,11 +2474,14 @@ final class AppStore: ObservableObject {
     @Published private(set) var agentsLoading = false
     @Published private(set) var agentsLoaded = false
     @Published var agentsError: String?
+    @Published private(set) var agentsSaving = false
 
     @Published private(set) var mcpServers: [MCPServerInfo] = []
     @Published private(set) var mcpServersLoading = false
     @Published private(set) var mcpServersLoaded = false
     @Published var mcpServersError: String?
+    @Published private(set) var mcpServersSaving = false
+    @Published private(set) var mcpTogglingNames: Set<String> = []
 
     @Published private(set) var memoryFiles: [MemoryFile] = []
     @Published private(set) var memoryLoading = false
@@ -2558,7 +2561,12 @@ final class AppStore: ObservableObject {
         }
         if Self.isDemoMode {
             var file = memoryFile(for: target)
-            var entries = file.entries
+            let rawList = file.rawEntries
+            var entries = rawList.map(\.rawText)
+            let matchIndex: (String) -> Int? = { needle in
+                if let idx = rawList.firstIndex(where: { $0.rawText == needle }) { return idx }
+                return rawList.firstIndex(where: { $0.displayText == needle })
+            }
             switch action {
             case .add:
                 if let c = content?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
@@ -2566,11 +2574,11 @@ final class AppStore: ObservableObject {
                 }
             case .patch:
                 if let old = oldText, let c = content?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   let idx = entries.firstIndex(of: old) {
+                   let idx = matchIndex(old) {
                     entries[idx] = c
                 }
             case .remove:
-                if let old = oldText, let idx = entries.firstIndex(of: old) {
+                if let old = oldText, let idx = matchIndex(old) {
                     entries.remove(at: idx)
                 }
             }
@@ -2613,6 +2621,293 @@ final class AppStore: ObservableObject {
             }
         } catch {
             return Self.friendly(error)
+        }
+    }
+
+    // MARK: - 1.27 Agents & MCP CRUD (N-13 / N-14 / N-15 / N-16)
+
+    private static func trimmedOrNil(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private func extractMutationError(_ error: Error) -> String {
+        if let err = error as? HermesError {
+            switch err {
+            case let .server(_, message):
+                return message.isEmpty ? err.message : message
+            default:
+                return err.message
+            }
+        }
+        return Self.friendly(error)
+    }
+
+    func createAgent(_ req: AgentCreateRequest) async -> String? {
+        guard gatewayCapabilities.agentsWrite else {
+            return "当前网关未开启智能体写管理能力"
+        }
+        let name = req.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return "智能体名称不能为空" }
+        if Self.isDemoMode {
+            if agents.contains(where: { $0.name == name }) {
+                return "智能体 \(name) 已存在"
+            }
+            let cloned = req.cloneFrom.flatMap { src in agents.first(where: { $0.name == src }) }
+            let created = AgentInfo(
+                name: name,
+                displayName: Self.trimmedOrNil(req.displayName),
+                description: Self.trimmedOrNil(req.description),
+                isDefault: false,
+                model: Self.trimmedOrNil(req.model) ?? cloned?.model,
+                provider: Self.trimmedOrNil(req.provider) ?? cloned?.provider,
+                alias: nil,
+                skillCount: req.noSkills ? 0 : (cloned?.skillCount ?? 0),
+                gatewayRunning: false,
+                hasEnv: false
+            )
+            agents.append(created)
+            return nil
+        }
+        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else {
+            return "未连接到服务器或缺少访问密钥"
+        }
+        guard !agentsSaving else { return "正在保存中，请稍候" }
+        agentsSaving = true
+        defer { agentsSaving = false }
+        let path = gatewayCapabilities.endpointPath(for: "agents_create", default: "/v1/agents")
+        do {
+            _ = try await client.createAgent(base: serverURL, token: token, path: path, request: req)
+            await refreshAgents(force: true)
+            return nil
+        } catch {
+            return extractMutationError(error)
+        }
+    }
+
+    func updateAgent(name: String, request req: AgentUpdateRequest) async -> String? {
+        guard gatewayCapabilities.agentsWrite else {
+            return "当前网关未开启智能体写管理能力"
+        }
+        if Self.isDemoMode {
+            guard let idx = agents.firstIndex(where: { $0.name == name }) else {
+                return "未找到智能体 \(name)"
+            }
+            var item = agents[idx]
+            if let dn = req.displayName {
+                let trimmed = dn.trimmingCharacters(in: .whitespacesAndNewlines)
+                item.displayName = trimmed.isEmpty ? nil : trimmed
+            }
+            if let desc = req.description {
+                let trimmed = desc.trimmingCharacters(in: .whitespacesAndNewlines)
+                item.description = trimmed.isEmpty ? nil : trimmed
+            }
+            if let p = req.provider?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty,
+               let m = req.model?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty {
+                item.provider = p
+                item.model = m
+            }
+            agents[idx] = item
+            return nil
+        }
+        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else {
+            return "未连接到服务器或缺少访问密钥"
+        }
+        guard !agentsSaving else { return "正在保存中，请稍候" }
+        agentsSaving = true
+        defer { agentsSaving = false }
+        let path = gatewayCapabilities.endpointPath(
+            for: "agents_update",
+            default: "/v1/agents/{agent_name}",
+            substituting: ["{agent_name}": name]
+        )
+        do {
+            _ = try await client.updateAgent(base: serverURL, token: token, path: path, request: req)
+            await refreshAgents(force: true)
+            return nil
+        } catch {
+            return extractMutationError(error)
+        }
+    }
+
+    func deleteAgent(name: String) async -> (outcome: AgentDeleteOutcome?, error: String?) {
+        guard gatewayCapabilities.agentsWrite else {
+            return (nil, "当前网关未开启智能体写管理能力")
+        }
+        if Self.isDemoMode {
+            if let existing = agents.first(where: { $0.name == name }), existing.isDefault {
+                return (nil, "默认智能体不允许删除")
+            }
+            agents.removeAll { $0.name == name }
+            return (AgentDeleteOutcome(ok: true, name: name), nil)
+        }
+        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else {
+            return (nil, "未连接到服务器或缺少访问密钥")
+        }
+        guard !agentsSaving else { return (nil, "正在操作中，请稍候") }
+        agentsSaving = true
+        defer { agentsSaving = false }
+        let path = gatewayCapabilities.endpointPath(
+            for: "agents_delete",
+            default: "/v1/agents/{agent_name}",
+            substituting: ["{agent_name}": name]
+        )
+        do {
+            let outcome = try await client.deleteAgent(base: serverURL, token: token, path: path, name: name)
+            await refreshAgents(force: true)
+            return (outcome, nil)
+        } catch {
+            return (nil, extractMutationError(error))
+        }
+    }
+
+    func createMCPServer(_ req: MCPServerCreateRequest) async -> String? {
+        guard gatewayCapabilities.mcpWrite else {
+            return "当前网关未开启 MCP 写管理能力"
+        }
+        let name = req.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return "服务器名称不能为空" }
+        if Self.isDemoMode {
+            if mcpServers.contains(where: { $0.name == name }) {
+                return "MCP 服务器 \(name) 已存在"
+            }
+            let created = MCPServerInfo(
+                name: name,
+                enabled: req.enabled,
+                enabledOverride: nil,
+                transport: req.transport,
+                url: Self.trimmedOrNil(req.url),
+                command: Self.trimmedOrNil(req.command),
+                args: req.args,
+                hasEnv: !(req.env ?? [:]).isEmpty,
+                hasHeaders: !(req.headers ?? [:]).isEmpty,
+                toolsInclude: req.toolsInclude,
+                toolsExclude: req.toolsExclude
+            )
+            mcpServers.append(created)
+            return nil
+        }
+        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else {
+            return "未连接到服务器或缺少访问密钥"
+        }
+        guard !mcpServersSaving else { return "正在保存中，请稍候" }
+        mcpServersSaving = true
+        defer { mcpServersSaving = false }
+        let path = gatewayCapabilities.endpointPath(for: "mcp_create", default: "/v1/mcp/servers")
+        do {
+            _ = try await client.createMCPServer(base: serverURL, token: token, path: path, request: req)
+            await refreshMCPServers(force: true)
+            return nil
+        } catch {
+            return extractMutationError(error)
+        }
+    }
+
+    func updateMCPServer(name: String, request req: MCPServerUpdateRequest) async -> String? {
+        guard gatewayCapabilities.mcpWrite else {
+            return "当前网关未开启 MCP 写管理能力"
+        }
+        if Self.isDemoMode {
+            guard let idx = mcpServers.firstIndex(where: { $0.name == name }) else {
+                return "未找到 MCP 服务器 \(name)"
+            }
+            var item = mcpServers[idx]
+            if let t = req.transport { item.transport = t }
+            if let u = req.url { item.url = Self.trimmedOrNil(u) }
+            if let c = req.command { item.command = Self.trimmedOrNil(c) }
+            if let a = req.args { item.args = a }
+            if let env = req.env { item.hasEnv = !env.isEmpty }
+            if let headers = req.headers { item.hasHeaders = !headers.isEmpty }
+            if let en = req.enabled { item.enabled = en }
+            if let inc = req.toolsInclude { item.toolsInclude = inc }
+            if let exc = req.toolsExclude { item.toolsExclude = exc }
+            mcpServers[idx] = item
+            return nil
+        }
+        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else {
+            return "未连接到服务器或缺少访问密钥"
+        }
+        guard !mcpServersSaving else { return "正在保存中，请稍候" }
+        mcpServersSaving = true
+        defer { mcpServersSaving = false }
+        let path = gatewayCapabilities.endpointPath(
+            for: "mcp_update",
+            default: "/v1/mcp/servers/{server_name}",
+            substituting: ["{server_name}": name]
+        )
+        do {
+            _ = try await client.updateMCPServer(base: serverURL, token: token, path: path, request: req)
+            await refreshMCPServers(force: true)
+            return nil
+        } catch {
+            return extractMutationError(error)
+        }
+    }
+
+    /// Toggles an MCP server's `enabled` state by sending ONLY `{"enabled": bool}`.
+    func toggleMCPServer(name: String, enabled: Bool) async -> String? {
+        guard gatewayCapabilities.mcpWrite else {
+            return "当前网关未开启 MCP 写管理能力"
+        }
+        if Self.isDemoMode {
+            if let idx = mcpServers.firstIndex(where: { $0.name == name }) {
+                mcpServers[idx].enabled = enabled
+                mcpServers[idx].enabledOverride = enabled
+            }
+            return nil
+        }
+        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else {
+            return "未连接到服务器或缺少访问密钥"
+        }
+        guard !mcpTogglingNames.contains(name) else { return nil }
+        mcpTogglingNames.insert(name)
+        defer { mcpTogglingNames.remove(name) }
+        let path = gatewayCapabilities.endpointPath(
+            for: "mcp_update",
+            default: "/v1/mcp/servers/{server_name}",
+            substituting: ["{server_name}": name]
+        )
+        do {
+            _ = try await client.updateMCPServer(
+                base: serverURL,
+                token: token,
+                path: path,
+                request: MCPServerUpdateRequest(enabled: enabled)
+            )
+            await refreshMCPServers(force: true)
+            return nil
+        } catch {
+            return extractMutationError(error)
+        }
+    }
+
+    func deleteMCPServer(name: String) async -> String? {
+        guard gatewayCapabilities.mcpWrite else {
+            return "当前网关未开启 MCP 写管理能力"
+        }
+        if Self.isDemoMode {
+            mcpServers.removeAll { $0.name == name }
+            return nil
+        }
+        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else {
+            return "未连接到服务器或缺少访问密钥"
+        }
+        guard !mcpServersSaving else { return "正在操作中，请稍候" }
+        mcpServersSaving = true
+        defer { mcpServersSaving = false }
+        let path = gatewayCapabilities.endpointPath(
+            for: "mcp_delete",
+            default: "/v1/mcp/servers/{server_name}",
+            substituting: ["{server_name}": name]
+        )
+        do {
+            _ = try await client.deleteMCPServer(base: serverURL, token: token, path: path, name: name)
+            await refreshMCPServers(force: true)
+            return nil
+        } catch {
+            return extractMutationError(error)
         }
     }
 
@@ -3082,6 +3377,8 @@ final class AppStore: ObservableObject {
             mcpAPI: true,
             memoryReadAPI: true,
             memoryWriteAPI: true,
+            agentsWrite: true,
+            mcpWrite: true,
             version: "1.0.0"
         )
         skills = [SkillInfo(name: "weather", description: "Weather lookup", enabled: true)]

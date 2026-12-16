@@ -579,13 +579,7 @@ struct ChatView: View {
                     .simultaneousGesture(
                         TapGesture().onEnded { closeModelPicker() }
                     )
-                    .toolbar {
-                        ToolbarItemGroup(placement: .keyboard) {
-                            Spacer()
-                            Button("收起键盘") { inputFocused = false }
-                                .font(.system(size: 15, weight: .medium))
-                        }
-                    }
+
 
                 HStack(spacing: 8) {
                     if attachmentsAllowed {
@@ -657,6 +651,20 @@ struct ChatView: View {
                     .accessibilityLabel("当前模型 \(activeModel?.label ?? "未选择")")
 
                     Spacer(minLength: 4)
+
+                    if inputFocused {
+                        Button {
+                            inputFocused = false
+                        } label: {
+                            PikaIcon(PikaIcon.Name.keyboardDown, size: 15, color: .cc.mutedForeground)
+                                .frame(width: 32, height: 32)
+                                .background(Circle().fill(Color.cc.card))
+                                .overlay(Circle().stroke(Color.cc.border, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("收起键盘")
+                        .accessibilityIdentifier("chat.keyboard.dismiss")
+                    }
 
                     Button {
                         toggleVoiceInput()

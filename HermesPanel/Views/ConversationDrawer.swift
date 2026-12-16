@@ -136,8 +136,6 @@ struct ConversationDrawer: View {
 
             if selectMode {
                 batchActionBar
-            } else {
-                drawerBottomBar
             }
         }
         .frame(width: width)
@@ -187,75 +185,65 @@ struct ConversationDrawer: View {
                 .padding(.top, 14)
                 .padding(.bottom, 8)
             } else {
-                Button {
-                    withAnimation(CCMotion.reveal) {
-                        selectMode = true
-                        selectedIDs.removeAll()
-                    }
-                } label: {
-                    HStack(spacing: 8) {
-                        PikaIcon(PikaIcon.Name.listChecklist, size: 15, color: .cc.foreground)
-                        Text("管理对话")
-                            .ccText(font: .cc.baseBold, color: .cc.foreground)
-                        Spacer(minLength: 0)
-                        if !store.activeConversations.isEmpty {
-                            Text("\(store.activeConversations.count)")
-                                .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                VStack(spacing: 8) {
+                    Button(action: onOpenSettings) {
+                        HStack(spacing: 8) {
+                            PikaIcon(PikaIcon.Name.settings, size: 15, color: .cc.foreground)
+                            Text("系统设置")
+                                .ccText(font: .cc.baseBold, color: .cc.foreground)
+                            Spacer(minLength: 0)
                         }
+                        .padding(.horizontal, 12)
+                        .frame(height: 42)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.cc.border, lineWidth: 1)
+                        )
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, 12)
-                    .frame(height: 42)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(Color.cc.border, lineWidth: 1)
-                    )
-                    .contentShape(Rectangle())
+                    .buttonStyle(CCNeoPressStyle())
+                    .accessibilityIdentifier("settings.button")
+                    .accessibilityLabel("系统设置")
+
+                    Button {
+                        withAnimation(CCMotion.reveal) {
+                            selectMode = true
+                            selectedIDs.removeAll()
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            PikaIcon(PikaIcon.Name.listChecklist, size: 15, color: .cc.foreground)
+                            Text("管理对话")
+                                .ccText(font: .cc.baseBold, color: .cc.foreground)
+                            Spacer(minLength: 0)
+                            if !store.activeConversations.isEmpty {
+                                Text("\(store.activeConversations.count)")
+                                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 42)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.cc.border, lineWidth: 1)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(CCNeoPressStyle())
+                    .disabled(store.activeConversations.isEmpty)
+                    .opacity(store.activeConversations.isEmpty ? 0.5 : 1)
+                    .accessibilityIdentifier("drawer.selectMode")
+                    .accessibilityLabel("管理对话")
                 }
-                .buttonStyle(CCNeoPressStyle())
-                .disabled(store.activeConversations.isEmpty)
-                .opacity(store.activeConversations.isEmpty ? 0.5 : 1)
                 .padding(.horizontal, 12)
                 .padding(.top, 12)
-                .accessibilityIdentifier("drawer.selectMode")
-                .accessibilityLabel("管理对话")
             }
-        }
-    }
-
-    private var drawerBottomBar: some View {
-        HStack(spacing: 0) {
-            Button(action: onOpenSettings) {
-                HStack(spacing: 8) {
-                    PikaIcon(PikaIcon.Name.settings, size: 17, color: .cc.foreground)
-                    Text("设置")
-                        .ccText(font: .cc.baseBold, color: .cc.foreground)
-                }
-                .padding(.horizontal, 14)
-                .frame(minWidth: 44, minHeight: 44)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(Color.cc.border, lineWidth: 1)
-                )
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(CCNeoPressStyle())
-            .accessibilityIdentifier("settings.button")
-            .accessibilityLabel("设置")
-
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
-        .padding(.bottom, 8)
-        .background(Color.cc.sidebarBg)
-        .overlay(alignment: .top) {
-            Rectangle().fill(Color.cc.border).frame(height: 1)
         }
     }
 

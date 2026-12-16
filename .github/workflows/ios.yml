@@ -46,8 +46,20 @@ jobs:
           # Cap boot at 5 minutes so a wedged simulator fails fast instead of hanging the run.
           UDID=$(xcrun simctl list devices available | grep -E '^[[:space:]]+iPhone' | tail -1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
           echo "simulator=$UDID"
-          xcrun simctl boot "$UDID" || true
-          perl -e 'alarm shift; exec @ARGV' 300 xcrun simctl bootstatus "$UDID" -b
+          boot_simulator () {
+            local id="$1"
+            for attempt in 1 2; do
+              xcrun simctl boot "$id" || true
+              if perl -e 'alarm shift; exec @ARGV' 300 xcrun simctl bootstatus "$id" -b; then
+                return 0
+              fi
+              echo "bootstatus failed on attempt $attempt; shutting down simulator and retrying once..."
+              xcrun simctl shutdown "$id" || true
+              sleep 3
+            done
+            return 1
+          }
+          boot_simulator "$UDID"
           xcodebuild test \
             -project HermesPanel.xcodeproj \
             -scheme HermesPanel \
@@ -99,8 +111,20 @@ jobs:
           set -o pipefail
           UDID=$(xcrun simctl list devices available | grep -E '^[[:space:]]+iPhone' | tail -1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
           echo "simulator=$UDID"
-          xcrun simctl boot "$UDID" || true
-          perl -e 'alarm shift; exec @ARGV' 300 xcrun simctl bootstatus "$UDID" -b
+          boot_simulator () {
+            local id="$1"
+            for attempt in 1 2; do
+              xcrun simctl boot "$id" || true
+              if perl -e 'alarm shift; exec @ARGV' 300 xcrun simctl bootstatus "$id" -b; then
+                return 0
+              fi
+              echo "bootstatus failed on attempt $attempt; shutting down simulator and retrying once..."
+              xcrun simctl shutdown "$id" || true
+              sleep 3
+            done
+            return 1
+          }
+          boot_simulator "$UDID"
           xcodebuild test \
             -project HermesPanel.xcodeproj \
             -scheme HermesPanel \
@@ -205,8 +229,20 @@ jobs:
         run: |
           DEVICE=$(xcrun simctl list devices available | grep -E '^[[:space:]]+iPhone' | tail -1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
           echo "device=$DEVICE"
-          xcrun simctl boot "$DEVICE" || true
-          xcrun simctl bootstatus "$DEVICE" -b
+          boot_simulator () {
+            local id="$1"
+            for attempt in 1 2; do
+              xcrun simctl boot "$id" || true
+              if perl -e 'alarm shift; exec @ARGV' 300 xcrun simctl bootstatus "$id" -b; then
+                return 0
+              fi
+              echo "bootstatus failed on attempt $attempt; shutting down simulator and retrying once..."
+              xcrun simctl shutdown "$id" || true
+              sleep 3
+            done
+            return 1
+          }
+          boot_simulator "$DEVICE"
           APP=build/Build/Products/Debug-iphonesimulator/HermesPanel.app
           BID=com.example.hermespanel
           xcrun simctl install "$DEVICE" "$APP"

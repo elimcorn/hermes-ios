@@ -157,6 +157,7 @@ final class ModelSwitchUITests: XCTestCase {
         XCTAssertTrue(app.scrollViews["agents.list"].waitForExistence(timeout: 5)
                       || app.otherElements["agents.list"].exists,
                       "agents list missing")
+        XCTAssertTrue(app.buttons["agents.add"].exists, "agents add button missing")
         app.buttons["返回"].tap()
 
         // MCP Servers (N-03)
@@ -166,6 +167,7 @@ final class ModelSwitchUITests: XCTestCase {
         XCTAssertTrue(app.scrollViews["mcp.list"].waitForExistence(timeout: 5)
                       || app.otherElements["mcp.list"].exists,
                       "mcp list missing")
+        XCTAssertTrue(app.buttons["mcp.add"].exists, "mcp add button missing")
         app.buttons["返回"].tap()
 
         // Memory (N-04 / N-05)

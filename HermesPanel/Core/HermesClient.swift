@@ -938,6 +938,330 @@ final class HermesClient {
         }
     }
 
+    // MARK: - 1.27 Endpoints (Agents CRUD / MCP Servers CRUD + N-31 Diagnostics)
+
+    /// Sends a JSON request and records `.http` / `.transport` diagnostics without logging bodies or secrets (N-31).
+    private func sendJSONRequest(url: URL,
+                                 token: String,
+                                 method: String,
+                                 body: Data? = nil) async throws -> (Int, Data) {
+        var req = request(url: url, token: token, method: method)
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = body
+        }
+        let start = Date()
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: req)
+        } catch {
+            Diagnostics.shared.record(.transport, duration: Date().timeIntervalSince(start))
+            throw HermesError.transport(Self.describe(error))
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        Diagnostics.shared.record(.http, status: status, duration: Date().timeIntervalSince(start))
+        return (status, data)
+    }
+
+    // MARK: Agents CRUD (N-13 / N-14)
+
+    static func encodeAgentCreateBody(_ req: AgentCreateRequest) throws -> Data {
+        var payload: [String: Any] = [
+            "name": req.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        ]
+        if let dn = req.displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !dn.isEmpty {
+            payload["display_name"] = dn
+        }
+        if let desc = req.description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
+            payload["description"] = desc
+        }
+        if let clone = req.cloneFrom?.trimmingCharacters(in: .whitespacesAndNewlines), !clone.isEmpty {
+            payload["clone_from"] = clone
+        }
+        if req.noSkills {
+            payload["no_skills"] = true
+        }
+        if let provider = req.provider?.trimmingCharacters(in: .whitespacesAndNewlines), !provider.isEmpty {
+            payload["provider"] = provider
+        }
+        if let model = req.model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+            payload["model"] = model
+        }
+        return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+    }
+
+    static func encodeAgentUpdateBody(_ req: AgentUpdateRequest) throws -> Data {
+        var payload: [String: Any] = [:]
+        if let dn = req.displayName {
+            payload["display_name"] = dn.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let desc = req.description {
+            payload["description"] = desc.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let provider = req.provider?.trimmingCharacters(in: .whitespacesAndNewlines), !provider.isEmpty {
+            payload["provider"] = provider
+        }
+        if let model = req.model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+            payload["model"] = model
+        }
+        return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+    }
+
+    private struct AgentMutationEnvelope: Decodable {
+        var ok: Bool?
+        var agent: AgentInfo?
+    }
+
+    static func decodeAgentMutationResponse(status: Int, data: Data) -> Result<AgentInfo, HermesError> {
+        if status == 401 {
+            return .failure(.server(status: 401, message: "访问密钥无效或未鉴权"))
+        }
+        if (200...299).contains(status) {
+            if let env = try? JSONDecoder().decode(AgentMutationEnvelope.self, from: data),
+               let agent = env.agent {
+                return .success(agent)
+            }
+            if let agent = try? JSONDecoder().decode(AgentInfo.self, from: data) {
+                return .success(agent)
+            }
+            return .failure(.decode("无法解析网关返回的智能体信息"))
+        }
+        return .failure(.server(status: status, message: errorMessage(data)))
+    }
+
+    static func decodeAgentDeleteResponse(status: Int,
+                                          data: Data,
+                                          fallbackName: String) -> Result<AgentDeleteOutcome, HermesError> {
+        if status == 401 {
+            return .failure(.server(status: 401, message: "访问密钥无效或未鉴权"))
+        }
+        if (200...299).contains(status) {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let ok = (obj["ok"] as? Bool) ?? true
+                let name = (obj["name"] as? String) ?? fallbackName
+                let pending = (obj["settlement_pending"] as? Bool) ?? false
+                let retryCmd = obj["retry_command"] as? String
+                return .success(AgentDeleteOutcome(ok: ok, name: name, settlementPending: pending, retryCommand: retryCmd))
+            }
+            return .success(AgentDeleteOutcome(ok: true, name: fallbackName))
+        }
+        return .failure(.server(status: status, message: errorMessage(data)))
+    }
+
+    func createAgent(base: String,
+                     token: String,
+                     path: String = "/v1/agents",
+                     request payload: AgentCreateRequest) async throws -> AgentInfo {
+        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
+        let body = try Self.encodeAgentCreateBody(payload)
+        let (status, data) = try await sendJSONRequest(url: url, token: token, method: "POST", body: body)
+        switch Self.decodeAgentMutationResponse(status: status, data: data) {
+        case let .success(agent): return agent
+        case let .failure(error): throw error
+        }
+    }
+
+    func updateAgent(base: String,
+                     token: String,
+                     path: String,
+                     request payload: AgentUpdateRequest) async throws -> AgentInfo {
+        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
+        let body = try Self.encodeAgentUpdateBody(payload)
+        let (status, data) = try await sendJSONRequest(url: url, token: token, method: "PATCH", body: body)
+        switch Self.decodeAgentMutationResponse(status: status, data: data) {
+        case let .success(agent): return agent
+        case let .failure(error): throw error
+        }
+    }
+
+    func deleteAgent(base: String,
+                     token: String,
+                     path: String,
+                     name: String) async throws -> AgentDeleteOutcome {
+        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
+        let (status, data) = try await sendJSONRequest(url: url, token: token, method: "DELETE", body: nil)
+        switch Self.decodeAgentDeleteResponse(status: status, data: data, fallbackName: name) {
+        case let .success(outcome): return outcome
+        case let .failure(error): throw error
+        }
+    }
+
+    // MARK: MCP Servers CRUD (N-15 / N-16)
+
+    /// Parses multi-line `KEY=VALUE` (`env`) or `Name: value` (`headers`) input.
+    /// Never echoes secret values in error messages.
+    static func parseMCPKeyValueLines(_ raw: String, separator: Character) -> Result<[String: String], HermesError> {
+        var result: [String: String] = [:]
+        let lines = raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        for (idx, line) in lines.enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            guard let sepIdx = trimmed.firstIndex(of: separator) else {
+                let hint = separator == "=" ? "KEY=VALUE" : "Name: value"
+                return .failure(.server(status: 400, message: "第 \(idx + 1) 行格式错误，请使用 \(hint)"))
+            }
+            let key = String(trimmed[..<sepIdx]).trimmingCharacters(in: .whitespaces)
+            let value = String(trimmed[trimmed.index(after: sepIdx)...]).trimmingCharacters(in: .whitespaces)
+            if key.isEmpty {
+                let hint = separator == "=" ? "环境变量名" : "请求头名"
+                return .failure(.server(status: 400, message: "第 \(idx + 1) 行缺少\(hint)"))
+            }
+            result[key] = value
+        }
+        return .success(result)
+    }
+
+    static func parseMCPStringList(_ raw: String) -> [String] {
+        raw.replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: CharacterSet(charactersIn: ",\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    static func encodeMCPServerCreateBody(_ req: MCPServerCreateRequest) throws -> Data {
+        var payload: [String: Any] = [
+            "name": req.name.trimmingCharacters(in: .whitespacesAndNewlines),
+            "transport": req.transport.trimmingCharacters(in: .whitespacesAndNewlines),
+            "enabled": req.enabled
+        ]
+        if let url = req.url?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty {
+            payload["url"] = url
+        }
+        if let command = req.command?.trimmingCharacters(in: .whitespacesAndNewlines), !command.isEmpty {
+            payload["command"] = command
+        }
+        if !req.args.isEmpty {
+            payload["args"] = req.args
+        }
+        if let env = req.env, !env.isEmpty {
+            payload["env"] = env
+        }
+        if let headers = req.headers, !headers.isEmpty {
+            payload["headers"] = headers
+        }
+        if !req.toolsInclude.isEmpty {
+            payload["tools_include"] = req.toolsInclude
+        }
+        if !req.toolsExclude.isEmpty {
+            payload["tools_exclude"] = req.toolsExclude
+        }
+        return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+    }
+
+    /// Encodes `PATCH /v1/mcp/servers/{server_name}`.
+    /// - Toggle-only calls pass only `enabled`, producing `{"enabled": bool}`.
+    /// - `env == nil` / `headers == nil` are omitted so existing gateway values are preserved.
+    /// - `env == [:]` / `headers == [:]` are encoded as `{}` to clear existing values.
+    static func encodeMCPServerUpdateBody(_ req: MCPServerUpdateRequest) throws -> Data {
+        var payload: [String: Any] = [:]
+        if let transport = req.transport?.trimmingCharacters(in: .whitespacesAndNewlines), !transport.isEmpty {
+            payload["transport"] = transport
+        }
+        if let url = req.url {
+            payload["url"] = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let command = req.command {
+            payload["command"] = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let args = req.args {
+            payload["args"] = args
+        }
+        if let env = req.env {
+            payload["env"] = env
+        }
+        if let headers = req.headers {
+            payload["headers"] = headers
+        }
+        if let enabled = req.enabled {
+            payload["enabled"] = enabled
+        }
+        if let toolsInclude = req.toolsInclude {
+            payload["tools_include"] = toolsInclude
+        }
+        if let toolsExclude = req.toolsExclude {
+            payload["tools_exclude"] = toolsExclude
+        }
+        return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+    }
+
+    private struct MCPServerMutationEnvelope: Decodable {
+        var ok: Bool?
+        var server: MCPServerInfo?
+    }
+
+    static func decodeMCPServerMutationResponse(status: Int, data: Data) -> Result<MCPServerInfo, HermesError> {
+        if status == 401 {
+            return .failure(.server(status: 401, message: "访问密钥无效或未鉴权"))
+        }
+        if (200...299).contains(status) {
+            if let env = try? JSONDecoder().decode(MCPServerMutationEnvelope.self, from: data),
+               let server = env.server {
+                return .success(server)
+            }
+            if let server = try? JSONDecoder().decode(MCPServerInfo.self, from: data) {
+                return .success(server)
+            }
+            return .failure(.decode("无法解析网关返回的 MCP 服务器信息"))
+        }
+        return .failure(.server(status: status, message: errorMessage(data)))
+    }
+
+    static func decodeMCPServerDeleteResponse(status: Int,
+                                              data: Data,
+                                              fallbackName: String) -> Result<MCPServerDeleteOutcome, HermesError> {
+        if status == 401 {
+            return .failure(.server(status: 401, message: "访问密钥无效或未鉴权"))
+        }
+        if (200...299).contains(status) {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let ok = (obj["ok"] as? Bool) ?? true
+                let name = (obj["name"] as? String) ?? fallbackName
+                return .success(MCPServerDeleteOutcome(ok: ok, name: name))
+            }
+            return .success(MCPServerDeleteOutcome(ok: true, name: fallbackName))
+        }
+        return .failure(.server(status: status, message: errorMessage(data)))
+    }
+
+    func createMCPServer(base: String,
+                         token: String,
+                         path: String = "/v1/mcp/servers",
+                         request payload: MCPServerCreateRequest) async throws -> MCPServerInfo {
+        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
+        let body = try Self.encodeMCPServerCreateBody(payload)
+        let (status, data) = try await sendJSONRequest(url: url, token: token, method: "POST", body: body)
+        switch Self.decodeMCPServerMutationResponse(status: status, data: data) {
+        case let .success(server): return server
+        case let .failure(error): throw error
+        }
+    }
+
+    func updateMCPServer(base: String,
+                         token: String,
+                         path: String,
+                         request payload: MCPServerUpdateRequest) async throws -> MCPServerInfo {
+        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
+        let body = try Self.encodeMCPServerUpdateBody(payload)
+        let (status, data) = try await sendJSONRequest(url: url, token: token, method: "PATCH", body: body)
+        switch Self.decodeMCPServerMutationResponse(status: status, data: data) {
+        case let .success(server): return server
+        case let .failure(error): throw error
+        }
+    }
+
+    func deleteMCPServer(base: String,
+                         token: String,
+                         path: String,
+                         name: String) async throws -> MCPServerDeleteOutcome {
+        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
+        let (status, data) = try await sendJSONRequest(url: url, token: token, method: "DELETE", body: nil)
+        switch Self.decodeMCPServerDeleteResponse(status: status, data: data, fallbackName: name) {
+        case let .success(outcome): return outcome
+        case let .failure(error): throw error
+        }
+    }
+
     static func errorMessage(_ data: Data) -> String {
         if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if let error = object["error"] as? [String: Any], let message = error["message"] as? String {

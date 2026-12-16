@@ -696,6 +696,7 @@ struct MCPServerInfo: Identifiable, Codable, Equatable, Hashable {
     var transport: String
     var url: String?
     var command: String?
+    var args: [String]
     var hasEnv: Bool
     var hasHeaders: Bool
     var toolsInclude: [String]
@@ -729,6 +730,7 @@ struct MCPServerInfo: Identifiable, Codable, Equatable, Hashable {
         case transport
         case url
         case command
+        case args
         case hasEnv = "has_env"
         case hasHeaders = "has_headers"
         case toolsInclude = "tools_include"
@@ -741,6 +743,7 @@ struct MCPServerInfo: Identifiable, Codable, Equatable, Hashable {
          transport: String = "stdio",
          url: String? = nil,
          command: String? = nil,
+         args: [String] = [],
          hasEnv: Bool = false,
          hasHeaders: Bool = false,
          toolsInclude: [String] = [],
@@ -751,6 +754,7 @@ struct MCPServerInfo: Identifiable, Codable, Equatable, Hashable {
         self.transport = transport
         self.url = url
         self.command = command
+        self.args = args
         self.hasEnv = hasEnv
         self.hasHeaders = hasHeaders
         self.toolsInclude = toolsInclude
@@ -765,6 +769,7 @@ struct MCPServerInfo: Identifiable, Codable, Equatable, Hashable {
         transport = (try c.decodeIfPresent(String.self, forKey: .transport)) ?? "unknown"
         url = try c.decodeIfPresent(String.self, forKey: .url)
         command = try c.decodeIfPresent(String.self, forKey: .command)
+        args = (try c.decodeIfPresent([String].self, forKey: .args)) ?? []
         hasEnv = (try c.decodeIfPresent(Bool.self, forKey: .hasEnv)) ?? false
         hasHeaders = (try c.decodeIfPresent(Bool.self, forKey: .hasHeaders)) ?? false
         toolsInclude = (try c.decodeIfPresent([String].self, forKey: .toolsInclude)) ?? []
@@ -815,6 +820,11 @@ struct MemoryFile: Identifiable, Codable, Equatable, Hashable {
         MemoryEntryParser.split(content)
     }
 
+    /// N-17: entries preserving exact raw text between `§` delimiter lines for `old_text` matching.
+    var rawEntries: [MemoryEntry] {
+        MemoryEntryParser.splitRaw(content)
+    }
+
     var charCount: Int {
         content.count
     }
@@ -847,21 +857,32 @@ struct MemoryFile: Identifiable, Codable, Equatable, Hashable {
     }
 }
 
-/// Utilities for `§`-delimited memory entries and Beijing time formatting (N-04 / N-05).
+/// A single memory entry retaining both its exact raw text (for `old_text` matching, N-17)
+/// and its trimmed display text.
+struct MemoryEntry: Identifiable, Equatable, Hashable {
+    var index: Int
+    var rawText: String
+    var displayText: String
+
+    var id: Int { index }
+}
+
+/// Utilities for `§`-delimited memory entries and Beijing time formatting (N-04 / N-05 / N-17).
 enum MemoryEntryParser {
-    /// Splits a memory file's raw content on standalone `§` delimiter lines,
-    /// trimming leading/trailing whitespace on each entry and dropping empty entries.
-    static func split(_ content: String) -> [String] {
+    /// N-17: Splits a memory file's raw content on standalone `§` delimiter lines,
+    /// preserving exact raw text (including leading/trailing whitespace) for `old_text` matching
+    /// while trimming only `displayText` and dropping whitespace-only entries.
+    static func splitRaw(_ content: String) -> [MemoryEntry] {
         let normalized = content.replacingOccurrences(of: "\r\n", with: "\n")
         let lines = normalized.components(separatedBy: "\n")
-        var entries: [String] = []
+        var entries: [MemoryEntry] = []
         var buffer: [String] = []
 
         func flush() {
-            let joined = buffer.joined(separator: "\n")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !joined.isEmpty {
-                entries.append(joined)
+            let raw = buffer.joined(separator: "\n")
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                entries.append(MemoryEntry(index: entries.count, rawText: raw, displayText: trimmed))
             }
             buffer.removeAll(keepingCapacity: true)
         }
@@ -875,6 +896,12 @@ enum MemoryEntryParser {
         }
         flush()
         return entries
+    }
+
+    /// Splits a memory file's raw content on standalone `§` delimiter lines,
+    /// trimming leading/trailing whitespace on each entry and dropping empty entries.
+    static func split(_ content: String) -> [String] {
+        splitRaw(content).map(\.displayText)
     }
 
     /// Rejoins trimmed non-empty entries with a standalone `§` delimiter line,
@@ -906,4 +933,65 @@ enum MemoryWriteAction: String, Codable, Equatable {
 struct MemoryWriteOutcome: Equatable {
     var ok: Bool
     var message: String?
+}
+
+
+// MARK: - 1.27 Agents & MCP CRUD Models (N-13 / N-14 / N-15 / N-16)
+
+struct AgentCreateRequest: Equatable {
+    var name: String
+    var displayName: String? = nil
+    var description: String? = nil
+    var cloneFrom: String? = nil
+    var noSkills: Bool = false
+    var provider: String? = nil
+    var model: String? = nil
+}
+
+struct AgentUpdateRequest: Equatable {
+    /// `nil` omits the field; `""` explicitly clears it on the gateway.
+    var displayName: String? = nil
+    /// `nil` omits the field; `""` explicitly clears it on the gateway.
+    var description: String? = nil
+    var provider: String? = nil
+    var model: String? = nil
+}
+
+struct AgentDeleteOutcome: Equatable {
+    var ok: Bool
+    var name: String
+    var settlementPending: Bool = false
+    var retryCommand: String? = nil
+}
+
+struct MCPServerCreateRequest: Equatable {
+    var name: String
+    var transport: String = "http"
+    var url: String? = nil
+    var command: String? = nil
+    var args: [String] = []
+    var env: [String: String]? = nil
+    var headers: [String: String]? = nil
+    var enabled: Bool = true
+    var toolsInclude: [String] = []
+    var toolsExclude: [String] = []
+}
+
+struct MCPServerUpdateRequest: Equatable {
+    var transport: String? = nil
+    var url: String? = nil
+    var command: String? = nil
+    var args: [String]? = nil
+    /// `nil` omits `env` (preserving existing values on gateway); `[:]` sends `{}` to clear.
+    var env: [String: String]? = nil
+    /// `nil` omits `headers` (preserving existing values on gateway); `[:]` sends `{}` to clear.
+    var headers: [String: String]? = nil
+    var enabled: Bool? = nil
+    var toolsInclude: [String]? = nil
+    var toolsExclude: [String]? = nil
+}
+
+struct MCPServerDeleteOutcome: Equatable {
+    var ok: Bool
+    var name: String
 }
