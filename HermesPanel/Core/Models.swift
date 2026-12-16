@@ -995,3 +995,26 @@ struct MCPServerDeleteOutcome: Equatable {
     var ok: Bool
     var name: String
 }
+
+
+// MARK: - 1.28 MCP Probe Models (C-05)
+
+struct MCPProbeTool: Identifiable, Equatable, Hashable {
+    var name: String
+    var description: String?
+
+    var id: String { name }
+}
+
+struct MCPProbeResult: Equatable {
+    var ok: Bool
+    var name: String
+    var transport: String
+    var enabled: Bool
+    var reachable: Bool
+    var latencyMs: Int
+    var toolCount: Int
+    var tools: [MCPProbeTool]
+    var errorMessage: String?
+    var errorType: String?
+}

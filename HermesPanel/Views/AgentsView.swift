@@ -559,7 +559,7 @@ private struct AgentEditorSheet: View {
             content()
             if let hint, !hint.isEmpty {
                 Text(hint)
-                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                    .ccText(font: .cc.xs, color: .cc.mutedForeground)
             }
         }
     }

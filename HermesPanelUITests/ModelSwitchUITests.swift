@@ -177,6 +177,7 @@ final class ModelSwitchUITests: XCTestCase {
         XCTAssertTrue(app.buttons["memory.tab.memory"].waitForExistence(timeout: 5), "memory tab missing")
         XCTAssertTrue(app.buttons["memory.tab.user"].exists, "user profile tab missing")
         XCTAssertTrue(app.buttons["memory.add"].exists, "memory add button missing")
+        XCTAssertTrue(app.textFields["memory.search"].exists, "memory search field missing")
         app.buttons["memory.tab.user"].tap()
         app.buttons["返回"].tap()
     }

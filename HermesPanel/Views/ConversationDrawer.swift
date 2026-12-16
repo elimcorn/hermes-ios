@@ -76,12 +76,11 @@ struct ConversationDrawer: View {
             if !selectMode {
                 Button(action: onNew) {
                     HStack(spacing: 8) {
-                        PikaIcon(PikaIcon.Name.plus, size: 15, color: .cc.foreground)
                         Text("新建对话")
                             .ccText(font: .cc.baseBold, color: .cc.foreground)
                         Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 14)
                     .frame(height: 42)
                     .background(
                         RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card)
@@ -215,7 +214,6 @@ struct ConversationDrawer: View {
                         }
                     } label: {
                         HStack(spacing: 8) {
-                            PikaIcon(PikaIcon.Name.listChecklist, size: 15, color: .cc.foreground)
                             Text("管理对话")
                                 .ccText(font: .cc.baseBold, color: .cc.foreground)
                             Spacer(minLength: 0)
@@ -224,7 +222,7 @@ struct ConversationDrawer: View {
                                     .ccText(font: .cc.sm, color: .cc.mutedForeground)
                             }
                         }
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 14)
                         .frame(height: 42)
                         .background(
                             RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card)

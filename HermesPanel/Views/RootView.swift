@@ -4,6 +4,7 @@ import ChunUI
 
 struct RootView: View {
     @EnvironmentObject private var store: AppStore
+    @ObservedObject private var appLock = AppLockManager.shared
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var sizeClass
     /// On iPad (regular width) the drawer stays pinned beside the chat.
@@ -118,6 +119,17 @@ struct RootView: View {
                 Self.applyWindowAppearance(store.appearance)
             }
             store.handleScenePhase(phase)
+            switch phase {
+            case .active: appLock.handleScenePhase("active")
+            case .inactive: appLock.handleScenePhase("inactive")
+            case .background: appLock.handleScenePhase("background")
+            @unknown default: break
+            }
+        }
+        .overlay {
+            if appLock.privacyShieldVisible || appLock.isLocked {
+                appLockOverlay
+            }
         }
         .onPreferenceChange(CellFramePreferenceKey.self) { frames = $0 }
         .onAppear {
@@ -141,6 +153,40 @@ struct RootView: View {
                                       anchor: CGRect(x: 0, y: 150, width: 280, height: 42))
                 }
             }
+        }
+    }
+
+    private var appLockOverlay: some View {
+        ZStack {
+            Color.cc.background.ignoresSafeArea()
+            VStack(spacing: 16) {
+                AvatarView(size: 56, isStreaming: false)
+                Text("Hermes Panel 已锁定")
+                    .ccText(font: .cc.lgBold, color: .cc.foreground)
+                if let err = appLock.authError, !err.isEmpty {
+                    Text(err)
+                        .ccText(font: .cc.sm, color: .cc.destructive)
+                }
+                if !appLock.privacyShieldVisible {
+                    Button {
+                        Task { await appLock.unlock() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "lock.open.fill")
+                                .font(.system(size: 14, weight: .semibold))
+                            Text(appLock.authenticating ? "验证中…" : "使用 \(appLock.biometricLabel) 解锁")
+                                .ccText(font: .cc.baseBold, color: .cc.primaryForeground)
+                        }
+                        .padding(.horizontal, 20)
+                        .frame(height: 44)
+                        .background(Capsule().fill(Color.cc.primary))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(appLock.authenticating)
+                    .accessibilityIdentifier("applock.unlock")
+                }
+            }
+            .padding(24)
         }
     }
 

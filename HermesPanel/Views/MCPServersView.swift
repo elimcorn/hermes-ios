@@ -12,6 +12,12 @@ struct MCPServersView: View {
         store.gatewayCapabilities.mcpWrite
     }
 
+    private var canProbe: Bool {
+        store.gatewayCapabilities.mcpProbe
+    }
+
+    @State private var expandedProbeTools: Set<String> = []
+
     var body: some View {
         VStack(spacing: 0) {
             headerBar
@@ -180,38 +186,72 @@ struct MCPServersView: View {
                 .padding(.leading, 32)
             }
 
-            if canWrite {
+            if canWrite || canProbe {
+                let isProbing = store.mcpProbingNames.contains(server.name)
                 HStack(spacing: 16) {
-                    Button {
-                        presentEditor(existing: server)
-                    } label: {
-                        HStack(spacing: 4) {
-                            PikaIcon(PikaIcon.Name.edit, size: 13, color: .cc.mutedForeground)
-                            Text("编辑")
-                                .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                    if canProbe {
+                        Button {
+                            Task {
+                                if let err = await store.probeMCPServer(name: server.name) {
+                                    CCToastCenter.shared.show(.error, err)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isProbing {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "bolt.horizontal.circle")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(Color.cc.primary)
+                                }
+                                Text(isProbing ? "探测中…" : "测试连接")
+                                    .ccText(font: .cc.sm, color: .cc.primary)
+                            }
                         }
+                        .buttonStyle(.plain)
+                        .disabled(isProbing || store.mcpServersSaving)
+                        .accessibilityIdentifier("mcp.probe.\(server.name)")
                     }
-                    .buttonStyle(.plain)
-                    .disabled(store.mcpServersSaving || isToggling)
-                    .accessibilityIdentifier("mcp.edit.\(server.name)")
 
-                    Button {
-                        confirmDelete(server)
-                    } label: {
-                        HStack(spacing: 4) {
-                            PikaIcon(PikaIcon.Name.trash, size: 13, color: .cc.destructive)
-                            Text("删除")
-                                .ccText(font: .cc.sm, color: .cc.destructive)
+                    if canWrite {
+                        Button {
+                            presentEditor(existing: server)
+                        } label: {
+                            HStack(spacing: 4) {
+                                PikaIcon(PikaIcon.Name.edit, size: 13, color: .cc.mutedForeground)
+                                Text("编辑")
+                                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                            }
                         }
+                        .buttonStyle(.plain)
+                        .disabled(store.mcpServersSaving || isToggling)
+                        .accessibilityIdentifier("mcp.edit.\(server.name)")
+
+                        Button {
+                            confirmDelete(server)
+                        } label: {
+                            HStack(spacing: 4) {
+                                PikaIcon(PikaIcon.Name.trash, size: 13, color: .cc.destructive)
+                                Text("删除")
+                                    .ccText(font: .cc.sm, color: .cc.destructive)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.mcpServersSaving || isToggling)
+                        .accessibilityIdentifier("mcp.delete.\(server.name)")
                     }
-                    .buttonStyle(.plain)
-                    .disabled(store.mcpServersSaving || isToggling)
-                    .accessibilityIdentifier("mcp.delete.\(server.name)")
 
                     Spacer(minLength: 0)
                 }
                 .padding(.leading, 32)
                 .padding(.top, 2)
+            }
+
+            if let probe = store.mcpProbeResults[server.name] {
+                probeResultCard(probe)
+                    .padding(.leading, 32)
+                    .padding(.top, 4)
             }
         }
         .padding(.horizontal, 16)
@@ -270,6 +310,57 @@ struct MCPServersView: View {
                 }
             ]
         )
+    }
+
+    private func probeResultCard(_ result: MCPProbeResult) -> some View {
+        let isExpanded = expandedProbeTools.contains(result.name)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(result.reachable ? Color.cc.success : Color.cc.destructive)
+                    .frame(width: 7, height: 7)
+                if result.reachable {
+                    Text("已连接 · \(result.latencyMs)ms · \(result.toolCount) 个工具")
+                        .ccText(font: .cc.xs, color: .cc.success)
+                } else {
+                    Text(result.errorMessage ?? "连接不可达")
+                        .ccText(font: .cc.xs, color: .cc.destructive)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                if result.reachable && !result.tools.isEmpty {
+                    Button(isExpanded ? "收起工具" : "查看工具") {
+                        if isExpanded {
+                            expandedProbeTools.remove(result.name)
+                        } else {
+                            expandedProbeTools.insert(result.name)
+                        }
+                    }
+                    .font(.cc.xs)
+                    .foregroundStyle(Color.cc.primary)
+                    .buttonStyle(.plain)
+                }
+            }
+            if isExpanded && !result.tools.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(result.tools) { tool in
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(tool.name)
+                                .font(.cc.mono(11.5))
+                                .foregroundStyle(Color.cc.foreground)
+                            if let desc = tool.description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
+                                Text(desc)
+                                    .ccText(font: .cc.xs, color: .cc.mutedForeground)
+                                    .lineLimit(2)
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.cc.muted.opacity(0.65)))
     }
 
     // MARK: - Helpers & States
@@ -634,7 +725,7 @@ private struct MCPServerEditorSheet: View {
             content()
             if let hint, !hint.isEmpty {
                 Text(hint)
-                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                    .ccText(font: .cc.xs, color: .cc.mutedForeground)
             }
         }
     }

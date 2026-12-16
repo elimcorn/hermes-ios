@@ -9,6 +9,7 @@ import ChunUI
 /// imperative BottomAlert confirmations, and UIKit share sheets.
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
+    @ObservedObject private var appLock = AppLockManager.shared
 
     @State private var route: Route = .root
     @State private var showBackupPicker = false
@@ -247,6 +248,43 @@ struct SettingsView: View {
                             items: AppAppearance.allCases.map { ($0, $0.title) }
                         )
                         .accessibilityIdentifier("settings.appearance")
+                    }
+
+                    if appLock.canUseAppLock {
+                        CCFormSection("安全") {
+                            HStack(spacing: 12) {
+                                Image(systemName: "faceid")
+                                    .font(.system(size: 18, weight: .regular))
+                                    .foregroundStyle(Color.cc.primary)
+                                    .frame(width: 24, height: 24)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("应用锁")
+                                        .ccText(font: .cc.baseBold, color: .cc.foreground)
+                                    Text("切回前台时使用 \(appLock.biometricLabel) 验证")
+                                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                                }
+                                Spacer(minLength: 8)
+                                Toggle("", isOn: Binding(
+                                    get: { appLock.isEnabled },
+                                    set: { newValue in
+                                        Task {
+                                            let ok = await appLock.setEnabled(newValue)
+                                            if ok {
+                                                CCToastCenter.shared.show(.success, newValue ? "已开启应用锁" : "已关闭应用锁")
+                                            } else if let err = appLock.authError {
+                                                CCToastCenter.shared.show(.error, err)
+                                            }
+                                        }
+                                    }
+                                ))
+                                .labelsHidden()
+                                .tint(Color.cc.primary)
+                                .accessibilityIdentifier("settings.applock")
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .frame(minHeight: 52)
+                        }
                     }
 
                     // 2. 服务器

@@ -34,6 +34,7 @@ struct MessageBubble: View {
     var highlighted: Bool = false
 
     /// nil = follow the default (open while running, collapsed once finished).
+    @ObservedObject private var speaker = SpeechSpeaker.shared
     @State private var expanded: Bool?
     /// nil = follow the default (open while streaming with no answer text yet, collapsed once answer arrives).
     @State private var reasoningExpanded: Bool?
@@ -79,6 +80,25 @@ struct MessageBubble: View {
 
                 if message.failed { failureBlock }
 
+                if !isUser && speaker.speakingMessageID == message.id {
+                    Button {
+                        speaker.stop()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "stop.circle.fill")
+                                .font(.system(size: 13))
+                            Text("停止朗读")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Theme.accent.opacity(0.12)))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("message.speech.stop")
+                }
+
                 metadataRow
             }
             .padding(.horizontal, 12)
@@ -109,6 +129,15 @@ struct MessageBubble: View {
                 if isUser, let onEdit {
                     Button(action: onEdit) {
                         Label("编辑并重发", systemImage: "pencil")
+                    }
+                }
+                if !isUser, !isStreaming, !SpeechSpeaker.plainTextForSpeech(effectiveText).isEmpty {
+                    let isSpeakingThis = speaker.speakingMessageID == message.id
+                    Button {
+                        speaker.toggle(messageID: message.id, markdownText: effectiveText)
+                    } label: {
+                        Label(isSpeakingThis ? "停止朗读" : "朗读",
+                              systemImage: isSpeakingThis ? "stop.circle" : "speaker.wave.2")
                     }
                 }
                 if !isUser, !isStreaming, let onRegenerate {

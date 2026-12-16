@@ -7,13 +7,24 @@ struct MemoryView: View {
     let onBack: () -> Void
 
     @State private var selectedTarget: MemoryTarget = .memory
+    @State private var searchQuery = ""
 
     private var currentFile: MemoryFile {
         store.memoryFile(for: selectedTarget)
     }
 
-    private var entries: [MemoryEntry] {
+    private var allEntries: [MemoryEntry] {
         currentFile.rawEntries
+    }
+
+    private var trimmedSearch: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var entries: [MemoryEntry] {
+        let q = trimmedSearch
+        guard !q.isEmpty else { return allEntries }
+        return allEntries.filter { $0.displayText.localizedCaseInsensitiveContains(q) }
     }
 
     private var canWrite: Bool {
@@ -32,6 +43,8 @@ struct MemoryView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     tabBar
 
+                    searchBar
+
                     Text("记忆是网关 Agent 长期保留的事实，修改会影响后续对话。")
                         .ccText(font: .cc.sm, color: .cc.mutedForeground)
                         .fixedSize(horizontal: false, vertical: true)
@@ -44,10 +57,12 @@ struct MemoryView: View {
 
                     if store.memoryLoading && !store.memoryLoaded {
                         loadingCard
-                    } else if !currentFile.exists && entries.isEmpty {
+                    } else if !currentFile.exists && allEntries.isEmpty {
                         emptyCard(title: "尚未创建", detail: "\(currentFile.filename) 尚未在网关创建。")
-                    } else if entries.isEmpty {
+                    } else if allEntries.isEmpty {
                         emptyCard(title: "暂无记忆", detail: "当前文件没有已保存的条目。")
+                    } else if entries.isEmpty {
+                        emptyCard(title: "无匹配条目", detail: "未找到包含「\(trimmedSearch)」的条目。")
                     } else {
                         VStack(spacing: 10) {
                             ForEach(entries) { entry in
@@ -140,17 +155,51 @@ struct MemoryView: View {
         .accessibilityIdentifier(identifier)
     }
 
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            PikaIcon(PikaIcon.Name.search, size: 15, color: .cc.mutedForeground)
+            TextField("搜索\(selectedTarget.title)条目", text: $searchQuery)
+                .font(.cc.base)
+                .foregroundStyle(Color.cc.foreground)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .accessibilityIdentifier("memory.search")
+            if !searchQuery.isEmpty {
+                Button {
+                    searchQuery = ""
+                } label: {
+                    PikaIcon(PikaIcon.Name.close, size: 14, color: .cc.mutedForeground)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 40)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.input))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
+    }
+
+    private var statsText: String {
+        let formattedChars = NumberFormatter.localizedString(from: NSNumber(value: currentFile.charCount), number: .decimal)
+        if trimmedSearch.isEmpty {
+            return "\(allEntries.count) 条 · \(formattedChars) 字"
+        }
+        return "匹配 \(entries.count) / \(allEntries.count) 条 · \(formattedChars) 字"
+    }
+
     private var metaHeader: some View {
         HStack(spacing: 8) {
-            if let updatedAt = currentFile.updatedAt {
-                Text("更新于 北京时间 \(MemoryEntryParser.formatBeijingTime(updatedAt))")
-                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 4)
-            Text("字数 \(currentFile.charCount) / \(selectedTarget.softCharLimit)")
+            Text(statsText)
                 .ccText(font: .cc.sm, color: isNearCharLimit ? .cc.warning : .cc.mutedForeground)
                 .lineLimit(1)
+                .accessibilityIdentifier("memory.stats")
+            Spacer(minLength: 4)
+            if let updatedAt = currentFile.updatedAt {
+                Text("北京时间 \(MemoryEntryParser.formatBeijingTime(updatedAt))")
+                    .ccText(font: .cc.xs, color: .cc.mutedForeground)
+                    .lineLimit(1)
+            }
         }
     }
 
@@ -158,8 +207,9 @@ struct MemoryView: View {
 
     private func entryCard(_ entry: MemoryEntry) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(entry.displayText)
-                .ccText(font: .cc.base, color: .cc.foreground)
+            highlightedText(entry.displayText, query: trimmedSearch)
+                .font(.cc.base)
+                .foregroundStyle(Color.cc.foreground)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -204,6 +254,20 @@ struct MemoryView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("memory.row.\(entry.index)")
+    }
+
+    private func highlightedText(_ source: String, query: String) -> Text {
+        guard !query.isEmpty else { return Text(source) }
+        var attributed = AttributedString(source)
+        var searchStart = source.startIndex
+        while let range = source.range(of: query, options: [.caseInsensitive], range: searchStart..<source.endIndex) {
+            if let attrRange = Range(range, in: attributed) {
+                attributed[attrRange].foregroundColor = Color.cc.primary
+                attributed[attrRange].backgroundColor = Color.cc.primary.opacity(0.16)
+            }
+            searchStart = range.upperBound
+        }
+        return Text(attributed)
     }
 
     // MARK: - Write Actions (N-05)

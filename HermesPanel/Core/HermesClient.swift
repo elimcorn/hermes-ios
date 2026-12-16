@@ -12,7 +12,6 @@ enum HermesError: LocalizedError {
     case badURL
     case server(status: Int, message: String)
     case transport(String)
-    case decode(String)
 
     var errorDescription: String? {
         switch self {
@@ -22,8 +21,6 @@ enum HermesError: LocalizedError {
             let detail = message.isEmpty ? "请求失败" : message
             return "服务器返回 \(status)：\(detail)"
         case let .transport(message):
-            return message
-        case let .decode(message):
             return message
         }
     }
@@ -1261,6 +1258,159 @@ final class HermesClient {
         let (status, data) = try await sendJSONRequest(url: url, token: token, method: "DELETE", body: nil)
         switch Self.decodeMCPServerDeleteResponse(status: status, data: data, fallbackName: name) {
         case let .success(outcome): return outcome
+        case let .failure(error): throw error
+        }
+    }
+
+    // MARK: - 1.28 Endpoints (Skill Detail/Config & MCP Probe — C-04 / C-05)
+
+    private static func parseSkillConfigMap(_ raw: [String: Any]?) -> [String: SkillConfigEntry] {
+        guard let raw else { return [:] }
+        var out: [String: SkillConfigEntry] = [:]
+        for (key, value) in raw {
+            guard let dict = value as? [String: Any] else { continue }
+            let isSecret = (dict["is_secret"] as? Bool) == true
+            let isDefault = (dict["is_default"] as? Bool) == true
+            let hasValue = (dict["has_value"] as? Bool) == true
+            let parsedVal: SkillConfigValue = isSecret ? .null : SkillConfigValue.fromAny(dict["value"])
+            out[key] = SkillConfigEntry(value: parsedVal, isDefault: isDefault, isSecret: isSecret, hasValue: hasValue)
+        }
+        return out
+    }
+
+    static func decodeSkillDetailResponse(status: Int, data: Data) -> Result<SkillDetail, HermesError> {
+        if status == 401 {
+            return .failure(.server(status: 401, message: "访问密钥无效或未鉴权"))
+        }
+        guard (200...299).contains(status) else {
+            return .failure(.server(status: status, message: errorMessage(data)))
+        }
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .failure(.decode("无法解析技能详情响应"))
+        }
+        let obj = (root["skill"] as? [String: Any]) ?? root
+        guard let name = obj["name"] as? String else {
+            return .failure(.decode("技能详情缺少名称"))
+        }
+        var vars: [SkillConfigVar] = []
+        if let rawVars = obj["config_vars"] as? [[String: Any]] {
+            for item in rawVars {
+                guard let key = item["key"] as? String, !key.isEmpty else { continue }
+                let defaultVal: SkillConfigValue? = item.keys.contains("default") && !(item["default"] is NSNull)
+                    ? SkillConfigValue.fromAny(item["default"])
+                    : nil
+                vars.append(SkillConfigVar(
+                    key: key,
+                    description: item["description"] as? String,
+                    defaultValue: defaultVal,
+                    prompt: item["prompt"] as? String
+                ))
+            }
+        }
+        let detail = SkillDetail(
+            name: name,
+            description: (obj["description"] as? String) ?? "",
+            enabled: (obj["enabled"] as? Bool) ?? true,
+            essential: (obj["essential"] as? Bool) ?? false,
+            source: obj["source"] as? String,
+            enabledSource: obj["enabled_source"] as? String,
+            configVars: vars,
+            config: parseSkillConfigMap(obj["config"] as? [String: Any])
+        )
+        return .success(detail)
+    }
+
+    static func encodeSkillConfigUpdateBody(enabled: Bool? = nil,
+                                            config: [String: SkillConfigValue]? = nil) throws -> Data {
+        var payload: [String: Any] = [:]
+        if let enabled {
+            payload["enabled"] = enabled
+        }
+        if let config {
+            var encodedConfig: [String: Any] = [:]
+            for (k, v) in config {
+                encodedConfig[k] = v.jsonObject
+            }
+            payload["config"] = encodedConfig
+        }
+        return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+    }
+
+    func fetchSkillDetail(base: String, token: String, path: String) async throws -> SkillDetail {
+        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
+        let (status, data) = try await sendJSONRequest(url: url, token: token, method: "GET", body: nil)
+        switch Self.decodeSkillDetailResponse(status: status, data: data) {
+        case let .success(detail): return detail
+        case let .failure(error): throw error
+        }
+    }
+
+    func updateSkillConfig(base: String,
+                           token: String,
+                           path: String,
+                           enabled: Bool? = nil,
+                           config: [String: SkillConfigValue]? = nil) async throws -> [String: SkillConfigEntry] {
+        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
+        let body = try Self.encodeSkillConfigUpdateBody(enabled: enabled, config: config)
+        let (status, data) = try await sendJSONRequest(url: url, token: token, method: "PATCH", body: body)
+        if status == 401 {
+            throw HermesError.server(status: 401, message: "访问密钥无效或未鉴权")
+        }
+        guard (200...299).contains(status) else {
+            throw HermesError.server(status: status, message: Self.errorMessage(data))
+        }
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return Self.parseSkillConfigMap(obj["config"] as? [String: Any])
+        }
+        return [:]
+    }
+
+    static func decodeMCPProbeResponse(status: Int,
+                                       data: Data,
+                                       fallbackName: String) -> Result<MCPProbeResult, HermesError> {
+        if status == 401 {
+            return .failure(.server(status: 401, message: "访问密钥无效或未鉴权"))
+        }
+        guard (200...299).contains(status) else {
+            return .failure(.server(status: status, message: errorMessage(data)))
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .failure(.decode("无法解析 MCP 探测结果"))
+        }
+        var tools: [MCPProbeTool] = []
+        if let rawTools = obj["tools"] as? [[String: Any]] {
+            for item in rawTools {
+                guard let toolName = item["name"] as? String, !toolName.isEmpty else { continue }
+                tools.append(MCPProbeTool(name: toolName, description: item["description"] as? String))
+            }
+        }
+        let errObj = obj["error"] as? [String: Any]
+        let result = MCPProbeResult(
+            ok: (obj["ok"] as? Bool) ?? true,
+            name: (obj["name"] as? String) ?? fallbackName,
+            transport: (obj["transport"] as? String) ?? "unknown",
+            enabled: (obj["enabled"] as? Bool) ?? true,
+            reachable: (obj["reachable"] as? Bool) == true,
+            latencyMs: (obj["latency_ms"] as? NSNumber)?.intValue ?? 0,
+            toolCount: (obj["tool_count"] as? NSNumber)?.intValue ?? tools.count,
+            tools: tools,
+            errorMessage: (errObj?["message"] as? String) ?? (obj["error"] as? String),
+            errorType: errObj?["type"] as? String
+        )
+        return .success(result)
+    }
+
+    func probeMCPServer(base: String,
+                        token: String,
+                        path: String,
+                        name: String,
+                        timeoutMs: Int = 5000) async throws -> MCPProbeResult {
+        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
+        let clamped = max(1000, min(15000, timeoutMs))
+        let body = try JSONSerialization.data(withJSONObject: ["timeout_ms": clamped], options: [.sortedKeys])
+        let (status, data) = try await sendJSONRequest(url: url, token: token, method: "POST", body: body)
+        switch Self.decodeMCPProbeResponse(status: status, data: data, fallbackName: name) {
+        case let .success(res): return res
         case let .failure(error): throw error
         }
     }

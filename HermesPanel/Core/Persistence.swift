@@ -12,6 +12,24 @@ struct SavedDraft: Codable, Equatable {
     }
 }
 
+/// Offline outgoing text message queued for retry when network recovers (C-07 / R-13).
+struct QueuedMessage: Identifiable, Codable, Equatable, Hashable {
+    var id: String = UUID().uuidString
+    var conversationID: String
+    var text: String
+    var createdAt: Date = Date()
+    var retryCount: Int = 0
+    var lastError: String? = nil
+    var failed: Bool = false
+
+    static let maxRetries = 3
+
+    var summary: String {
+        let flat = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return flat.count > 48 ? String(flat.prefix(48)) + "…" : flat
+    }
+}
+
 /// On-disk shape of the app state. Every field is optional on decode so an older
 /// build's file still loads instead of being silently discarded.
 struct PersistedState: Codable {
@@ -29,6 +47,8 @@ struct PersistedState: Codable {
     var imageTurnBudget: Int?
     /// R-08: unsent composer drafts keyed by conversation ID.
     var drafts: [String: SavedDraft]?
+    /// C-07 (R-13): offline outgoing text queue.
+    var queuedMessages: [QueuedMessage]?
 
     init(conversations: [Conversation],
          models: [ModelEntry],
@@ -39,7 +59,8 @@ struct PersistedState: Codable {
          defaultModelID: String?,
          modelOrder: [String]?,
          imageTurnBudget: Int? = nil,
-         drafts: [String: SavedDraft]? = nil) {
+         drafts: [String: SavedDraft]? = nil,
+         queuedMessages: [QueuedMessage]? = nil) {
         self.schemaVersion = Self.currentVersion
         self.conversations = conversations
         self.models = models
@@ -51,6 +72,7 @@ struct PersistedState: Codable {
         self.modelOrder = modelOrder
         self.imageTurnBudget = imageTurnBudget
         self.drafts = drafts
+        self.queuedMessages = queuedMessages
     }
 
     enum CodingKeys: String, CodingKey {
@@ -65,6 +87,7 @@ struct PersistedState: Codable {
         case modelOrder
         case imageTurnBudget
         case drafts
+        case queuedMessages
     }
 
     init(from decoder: Decoder) throws {
@@ -80,6 +103,7 @@ struct PersistedState: Codable {
         modelOrder = try container.decodeIfPresent([String].self, forKey: .modelOrder)
         imageTurnBudget = try container.decodeIfPresent(Int.self, forKey: .imageTurnBudget)
         drafts = try container.decodeIfPresent([String: SavedDraft].self, forKey: .drafts)
+        queuedMessages = try container.decodeIfPresent([QueuedMessage].self, forKey: .queuedMessages)
     }
 }
 

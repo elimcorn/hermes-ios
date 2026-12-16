@@ -1,0 +1,2947 @@
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/.github/workflows/ios.yml HermesPanel-1.28/.github/workflows/ios.yml
+--- HermesPanel-1.27/.github/workflows/ios.yml	2026-12-15 19:38:16.117946218 +0000
++++ HermesPanel-1.28/.github/workflows/ios.yml	2026-12-16 06:44:44.342406740 +0000
+@@ -16,7 +16,7 @@
+ 
+ jobs:
+   unit-tests:
+-    runs-on: macos-15-intel
++    runs-on: macos-15
+     timeout-minutes: 25
+     steps:
+       - name: Checkout repository
+@@ -57,18 +57,25 @@
+             done
+             return 1
+           }
++          BOOT_START=$(date +%s)
+           boot_simulator "$UDID"
++          BOOT_END=$(date +%s)
++          echo "Simulator boot duration: $((BOOT_END - BOOT_START))s"
++          TEST_START=$(date +%s)
+           xcodebuild test \
+             -project HermesPanel.xcodeproj \
+             -scheme HermesPanel \
+             -destination "id=$UDID" \
+             -derivedDataPath build \
+             -only-testing:HermesPanelTests \
++            -parallel-testing-enabled YES \
+             -test-timeouts-enabled YES \
+             -default-test-execution-time-allowance 120 \
+             -enableCodeCoverage YES \
+             -resultBundlePath build/unit-tests.xcresult \
+             CODE_SIGNING_ALLOWED=NO
++          TEST_END=$(date +%s)
++          echo "Unit test duration: $((TEST_END - TEST_START))s"
+ 
+       - name: Verify strict concurrency setting
+         run: "grep -q 'SWIFT_STRICT_CONCURRENCY: complete' project.yml"
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/CHANGELOG.md HermesPanel-1.28/CHANGELOG.md
+--- HermesPanel-1.27/CHANGELOG.md	2026-12-15 19:39:15.681945775 +0000
++++ HermesPanel-1.28/CHANGELOG.md	2026-12-16 06:50:48.413408367 +0000
+@@ -1,5 +1,21 @@
+ # 更新记录
+ 
++## 1.28 (Build 43) - 2026-12-16
++
++### 细节修正与 CI 修复（C-01 ～ C-03）
++- **抽屉按钮精简（C-01）**：移除「管理对话」「新建对话」文字前图标，保留 42pt 卡片、计数徽标与「系统设置」图标。
++- **左上角三条横杠按钮（C-02）**：`HamburgerButton` 改回三条等长等距同色（`Theme.textPrimary`）简洁横杠，无底卡描边，保持 ≥44×44pt 点击热区。
++- **CI 单测加速（C-03）**：`unit-tests` 切换为 arm64 `macos-15` runner，开启并行测试并打印模拟器启动与测试耗时。
++
++### 新能力与体验补全（C-04 ～ C-08 / C-10 ～ C-12）
++- **技能详情与配置编辑（C-04）**：接入 `GET/PATCH /v1/skills/{name}`，支持字符串/布尔/数字/密钥配置项编辑、恢复默认（`null`）与旧网关只读降级。
++- **MCP 服务器测试连接（C-05）**：接入 `POST /v1/mcp/servers/{name}/probe`，行内展示可达状态、耗时、工具数与可展开工具列表。
++- **多图一次发送（C-06）**：相册多选（最多 6 张）、缩略图预览与单张移除、总大小 ≤5MB 校验提示。
++- **离线发送队列（C-07）**：接入 `NWPathMonitor` 与本地持久化队列，断网文本入队并在恢复联网后按序自动重发（失败 3 次标红）。
++- **长对话分页（C-08）**：超过 200 条消息时默认渲染最近 80 条并支持顶部按页加载更早消息，搜索跳转自动展开分页。
++- **记忆搜索与条数统计（C-12）**：记忆页新增搜索过滤与关键字高亮，展示条目数与字数统计，过滤态编辑/删除保留原始文本匹配。
++- **应用锁与本机朗读（C-10 / C-11）**：新增 Face ID/设备密码应用锁与后台隐私遮罩；助手消息长按支持本机中文 TTS 朗读（自动跳过代码块与 Markdown）。
++
+ ## 1.27 (Build 42) - 2026-12-15
+ 
+ ### 交互与视觉修正（N-09 ～ N-11）
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/HermesPanel/Core/AppLockManager.swift HermesPanel-1.28/HermesPanel/Core/AppLockManager.swift
+--- HermesPanel-1.27/HermesPanel/Core/AppLockManager.swift	1970-01-01 00:00:00.000000000 +0000
++++ HermesPanel-1.28/HermesPanel/Core/AppLockManager.swift	2026-12-16 06:48:22.760407715 +0000
+@@ -0,0 +1,125 @@
++import Foundation
++import LocalAuthentication
++
++/// Biometric / device-passcode App Lock manager (C-10).
++/// Covers the app immediately when leaving `.active` so App Switcher snapshots never expose chat text,
++/// and requires authentication to enable, unlock, or disable.
++@MainActor
++final class AppLockManager: ObservableObject {
++    static let shared = AppLockManager()
++
++    private static let enabledKey = "hermes.applock.enabled"
++
++    @Published private(set) var isEnabled: Bool
++    @Published private(set) var isLocked: Bool = false
++    @Published private(set) var privacyShieldVisible: Bool = false
++    @Published private(set) var authError: String?
++    @Published private(set) var authenticating = false
++
++    private var failedAttempts = 0
++
++    init() {
++        let saved = UserDefaults.standard.bool(forKey: Self.enabledKey)
++        self.isEnabled = saved
++        self.isLocked = saved && !AppStore.isDemoMode
++    }
++
++    /// True if the device supports biometrics or device passcode authentication.
++    var canUseAppLock: Bool {
++        let context = LAContext()
++        var error: NSError?
++        return context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
++            || context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error)
++    }
++
++    var biometricLabel: String {
++        let context = LAContext()
++        var error: NSError?
++        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
++        switch context.biometryType {
++        case .faceID: return "Face ID"
++        case .touchID: return "Touch ID"
++        case .opticID: return "Optic ID"
++        default: return "设备密码"
++        }
++    }
++
++    func handleScenePhase(_ phase: String) {
++        guard isEnabled, !AppStore.isDemoMode else {
++            privacyShieldVisible = false
++            isLocked = false
++            return
++        }
++        switch phase {
++        case "background", "inactive":
++            privacyShieldVisible = true
++            isLocked = true
++        case "active":
++            privacyShieldVisible = false
++            if isLocked {
++                Task { await unlock() }
++            }
++        default:
++            break
++        }
++    }
++
++    func setEnabled(_ target: Bool) async -> Bool {
++        guard canUseAppLock else {
++            authError = "当前设备未启用生物识别或锁屏密码"
++            return false
++        }
++        let reason = target ? "验证身份以开启应用锁" : "验证身份以关闭应用锁"
++        let ok = await evaluate(reason: reason, forcePasscodeFallback: false)
++        guard ok else { return false }
++        isEnabled = target
++        UserDefaults.standard.set(target, forKey: Self.enabledKey)
++        if !target {
++            isLocked = false
++            privacyShieldVisible = false
++        }
++        failedAttempts = 0
++        authError = nil
++        return true
++    }
++
++    func unlock() async {
++        guard isEnabled, isLocked, !authenticating else { return }
++        let usePasscode = failedAttempts >= 3
++        let ok = await evaluate(reason: "解锁 Hermes Panel", forcePasscodeFallback: usePasscode)
++        if ok {
++            isLocked = false
++            privacyShieldVisible = false
++            failedAttempts = 0
++            authError = nil
++        } else {
++            failedAttempts += 1
++        }
++    }
++
++    private func evaluate(reason: String, forcePasscodeFallback: Bool) async -> Bool {
++        guard !authenticating else { return false }
++        authenticating = true
++        authError = nil
++        defer { authenticating = false }
++
++        let context = LAContext()
++        var err: NSError?
++        let policy: LAPolicy
++        if !forcePasscodeFallback && context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err) {
++            policy = .deviceOwnerAuthenticationWithBiometrics
++        } else if context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) {
++            policy = .deviceOwnerAuthentication
++        } else {
++            authError = "设备不支持本地身份验证"
++            return false
++        }
++
++        do {
++            return try await context.evaluatePolicy(policy, localizedReason: reason)
++        } catch {
++            authError = "验证未通过，请重试"
++            return false
++        }
++    }
++}
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/HermesPanel/Core/AppStore.swift HermesPanel-1.28/HermesPanel/Core/AppStore.swift
+--- HermesPanel-1.27/HermesPanel/Core/AppStore.swift	2026-12-15 19:36:35.046946955 +0000
++++ HermesPanel-1.28/HermesPanel/Core/AppStore.swift	2026-12-16 06:46:37.737407251 +0000
+@@ -1,4 +1,5 @@
+ import Foundation
++import Network
+ import SwiftUI
+ import UIKit
+ 
+@@ -51,6 +52,13 @@
+ 
+     /// R-08: Unsent composer drafts keyed by conversation ID.
+     @Published private(set) var drafts: [String: SavedDraft] = [:]
++    /// C-07 (R-13): Offline outgoing text queue & network reachability.
++    @Published private(set) var queuedMessages: [QueuedMessage] = []
++    @Published private(set) var isNetworkReachable: Bool = true
++    @Published private(set) var flushingQueue = false
++    private let pathMonitor = NWPathMonitor()
++    private let pathMonitorQueue = DispatchQueue(label: "com.hermespanel.network.monitor", qos: .utility)
++    private var inFlightQueuedIDs: Set<String> = []
+ 
+     var preferredScheme: ColorScheme? {
+         switch appearance {
+@@ -139,6 +147,20 @@
+                 self?.openFromNotification(userInfo: info)
+             }
+         }
++        if !Self.isDemoMode {
++            pathMonitor.pathUpdateHandler = { [weak self] path in
++                let reachable = (path.status == .satisfied)
++                Task { @MainActor [weak self] in
++                    guard let self else { return }
++                    let wasOffline = !self.isNetworkReachable
++                    self.isNetworkReachable = reachable
++                    if reachable && (wasOffline || !self.queuedMessages.isEmpty) {
++                        await self.flushOfflineQueue()
++                    }
++                }
++            }
++            pathMonitor.start(queue: pathMonitorQueue)
++        }
+         if Self.isDemoMode {
+             loadDemo()
+             return
+@@ -732,6 +754,16 @@
+             return false
+         }
+ 
++        if !isNetworkReachable && !Self.isDemoMode {
++            if !attachments.isEmpty {
++                notice = "当前无网络，含附件的消息需联网后重发"
++                return false
++            }
++            enqueueOfflineMessage(conversationID: conversationID, text: trimmed)
++            notice = "当前离线，消息已加入待发送队列"
++            return true
++        }
++
+         lastError = nil
+         let userMessage = ChatMessage(role: .user, text: trimmed, attachments: attachments)
+         conversations[index].messages.append(userMessage)
+@@ -2911,6 +2943,215 @@
+         }
+     }
+ 
++    // MARK: - 1.28 Skill Detail/Config, MCP Probe & Offline Queue (C-04 / C-05 / C-07)
++
++    @Published private(set) var mcpProbingNames: Set<String> = []
++    @Published private(set) var mcpProbeResults: [String: MCPProbeResult] = [:]
++    private var demoSkillConfig: [String: [String: SkillConfigEntry]] = [
++        "weather": [
++            "units": SkillConfigEntry(value: .string("metric"), isDefault: true, isSecret: false, hasValue: true),
++            "api_key": SkillConfigEntry(value: .null, isDefault: false, isSecret: true, hasValue: true)
++        ]
++    ]
++
++    func fetchSkillDetail(name: String) async -> Result<SkillDetail, HermesError> {
++        if Self.isDemoMode {
++            let info = skills.first(where: { $0.name == name }) ?? SkillInfo(name: name, description: "Demo skill")
++            let vars: [SkillConfigVar] = name == "weather" ? [
++                SkillConfigVar(key: "units", description: "温度单位（metric / imperial）", defaultValue: .string("metric"), prompt: "温度单位"),
++                SkillConfigVar(key: "api_key", description: "天气服务密钥", defaultValue: nil, prompt: "API Key")
++            ] : []
++            let detail = SkillDetail(
++                name: info.name,
++                description: info.description,
++                enabled: info.isEnabled,
++                essential: info.isEssential,
++                source: info.source ?? "user",
++                enabledSource: info.enabledSource ?? "default",
++                configVars: vars,
++                config: demoSkillConfig[name] ?? [:]
++            )
++            return .success(detail)
++        }
++        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else {
++            return .failure(.server(status: 401, message: "未连接到服务器或缺少访问密钥"))
++        }
++        let path = gatewayCapabilities.endpointPath(
++            for: "skill_detail",
++            default: "/v1/skills/{skill_name}",
++            substituting: ["{skill_name}": name]
++        )
++        do {
++            let detail = try await client.fetchSkillDetail(base: serverURL, token: token, path: path)
++            return .success(detail)
++        } catch let err as HermesError {
++            return .failure(err)
++        } catch {
++            return .failure(.transport(Self.friendly(error)))
++        }
++    }
++
++    func updateSkillConfig(name: String,
++                           enabled: Bool? = nil,
++                           config: [String: SkillConfigValue]? = nil) async -> String? {
++        if config != nil && !gatewayCapabilities.skillsConfigWrite {
++            return "当前网关未开启技能配置写入能力"
++        }
++        if Self.isDemoMode {
++            if let enabled, let idx = skills.firstIndex(where: { $0.name == name }) {
++                skills[idx].enabled = enabled
++            }
++            if let config {
++                var current = demoSkillConfig[name] ?? [:]
++                for (k, v) in config {
++                    let isSecret = current[k]?.isSecret ?? false
++                    if case .null = v {
++                        current[k] = SkillConfigEntry(value: isSecret ? .null : .string("metric"), isDefault: true, isSecret: isSecret, hasValue: !isSecret)
++                    } else {
++                        current[k] = SkillConfigEntry(value: isSecret ? .null : v, isDefault: false, isSecret: isSecret, hasValue: true)
++                    }
++                }
++                demoSkillConfig[name] = current
++            }
++            return nil
++        }
++        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else {
++            return "未连接到服务器或缺少访问密钥"
++        }
++        let path = gatewayCapabilities.endpointPath(
++            for: "skill_config_write",
++            default: "/v1/skills/{skill_name}",
++            substituting: ["{skill_name}": name]
++        )
++        do {
++            _ = try await client.updateSkillConfig(base: serverURL, token: token, path: path, enabled: enabled, config: config)
++            if enabled != nil {
++                await refreshCapabilities(force: true)
++            }
++            return nil
++        } catch {
++            return extractMutationError(error)
++        }
++    }
++
++    func probeMCPServer(name: String, timeoutMs: Int = 5000) async -> String? {
++        guard gatewayCapabilities.mcpProbe else {
++            return "当前网关未开启 MCP 探测能力"
++        }
++        guard !mcpProbingNames.contains(name) else { return nil }
++        mcpProbingNames.insert(name)
++        defer { mcpProbingNames.remove(name) }
++
++        if Self.isDemoMode {
++            let srv = mcpServers.first(where: { $0.name == name })
++            let reachable = srv?.enabled ?? true
++            mcpProbeResults[name] = MCPProbeResult(
++                ok: true,
++                name: name,
++                transport: srv?.transport ?? "http",
++                enabled: srv?.enabled ?? true,
++                reachable: reachable,
++                latencyMs: reachable ? 128 : 5001,
++                toolCount: reachable ? 2 : 0,
++                tools: reachable ? [
++                    MCPProbeTool(name: "list_issues", description: "列出仓库 Issue"),
++                    MCPProbeTool(name: "get_pr", description: "查看 Pull Request 详情")
++                ] : [],
++                errorMessage: reachable ? nil : "连接超时（5000ms）",
++                errorType: reachable ? nil : "timeout"
++            )
++            return nil
++        }
++        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else {
++            return "未连接到服务器或缺少访问密钥"
++        }
++        let path = gatewayCapabilities.endpointPath(
++            for: "mcp_probe",
++            default: "/v1/mcp/servers/{server_name}/probe",
++            substituting: ["{server_name}": name]
++        )
++        do {
++            let res = try await client.probeMCPServer(base: serverURL, token: token, path: path, name: name, timeoutMs: timeoutMs)
++            mcpProbeResults[name] = res
++            return nil
++        } catch {
++            return extractMutationError(error)
++        }
++    }
++
++    // MARK: Offline Queue (C-07)
++
++    func queuedMessages(for conversationID: String?) -> [QueuedMessage] {
++        guard let conversationID else { return [] }
++        return queuedMessages.filter { $0.conversationID == conversationID }
++    }
++
++    func enqueueOfflineMessage(conversationID: String, text: String) {
++        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !trimmed.isEmpty else { return }
++        let item = QueuedMessage(conversationID: conversationID, text: trimmed)
++        queuedMessages.append(item)
++        persist()
++    }
++
++    func removeQueuedMessage(_ id: String) {
++        queuedMessages.removeAll { $0.id == id }
++        inFlightQueuedIDs.remove(id)
++        persist()
++    }
++
++    func retryQueuedMessage(_ id: String) {
++        guard let idx = queuedMessages.firstIndex(where: { $0.id == id }) else { return }
++        queuedMessages[idx].failed = false
++        queuedMessages[idx].retryCount = 0
++        queuedMessages[idx].lastError = nil
++        persist()
++        Task { await flushOfflineQueue() }
++    }
++
++    func flushOfflineQueue() async {
++        guard isNetworkReachable || Self.isDemoMode else { return }
++        guard !flushingQueue else { return }
++        flushingQueue = true
++        defer { flushingQueue = false }
++
++        let snapshot = queuedMessages.filter { !$0.failed }
++        for item in snapshot {
++            guard isNetworkReachable || Self.isDemoMode else { break }
++            guard !inFlightQueuedIDs.contains(item.id) else { continue }
++            guard let convIdx = conversations.firstIndex(where: { $0.id == item.conversationID }) else {
++                removeQueuedMessage(item.id)
++                continue
++            }
++            // Wait if this conversation is already streaming.
++            if streaming.contains(item.conversationID) { continue }
++            inFlightQueuedIDs.insert(item.id)
++            // Send by appending user message and starting stream.
++            let userMsg = ChatMessage(role: .user, text: item.text)
++            conversations[convIdx].messages.append(userMsg)
++            if conversations[convIdx].title == "新对话", conversations[convIdx].titleLocked != true {
++                conversations[convIdx].title = String(item.text.prefix(14))
++            }
++            conversations[convIdx].updatedAt = Date()
++            removeQueuedMessage(item.id)
++            clearDraft(for: item.conversationID)
++            startStream(conversationID: item.conversationID)
++            // Brief yield so multiple queued messages in the same conversation stay serial.
++            try? await Task.sleep(nanoseconds: 250_000_000)
++        }
++    }
++
++    /// Pure helper for testing retry capping logic (C-07).
++    nonisolated static func recordQueueFailure(for item: QueuedMessage, error: String) -> QueuedMessage {
++        var copy = item
++        copy.retryCount += 1
++        copy.lastError = error
++        if copy.retryCount >= QueuedMessage.maxRetries {
++            copy.failed = true
++        }
++        return copy
++    }
++
+     // MARK: - Capabilities (skills / toolsets)
+ 
+     @Published private(set) var skills: [SkillInfo] = []
+@@ -3379,6 +3620,8 @@
+             memoryWriteAPI: true,
+             agentsWrite: true,
+             mcpWrite: true,
++            skillsConfigWrite: true,
++            mcpProbe: true,
+             version: "1.0.0"
+         )
+         skills = [SkillInfo(name: "weather", description: "Weather lookup", enabled: true)]
+@@ -3464,7 +3707,8 @@
+                                    defaultModelID: defaultModelID,
+                                    modelOrder: modelOrder,
+                                    imageTurnBudget: imageTurnBudget,
+-                                   drafts: drafts.isEmpty ? nil : drafts)
++                                   drafts: drafts.isEmpty ? nil : drafts,
++                                   queuedMessages: queuedMessages.isEmpty ? nil : queuedMessages)
+         do {
+             try Persistence.save(state, backendID: activeBackendID)
+         } catch {
+@@ -3506,6 +3750,7 @@
+                 imageTurnBudget = min(max(savedBudget, 1), 12)
+             }
+             drafts = state.drafts ?? [:]
++            queuedMessages = state.queuedMessages ?? []
+             hasToken = Keychain.value(account: serverTokenAccount) != nil
+             adoptLegacyBackendIfNeeded()
+             let pendingItems = Persistence.loadPendingResults(backendID: activeBackendID)
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/HermesPanel/Core/Capabilities.swift HermesPanel-1.28/HermesPanel/Core/Capabilities.swift
+--- HermesPanel-1.27/HermesPanel/Core/Capabilities.swift	2026-12-15 19:34:37.946947828 +0000
++++ HermesPanel-1.28/HermesPanel/Core/Capabilities.swift	2026-12-16 06:45:20.441406898 +0000
+@@ -22,6 +22,9 @@
+     /// N-12 (1.27): Agents & MCP write capability switches (default false for older gateways).
+     var agentsWrite: Bool = false
+     var mcpWrite: Bool = false
++    /// C-04 / C-05 (1.28): Skill config write & MCP probe capability switches (default false for older gateways).
++    var skillsConfigWrite: Bool = false
++    var mcpProbe: Bool = false
+     /// N-01 / N-12: endpoint path mapping keyed by capability endpoint name
+     /// (e.g. "agents", "agents_create", "agents_update", "agents_delete",
+     /// "mcp_servers", "mcp_create", "mcp_update", "mcp_delete", "memory").
+@@ -113,6 +116,8 @@
+             memoryWriteAPI: (features["memory_write_api"] as? Bool) == true,
+             agentsWrite: (features["agents_write"] as? Bool) == true,
+             mcpWrite: (features["mcp_write"] as? Bool) == true,
++            skillsConfigWrite: (features["skills_config_write"] as? Bool) == true,
++            mcpProbe: (features["mcp_probe"] as? Bool) == true,
+             endpoints: endpoints,
+             mediaEndpoint: mediaEndpoint,
+             inlineMedia: inlineMedia,
+@@ -229,3 +234,111 @@
+     var skills: [SkillInfo]
+     var toolsets: [ToolsetInfo]
+ }
++
++
++// MARK: - 1.28 Skill Detail & Config Models (C-04)
++
++/// JSON scalar value for a skill configuration entry (`string` | `number` | `bool` | `null`).
++enum SkillConfigValue: Equatable, Hashable {
++    case string(String)
++    case int(Int)
++    case double(Double)
++    case bool(Bool)
++    case null
++
++    var displayString: String {
++        switch self {
++        case let .string(s): return s
++        case let .int(i): return String(i)
++        case let .double(d): return String(d)
++        case let .bool(b): return b ? "true" : "false"
++        case .null: return ""
++        }
++    }
++
++    var boolValue: Bool? {
++        if case let .bool(b) = self { return b }
++        return nil
++    }
++
++    var isNumber: Bool {
++        switch self {
++        case .int, .double: return true
++        default: return false
++        }
++    }
++
++    var jsonObject: Any {
++        switch self {
++        case let .string(s): return s
++        case let .int(i): return i
++        case let .double(d): return d
++        case let .bool(b): return b
++        case .null: return NSNull()
++        }
++    }
++
++    static func fromAny(_ raw: Any?) -> SkillConfigValue {
++        guard let raw, !(raw is NSNull) else { return .null }
++        if let num = raw as? NSNumber {
++            if CFGetTypeID(num) == CFBooleanGetTypeID() {
++                return .bool(num.boolValue)
++            }
++            let d = num.doubleValue
++            if floor(d) == d && d >= Double(Int.min) && d <= Double(Int.max) {
++                return .int(num.intValue)
++            }
++            return .double(d)
++        }
++        if let s = raw as? String { return .string(s) }
++        return .string(String(describing: raw))
++    }
++}
++
++/// Declaration of a single config variable from `SKILL.md` (`metadata.hermes.config`).
++struct SkillConfigVar: Identifiable, Equatable, Hashable {
++    var key: String
++    var description: String?
++    var defaultValue: SkillConfigValue?
++    var prompt: String?
++
++    var id: String { key }
++
++    enum Kind {
++        case bool
++        case number
++        case string
++    }
++
++    func inferredKind(currentValue: SkillConfigValue?) -> Kind {
++        if let d = defaultValue {
++            if case .bool = d { return .bool }
++            if d.isNumber { return .number }
++        }
++        if let c = currentValue {
++            if case .bool = c { return .bool }
++            if c.isNumber { return .number }
++        }
++        return .string
++    }
++}
++
++/// Runtime value metadata for one skill config key returned by `GET /v1/skills/{name}`.
++struct SkillConfigEntry: Equatable, Hashable {
++    var value: SkillConfigValue
++    var isDefault: Bool
++    var isSecret: Bool
++    var hasValue: Bool
++}
++
++/// Full detail payload returned by `GET /v1/skills/{skill_name}` (G-01 / C-04).
++struct SkillDetail: Equatable {
++    var name: String
++    var description: String
++    var enabled: Bool
++    var essential: Bool
++    var source: String?
++    var enabledSource: String?
++    var configVars: [SkillConfigVar]
++    var config: [String: SkillConfigEntry]
++}
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/HermesPanel/Core/HermesClient.swift HermesPanel-1.28/HermesPanel/Core/HermesClient.swift
+--- HermesPanel-1.27/HermesPanel/Core/HermesClient.swift	2026-12-15 19:35:49.960947289 +0000
++++ HermesPanel-1.28/HermesPanel/Core/HermesClient.swift	2026-12-16 06:45:41.207406999 +0000
+@@ -1262,6 +1262,159 @@
+         }
+     }
+ 
++    // MARK: - 1.28 Endpoints (Skill Detail/Config & MCP Probe — C-04 / C-05)
++
++    private static func parseSkillConfigMap(_ raw: [String: Any]?) -> [String: SkillConfigEntry] {
++        guard let raw else { return [:] }
++        var out: [String: SkillConfigEntry] = [:]
++        for (key, value) in raw {
++            guard let dict = value as? [String: Any] else { continue }
++            let isSecret = (dict["is_secret"] as? Bool) == true
++            let isDefault = (dict["is_default"] as? Bool) == true
++            let hasValue = (dict["has_value"] as? Bool) == true
++            let parsedVal: SkillConfigValue = isSecret ? .null : SkillConfigValue.fromAny(dict["value"])
++            out[key] = SkillConfigEntry(value: parsedVal, isDefault: isDefault, isSecret: isSecret, hasValue: hasValue)
++        }
++        return out
++    }
++
++    static func decodeSkillDetailResponse(status: Int, data: Data) -> Result<SkillDetail, HermesError> {
++        if status == 401 {
++            return .failure(.server(status: 401, message: "访问密钥无效或未鉴权"))
++        }
++        guard (200...299).contains(status) else {
++            return .failure(.server(status: status, message: errorMessage(data)))
++        }
++        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
++            return .failure(.decode("无法解析技能详情响应"))
++        }
++        let obj = (root["skill"] as? [String: Any]) ?? root
++        guard let name = obj["name"] as? String else {
++            return .failure(.decode("技能详情缺少名称"))
++        }
++        var vars: [SkillConfigVar] = []
++        if let rawVars = obj["config_vars"] as? [[String: Any]] {
++            for item in rawVars {
++                guard let key = item["key"] as? String, !key.isEmpty else { continue }
++                let defaultVal: SkillConfigValue? = item.keys.contains("default") && !(item["default"] is NSNull)
++                    ? SkillConfigValue.fromAny(item["default"])
++                    : nil
++                vars.append(SkillConfigVar(
++                    key: key,
++                    description: item["description"] as? String,
++                    defaultValue: defaultVal,
++                    prompt: item["prompt"] as? String
++                ))
++            }
++        }
++        let detail = SkillDetail(
++            name: name,
++            description: (obj["description"] as? String) ?? "",
++            enabled: (obj["enabled"] as? Bool) ?? true,
++            essential: (obj["essential"] as? Bool) ?? false,
++            source: obj["source"] as? String,
++            enabledSource: obj["enabled_source"] as? String,
++            configVars: vars,
++            config: parseSkillConfigMap(obj["config"] as? [String: Any])
++        )
++        return .success(detail)
++    }
++
++    static func encodeSkillConfigUpdateBody(enabled: Bool? = nil,
++                                            config: [String: SkillConfigValue]? = nil) throws -> Data {
++        var payload: [String: Any] = [:]
++        if let enabled {
++            payload["enabled"] = enabled
++        }
++        if let config {
++            var encodedConfig: [String: Any] = [:]
++            for (k, v) in config {
++                encodedConfig[k] = v.jsonObject
++            }
++            payload["config"] = encodedConfig
++        }
++        return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
++    }
++
++    func fetchSkillDetail(base: String, token: String, path: String) async throws -> SkillDetail {
++        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
++        let (status, data) = try await sendJSONRequest(url: url, token: token, method: "GET", body: nil)
++        switch Self.decodeSkillDetailResponse(status: status, data: data) {
++        case let .success(detail): return detail
++        case let .failure(error): throw error
++        }
++    }
++
++    func updateSkillConfig(base: String,
++                           token: String,
++                           path: String,
++                           enabled: Bool? = nil,
++                           config: [String: SkillConfigValue]? = nil) async throws -> [String: SkillConfigEntry] {
++        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
++        let body = try Self.encodeSkillConfigUpdateBody(enabled: enabled, config: config)
++        let (status, data) = try await sendJSONRequest(url: url, token: token, method: "PATCH", body: body)
++        if status == 401 {
++            throw HermesError.server(status: 401, message: "访问密钥无效或未鉴权")
++        }
++        guard (200...299).contains(status) else {
++            throw HermesError.server(status: status, message: Self.errorMessage(data))
++        }
++        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
++            return Self.parseSkillConfigMap(obj["config"] as? [String: Any])
++        }
++        return [:]
++    }
++
++    static func decodeMCPProbeResponse(status: Int,
++                                       data: Data,
++                                       fallbackName: String) -> Result<MCPProbeResult, HermesError> {
++        if status == 401 {
++            return .failure(.server(status: 401, message: "访问密钥无效或未鉴权"))
++        }
++        guard (200...299).contains(status) else {
++            return .failure(.server(status: status, message: errorMessage(data)))
++        }
++        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
++            return .failure(.decode("无法解析 MCP 探测结果"))
++        }
++        var tools: [MCPProbeTool] = []
++        if let rawTools = obj["tools"] as? [[String: Any]] {
++            for item in rawTools {
++                guard let toolName = item["name"] as? String, !toolName.isEmpty else { continue }
++                tools.append(MCPProbeTool(name: toolName, description: item["description"] as? String))
++            }
++        }
++        let errObj = obj["error"] as? [String: Any]
++        let result = MCPProbeResult(
++            ok: (obj["ok"] as? Bool) ?? true,
++            name: (obj["name"] as? String) ?? fallbackName,
++            transport: (obj["transport"] as? String) ?? "unknown",
++            enabled: (obj["enabled"] as? Bool) ?? true,
++            reachable: (obj["reachable"] as? Bool) == true,
++            latencyMs: (obj["latency_ms"] as? NSNumber)?.intValue ?? 0,
++            toolCount: (obj["tool_count"] as? NSNumber)?.intValue ?? tools.count,
++            tools: tools,
++            errorMessage: (errObj?["message"] as? String) ?? (obj["error"] as? String),
++            errorType: errObj?["type"] as? String
++        )
++        return .success(result)
++    }
++
++    func probeMCPServer(base: String,
++                        token: String,
++                        path: String,
++                        name: String,
++                        timeoutMs: Int = 5000) async throws -> MCPProbeResult {
++        guard let url = Self.endpointURL(base: base, path: path) else { throw HermesError.badURL }
++        let clamped = max(1000, min(15000, timeoutMs))
++        let body = try JSONSerialization.data(withJSONObject: ["timeout_ms": clamped], options: [.sortedKeys])
++        let (status, data) = try await sendJSONRequest(url: url, token: token, method: "POST", body: body)
++        switch Self.decodeMCPProbeResponse(status: status, data: data, fallbackName: name) {
++        case let .success(res): return res
++        case let .failure(error): throw error
++        }
++    }
++
+     static func errorMessage(_ data: Data) -> String {
+         if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+             if let error = object["error"] as? [String: Any], let message = error["message"] as? String {
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/HermesPanel/Core/Models.swift HermesPanel-1.28/HermesPanel/Core/Models.swift
+--- HermesPanel-1.27/HermesPanel/Core/Models.swift	2026-12-15 19:35:00.814947653 +0000
++++ HermesPanel-1.28/HermesPanel/Core/Models.swift	2026-12-16 06:45:20.442406898 +0000
+@@ -995,3 +995,26 @@
+     var ok: Bool
+     var name: String
+ }
++
++
++// MARK: - 1.28 MCP Probe Models (C-05)
++
++struct MCPProbeTool: Identifiable, Equatable, Hashable {
++    var name: String
++    var description: String?
++
++    var id: String { name }
++}
++
++struct MCPProbeResult: Equatable {
++    var ok: Bool
++    var name: String
++    var transport: String
++    var enabled: Bool
++    var reachable: Bool
++    var latencyMs: Int
++    var toolCount: Int
++    var tools: [MCPProbeTool]
++    var errorMessage: String?
++    var errorType: String?
++}
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/HermesPanel/Core/Persistence.swift HermesPanel-1.28/HermesPanel/Core/Persistence.swift
+--- HermesPanel-1.27/HermesPanel/Core/Persistence.swift	2026-12-15 19:32:44.104943421 +0000
++++ HermesPanel-1.28/HermesPanel/Core/Persistence.swift	2026-12-16 06:45:53.160407051 +0000
+@@ -12,6 +12,24 @@
+     }
+ }
+ 
++/// Offline outgoing text message queued for retry when network recovers (C-07 / R-13).
++struct QueuedMessage: Identifiable, Codable, Equatable, Hashable {
++    var id: String = UUID().uuidString
++    var conversationID: String
++    var text: String
++    var createdAt: Date = Date()
++    var retryCount: Int = 0
++    var lastError: String? = nil
++    var failed: Bool = false
++
++    static let maxRetries = 3
++
++    var summary: String {
++        let flat = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
++        return flat.count > 48 ? String(flat.prefix(48)) + "…" : flat
++    }
++}
++
+ /// On-disk shape of the app state. Every field is optional on decode so an older
+ /// build's file still loads instead of being silently discarded.
+ struct PersistedState: Codable {
+@@ -29,6 +47,8 @@
+     var imageTurnBudget: Int?
+     /// R-08: unsent composer drafts keyed by conversation ID.
+     var drafts: [String: SavedDraft]?
++    /// C-07 (R-13): offline outgoing text queue.
++    var queuedMessages: [QueuedMessage]?
+ 
+     init(conversations: [Conversation],
+          models: [ModelEntry],
+@@ -39,7 +59,8 @@
+          defaultModelID: String?,
+          modelOrder: [String]?,
+          imageTurnBudget: Int? = nil,
+-         drafts: [String: SavedDraft]? = nil) {
++         drafts: [String: SavedDraft]? = nil,
++         queuedMessages: [QueuedMessage]? = nil) {
+         self.schemaVersion = Self.currentVersion
+         self.conversations = conversations
+         self.models = models
+@@ -51,6 +72,7 @@
+         self.modelOrder = modelOrder
+         self.imageTurnBudget = imageTurnBudget
+         self.drafts = drafts
++        self.queuedMessages = queuedMessages
+     }
+ 
+     enum CodingKeys: String, CodingKey {
+@@ -65,6 +87,7 @@
+         case modelOrder
+         case imageTurnBudget
+         case drafts
++        case queuedMessages
+     }
+ 
+     init(from decoder: Decoder) throws {
+@@ -80,6 +103,7 @@
+         modelOrder = try container.decodeIfPresent([String].self, forKey: .modelOrder)
+         imageTurnBudget = try container.decodeIfPresent(Int.self, forKey: .imageTurnBudget)
+         drafts = try container.decodeIfPresent([String: SavedDraft].self, forKey: .drafts)
++        queuedMessages = try container.decodeIfPresent([QueuedMessage].self, forKey: .queuedMessages)
+     }
+ }
+ 
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/HermesPanel/Core/Speech.swift HermesPanel-1.28/HermesPanel/Core/Speech.swift
+--- HermesPanel-1.27/HermesPanel/Core/Speech.swift	1970-01-01 00:00:00.000000000 +0000
++++ HermesPanel-1.28/HermesPanel/Core/Speech.swift	2026-12-16 06:48:22.756407715 +0000
+@@ -0,0 +1,77 @@
++import AVFoundation
++import Foundation
++
++/// On-device Chinese TTS reader for assistant messages (C-11).
++/// Uses `AVSpeechSynthesizer` directly (no gateway `audio_api`), strips Markdown & code blocks,
++/// speaks at most one message at a time, and stops cleanly on conversation switch or backgrounding.
++@MainActor
++final class SpeechSpeaker: NSObject, ObservableObject, @preconcurrency AVSpeechSynthesizerDelegate {
++    static let shared = SpeechSpeaker()
++
++    @Published private(set) var speakingMessageID: String?
++
++    private let synthesizer = AVSpeechSynthesizer()
++
++    override init() {
++        super.init()
++        synthesizer.delegate = self
++    }
++
++    func toggle(messageID: String, markdownText: String) {
++        if speakingMessageID == messageID {
++            stop()
++            return
++        }
++        speak(messageID: messageID, markdownText: markdownText)
++    }
++
++    func speak(messageID: String, markdownText: String) {
++        stop()
++        let plain = Self.plainTextForSpeech(markdownText)
++        guard !plain.isEmpty else { return }
++
++        // Respect the hardware silent switch by using `.ambient`.
++        try? AVAudioSession.sharedInstance().setCategory(.ambient, mode: .spokenAudio, options: [.duckOthers])
++        try? AVAudioSession.sharedInstance().setActive(true, options: [])
++
++        let utterance = AVSpeechUtterance(string: plain)
++        utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN") ?? AVSpeechSynthesisVoice(language: Locale.current.identifier)
++        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
++        speakingMessageID = messageID
++        synthesizer.speak(utterance)
++    }
++
++    func stop() {
++        if synthesizer.isSpeaking || synthesizer.isPaused {
++            synthesizer.stopSpeaking(at: .immediate)
++        }
++        speakingMessageID = nil
++    }
++
++    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
++        speakingMessageID = nil
++    }
++
++    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
++        speakingMessageID = nil
++    }
++
++    /// Strips fenced code blocks, inline code, links/images, and Markdown punctuation so TTS reads clean prose.
++    nonisolated static func plainTextForSpeech(_ markdown: String) -> String {
++        var text = markdown.replacingOccurrences(of: "\r\n", with: "\n")
++        // Remove fenced code blocks ```...```
++        text = text.replacingOccurrences(of: "```[\\s\\S]*?```", with: "", options: .regularExpression)
++        // Remove inline code `...`
++        text = text.replacingOccurrences(of: "`[^`]*`", with: "", options: .regularExpression)
++        // Remove markdown images ![alt](url)
++        text = text.replacingOccurrences(of: "!\\[[^\\]]*\\]\\([^\\)]*\\)", with: "", options: .regularExpression)
++        // Replace markdown links [label](url) with label
++        text = text.replacingOccurrences(of: "\\[([^\\]]+)\\]\\([^\\)]*\\)", with: "$1", options: .regularExpression)
++        // Strip heading markers, list bullets, blockquote markers, and emphasis symbols
++        text = text.replacingOccurrences(of: "(?m)^\\s{0,3}(?:#{1,6}\\s+|[-*+]\\s+|\\d+\\.\\s+|>\\s?)", with: "", options: .regularExpression)
++        text = text.replacingOccurrences(of: "[*_~]+", with: "", options: .regularExpression)
++        // Collapse excessive whitespace
++        text = text.replacingOccurrences(of: "\\n{2,}", with: "\n", options: .regularExpression)
++        return text.trimmingCharacters(in: .whitespacesAndNewlines)
++    }
++}
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/HermesPanel/Info.plist HermesPanel-1.28/HermesPanel/Info.plist
+--- HermesPanel-1.27/HermesPanel/Info.plist	2026-12-15 19:32:44.097943329 +0000
++++ HermesPanel-1.28/HermesPanel/Info.plist	2026-12-16 06:50:04.431408175 +0000
+@@ -41,6 +41,8 @@
+ 	<string>将语音转成文字填入输入框。</string>
+ 	<key>NSMicrophoneUsageDescription</key>
+ 	<string>语音输入时需要使用麦克风。</string>
++	<key>NSFaceIDUsageDescription</key>
++	<string>使用 Face ID 解锁 Hermes Panel，保护对话隐私。</string>
+ 	<key>NSLocalNetworkUsageDescription</key>
+ 	<string>连接同一局域网内的 Hermes 网关时需要使用本地网络。</string>
+ 	<key>ITSAppUsesNonExemptEncryption</key>
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/HermesPanel/Views/CapabilitiesView.swift HermesPanel-1.28/HermesPanel/Views/CapabilitiesView.swift
+--- HermesPanel-1.27/HermesPanel/Views/CapabilitiesView.swift	2026-12-15 19:32:44.111943512 +0000
++++ HermesPanel-1.28/HermesPanel/Views/CapabilitiesView.swift	2026-12-16 06:47:13.485407408 +0000
+@@ -247,6 +247,7 @@
+             Button {
+                 AppHelper.shared.presentSheet(.sheet) {
+                     SkillDetailView(skill: skill)
++                        .environmentObject(store)
+                 }
+             } label: {
+                 VStack(alignment: .leading, spacing: 4) {
+@@ -450,36 +451,163 @@
+     }
+ }
+ 
+-/// Full description of one skill.
++/// Full description and configuration editor for one skill (C-04 / G-01 / G-02).
+ private struct SkillDetailView: View {
++    @EnvironmentObject private var store: AppStore
+     let skill: SkillInfo
+ 
++    @State private var detail: SkillDetail?
++    @State private var loading = false
++    @State private var loadError: String?
++    @State private var enabledState: Bool
++    @State private var stringDrafts: [String: String] = [:]
++    @State private var boolDrafts: [String: Bool] = [:]
++    @State private var dirtyKeys: Set<String> = []
++    @State private var resetKeys: Set<String> = []
++    @State private var saving = false
++    @State private var saveError: String?
++
++    init(skill: SkillInfo) {
++        self.skill = skill
++        _enabledState = State(initialValue: skill.isEnabled)
++    }
++
++    private var canWriteEnabled: Bool {
++        store.gatewayCapabilities.skillsWrite && !(detail?.essential ?? skill.isEssential)
++    }
++
++    private var canWriteConfig: Bool {
++        store.gatewayCapabilities.skillsConfigWrite
++    }
++
++    private var hasPendingConfigChanges: Bool {
++        !dirtyKeys.isEmpty || !resetKeys.isEmpty
++    }
++
+     var body: some View {
+         VStack(spacing: 0) {
+-            DarkHeader(title: skill.name, leadingTitle: "关闭", onLeading: {
+-                AppHelper.shared.dismissSheet()
+-            })
++            ZStack {
++                Text(skill.name)
++                    .ccText(font: .cc.baseBold, color: .cc.foreground)
++                    .lineLimit(1)
++
++                HStack {
++                    Button("关闭") {
++                        AppHelper.shared.dismissSheet()
++                    }
++                    .font(.cc.base)
++                    .foregroundStyle(Color.cc.primary)
++                    .buttonStyle(.plain)
++                    .disabled(saving)
++
++                    Spacer()
++
++                    if canWriteConfig, let d = detail, !d.configVars.isEmpty {
++                        Button {
++                            saveConfig()
++                        } label: {
++                            if saving {
++                                ProgressView().controlSize(.small)
++                            } else {
++                                Text("保存")
++                                    .ccText(font: .cc.baseBold, color: hasPendingConfigChanges ? .cc.primary : .cc.mutedForeground)
++                            }
++                        }
++                        .buttonStyle(.plain)
++                        .disabled(saving || !hasPendingConfigChanges)
++                        .accessibilityIdentifier("skill.detail.save")
++                    }
++                }
++            }
++            .padding(.horizontal, 16)
++            .frame(height: 52)
++            .background(Color.cc.panel)
++            .overlay(alignment: .bottom) {
++                Rectangle().fill(Color.cc.border).frame(height: 1)
++            }
+ 
+             ScrollView {
+-                VStack(alignment: .leading, spacing: 12) {
++                VStack(alignment: .leading, spacing: 14) {
+                     HStack(spacing: 6) {
+                         if let category = skill.category, !category.isEmpty {
+                             pill(category, color: Color.cc.primary)
+                         }
+-                        if skill.source != nil {
++                        if (detail?.source ?? skill.source) != nil {
+                             pill("来源：\(skill.sourceTitle)", color: Color.cc.mutedForeground)
+                         }
+-                        if skill.enabledSource != nil {
++                        if (detail?.enabledSource ?? skill.enabledSource) != nil {
+                             pill("状态来源：\(skill.enabledSourceTitle)", color: Color.cc.mutedForeground)
+                         }
+-                        if skill.isEssential {
++                        if detail?.essential ?? skill.isEssential {
+                             pill("必需技能", color: Color.cc.warning)
+                         }
+                     }
+-                    Text(skill.description.isEmpty ? "（无说明）" : skill.description)
++
++                    Text((detail?.description ?? skill.description).isEmpty ? "（无说明）" : (detail?.description ?? skill.description))
+                         .ccText(font: .cc.base, color: .cc.foreground)
+                         .textSelection(.enabled)
+                         .fixedSize(horizontal: false, vertical: true)
++
++                    if canWriteEnabled {
++                        Toggle(isOn: Binding(
++                            get: { enabledState },
++                            set: { newValue in
++                                enabledState = newValue
++                                Task {
++                                    if let err = await store.updateSkillConfig(name: skill.name, enabled: newValue, config: nil) {
++                                        enabledState = !newValue
++                                        CCToastCenter.shared.show(.error, err)
++                                    } else {
++                                        CCToastCenter.shared.show(.success, newValue ? "已启用技能" : "已禁用技能")
++                                    }
++                                }
++                            }
++                        )) {
++                            Text("启用此技能")
++                                .ccText(font: .cc.base, color: .cc.foreground)
++                        }
++                        .tint(Color.cc.primary)
++                        .padding(12)
++                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card))
++                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
++                    }
++
++                    if let saveError {
++                        HStack(spacing: 8) {
++                            Image(systemName: "exclamationmark.triangle.fill")
++                                .font(.system(size: 13))
++                                .foregroundStyle(Color.cc.destructive)
++                            Text(saveError)
++                                .ccText(font: .cc.sm, color: .cc.destructive)
++                                .fixedSize(horizontal: false, vertical: true)
++                        }
++                        .padding(10)
++                        .frame(maxWidth: .infinity, alignment: .leading)
++                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.destructive.opacity(0.10)))
++                    }
++
++                    if loading && detail == nil {
++                        HStack(spacing: 8) {
++                            ProgressView().controlSize(.small)
++                            Text("正在加载技能配置…")
++                                .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                        }
++                        .padding(.vertical, 8)
++                    } else if let d = detail, !d.configVars.isEmpty {
++                        VStack(alignment: .leading, spacing: 12) {
++                            Text(canWriteConfig ? "技能配置" : "技能配置（只读）")
++                                .ccText(font: .cc.smBold, color: .cc.mutedForeground)
++
++                            ForEach(d.configVars) { item in
++                                configField(item, entry: d.config[item.key])
++                            }
++                        }
++                        .padding(.top, 4)
++                    } else if let loadError, detail == nil {
++                        Text(loadError)
++                            .ccText(font: .cc.xs, color: .cc.mutedForeground)
++                    }
++
+                     Text("名称：\(skill.name)")
+                         .font(.cc.mono(12))
+                         .foregroundStyle(Color.cc.mutedForeground)
+@@ -490,6 +618,212 @@
+             }
+         }
+         .background(Color.cc.background)
++        .task {
++            await loadDetail()
++        }
++    }
++
++    @ViewBuilder
++    private func configField(_ item: SkillConfigVar, entry: SkillConfigEntry?) -> some View {
++        let isSecret = entry?.isSecret ?? false
++        let kind = item.inferredKind(currentValue: entry?.value)
++        let isReset = resetKeys.contains(item.key)
++
++        VStack(alignment: .leading, spacing: 6) {
++            HStack(spacing: 6) {
++                Text(item.prompt?.isEmpty == false ? item.prompt! : item.key)
++                    .ccText(font: .cc.smBold, color: .cc.foreground)
++                if isSecret {
++                    pill("密钥", color: Color.cc.warning)
++                }
++                Spacer(minLength: 4)
++                if canWriteConfig && (entry?.isDefault == false || dirtyKeys.contains(item.key)) && !isReset {
++                    Button("恢复默认") {
++                        resetKeys.insert(item.key)
++                        dirtyKeys.remove(item.key)
++                        if let def = item.defaultValue {
++                            if case let .bool(b) = def { boolDrafts[item.key] = b }
++                            else { stringDrafts[item.key] = def.displayString }
++                        } else {
++                            stringDrafts[item.key] = ""
++                        }
++                    }
++                    .font(.cc.xs)
++                    .foregroundStyle(Color.cc.primary)
++                    .buttonStyle(.plain)
++                    .disabled(saving)
++                } else if isReset {
++                    Text("将恢复默认")
++                        .ccText(font: .cc.xs, color: .cc.warning)
++                }
++            }
++
++            if !canWriteConfig {
++                let display: String = {
++                    if isSecret { return (entry?.hasValue == true) ? "已设置（已隐藏）" : "未设置" }
++                    let val = entry?.value.displayString ?? ""
++                    return val.isEmpty ? "（未设置）" : val
++                }()
++                Text(display)
++                    .ccText(font: .cc.base, color: .cc.mutedForeground)
++                    .frame(maxWidth: .infinity, alignment: .leading)
++                    .padding(.horizontal, 12)
++                    .frame(height: 40)
++                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.cc.muted))
++            } else if kind == .bool && !isSecret {
++                Toggle(isOn: Binding(
++                    get: { boolDrafts[item.key] ?? entry?.value.boolValue ?? item.defaultValue?.boolValue ?? false },
++                    set: { newVal in
++                        boolDrafts[item.key] = newVal
++                        dirtyKeys.insert(item.key)
++                        resetKeys.remove(item.key)
++                    }
++                )) {
++                    Text(item.key)
++                        .font(.cc.mono(12))
++                        .foregroundStyle(Color.cc.mutedForeground)
++                }
++                .tint(Color.cc.primary)
++                .disabled(saving)
++                .padding(.horizontal, 12)
++                .padding(.vertical, 8)
++                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.cc.card))
++                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
++            } else if isSecret {
++                let placeholder = (entry?.hasValue == true) ? "已设置，留空保持不变" : "未设置"
++                SecureField(placeholder, text: Binding(
++                    get: { stringDrafts[item.key] ?? "" },
++                    set: { newVal in
++                        stringDrafts[item.key] = newVal
++                        if !newVal.isEmpty {
++                            dirtyKeys.insert(item.key)
++                            resetKeys.remove(item.key)
++                        } else {
++                            dirtyKeys.remove(item.key)
++                        }
++                    }
++                ))
++                .textInputAutocapitalization(.never)
++                .autocorrectionDisabled()
++                .font(.cc.base)
++                .foregroundStyle(Color.cc.foreground)
++                .padding(.horizontal, 12)
++                .frame(height: 42)
++                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.cc.input))
++                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
++                .disabled(saving)
++            } else {
++                let placeholder = item.defaultValue.map { "默认：\($0.displayString)" } ?? item.key
++                TextField(placeholder, text: Binding(
++                    get: { stringDrafts[item.key] ?? "" },
++                    set: { newVal in
++                        stringDrafts[item.key] = newVal
++                        dirtyKeys.insert(item.key)
++                        resetKeys.remove(item.key)
++                    }
++                ))
++                .textInputAutocapitalization(.never)
++                .autocorrectionDisabled()
++                .keyboardType(kind == .number ? .decimalPad : .default)
++                .font(.cc.base)
++                .foregroundStyle(Color.cc.foreground)
++                .padding(.horizontal, 12)
++                .frame(height: 42)
++                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.cc.input))
++                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
++                .disabled(saving)
++            }
++
++            if let desc = item.description, !desc.isEmpty {
++                Text(desc)
++                    .ccText(font: .cc.xs, color: .cc.mutedForeground)
++            }
++        }
++        .padding(12)
++        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card))
++        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
++    }
++
++    private func loadDetail() async {
++        loading = true
++        loadError = nil
++        defer { loading = false }
++        switch await store.fetchSkillDetail(name: skill.name) {
++        case let .success(d):
++            detail = d
++            enabledState = d.enabled
++            seedDrafts(from: d)
++        case let .failure(err):
++            // Older gateways without GET /v1/skills/{name} degrade silently to basic view.
++            if case let .server(status, _) = err, status == 404 {
++                loadError = nil
++            } else {
++                loadError = err.message
++            }
++        }
++    }
++
++    private func seedDrafts(from d: SkillDetail) {
++        stringDrafts.removeAll()
++        boolDrafts.removeAll()
++        dirtyKeys.removeAll()
++        resetKeys.removeAll()
++        for item in d.configVars {
++            let entry = d.config[item.key]
++            if entry?.isSecret == true {
++                stringDrafts[item.key] = ""
++            } else if item.inferredKind(currentValue: entry?.value) == .bool {
++                boolDrafts[item.key] = entry?.value.boolValue ?? item.defaultValue?.boolValue ?? false
++            } else {
++                stringDrafts[item.key] = entry?.value.displayString ?? ""
++            }
++        }
++    }
++
++    private func saveConfig() {
++        guard let d = detail, hasPendingConfigChanges, !saving else { return }
++        var updates: [String: SkillConfigValue] = [:]
++        for key in resetKeys {
++            updates[key] = .null
++        }
++        for key in dirtyKeys {
++            guard let item = d.configVars.first(where: { $0.key == key }) else { continue }
++            let entry = d.config[key]
++            let isSecret = entry?.isSecret ?? false
++            let kind = item.inferredKind(currentValue: entry?.value)
++            if kind == .bool && !isSecret {
++                updates[key] = .bool(boolDrafts[key] ?? false)
++            } else if kind == .number && !isSecret {
++                let raw = (stringDrafts[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
++                if raw.isEmpty {
++                    updates[key] = .null
++                } else if let intVal = Int(raw) {
++                    updates[key] = .int(intVal)
++                } else if let dblVal = Double(raw) {
++                    updates[key] = .double(dblVal)
++                } else {
++                    saveError = "「\(item.key)」需要填写数字"
++                    return
++                }
++            } else {
++                let raw = stringDrafts[key] ?? ""
++                if isSecret && raw.isEmpty { continue }
++                updates[key] = raw.isEmpty ? .null : .string(raw)
++            }
++        }
++        guard !updates.isEmpty else { return }
++        saving = true
++        saveError = nil
++        Task {
++            let err = await store.updateSkillConfig(name: skill.name, enabled: nil, config: updates)
++            saving = false
++            if let err {
++                saveError = err
++            } else {
++                CCToastCenter.shared.show(.success, "已保存技能配置")
++                await loadDetail()
++            }
++        }
+     }
+ 
+     private func pill(_ text: String, color: Color) -> some View {
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/HermesPanel/Views/ChatView.swift HermesPanel-1.28/HermesPanel/Views/ChatView.swift
+--- HermesPanel-1.27/HermesPanel/Views/ChatView.swift	2026-12-15 19:33:24.657948363 +0000
++++ HermesPanel-1.28/HermesPanel/Views/ChatView.swift	2026-12-16 06:49:37.293408048 +0000
+@@ -38,8 +38,11 @@
+     @State private var showModelPicker = ProcessInfo.processInfo.arguments.contains("-uiDemoPicker")
+     @State private var modelQuery = ""
+     @State private var pending: [ChatAttachment] = []
+-    @State private var photoItem: PhotosPickerItem?
++    @State private var photoItems: [PhotosPickerItem] = []
++    @State private var failedPhotoNames: [String] = []
+     @State private var showPhotoPicker = false
++    /// C-08 (R-17): number of newest messages currently rendered when conversation exceeds 200 messages.
++    @State private var visibleMessageCount = ChatPagination.pageSize
+     @State private var showFilePicker = false
+     @StateObject private var voice = VoiceInputController()
+     /// True while the list should follow new content. Only the user changes it:
+@@ -140,16 +143,20 @@
+         .background(Theme.chatBG)
+         .overlay(alignment: .top) { errorBanner }
+         .safeAreaInset(edge: .bottom, spacing: 0) { inputBar }
+-        .photosPicker(isPresented: $showPhotoPicker, selection: $photoItem, matching: .images)
+-        .onChange(of: photoItem) { _, item in loadPhoto(item) }
++        .photosPicker(isPresented: $showPhotoPicker, selection: $photoItems, maxSelectionCount: 6, matching: .images)
++        .onChange(of: photoItems) { _, items in loadPhotos(items) }
+         .onChange(of: conversation?.id) { _, _ in
+             closeModelPicker()
+             pending = []
++            failedPhotoNames = []
++            visibleMessageCount = ChatPagination.pageSize
+             voice.stopPreservingDraft()
++            SpeechSpeaker.shared.stop()
+         }
+         .onChange(of: scenePhase) { _, phase in
+             if phase != .active {
+                 voice.stopPreservingDraft()
++                SpeechSpeaker.shared.stop()
+             }
+         }
+         .onChange(of: voice.errorMessage) { _, message in
+@@ -350,7 +357,32 @@
+                 ScrollView {
+                     LazyVStack(spacing: 10) {
+                         if let conversation {
+-                            ForEach(Array(conversation.messages.enumerated()), id: \.element.id) { index, message in
++                            let window = ChatPagination.windowRange(
++                                totalCount: conversation.messages.count,
++                                visibleCount: visibleMessageCount
++                            )
++                            if window.lowerBound > 0 {
++                                Button {
++                                    let anchorID = conversation.messages[window.lowerBound].id
++                                    visibleMessageCount += ChatPagination.pageSize
++                                    DispatchQueue.main.async {
++                                        proxy.scrollTo(anchorID, anchor: .top)
++                                    }
++                                } label: {
++                                    Text("加载更早消息（还有 \(window.lowerBound) 条）")
++                                        .font(.system(size: 12, weight: .medium))
++                                        .foregroundStyle(Theme.accent)
++                                        .padding(.horizontal, 12)
++                                        .padding(.vertical, 6)
++                                        .background(Capsule().fill(Color.cc.card))
++                                        .overlay(Capsule().stroke(Color.cc.border, lineWidth: 1))
++                                }
++                                .buttonStyle(.plain)
++                                .padding(.bottom, 4)
++                                .accessibilityIdentifier("chat.loadEarlier")
++                            }
++                            ForEach(Array(window), id: \.self) { index in
++                                let message = conversation.messages[index]
+                                 if showsDate(conversation, index: index) {
+                                     DatePill(date: message.date)
+                                 }
+@@ -454,6 +486,14 @@
+                 }
+                 .onChange(of: store.scrollToMessageNonce) { _, _ in
+                     guard let targetID = store.highlightedMessageID else { return }
++                    if let conversation,
++                       let targetIdx = conversation.messages.firstIndex(where: { $0.id == targetID }) {
++                        visibleMessageCount = ChatPagination.expandedVisibleCount(
++                            totalCount: conversation.messages.count,
++                            currentVisible: visibleMessageCount,
++                            targetIndex: targetIdx
++                        )
++                    }
+                     isNearBottom = false
+                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                         withAnimation(.easeInOut(duration: 0.25)) {
+@@ -540,7 +580,12 @@
+ 
+     private var inputBar: some View {
+         VStack(spacing: 8) {
+-            if !pending.isEmpty { pendingStrip }
++            let queued = store.queuedMessages(for: conversation?.id)
++            if !queued.isEmpty {
++                offlineQueueStrip(queued)
++            }
++
++            if !pending.isEmpty || !failedPhotoNames.isEmpty { pendingStrip }
+ 
+             if voice.isListening || voice.isFinalizing {
+                 voiceStatusStrip
+@@ -748,39 +793,142 @@
+         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.inputBG))
+     }
+ 
++    private func offlineQueueStrip(_ items: [QueuedMessage]) -> some View {
++        VStack(alignment: .leading, spacing: 6) {
++            HStack(spacing: 6) {
++                Image(systemName: store.isNetworkReachable ? "arrow.triangle.2.circlepath" : "wifi.slash")
++                    .font(.system(size: 11, weight: .semibold))
++                    .foregroundStyle(items.contains(where: \.failed) ? Theme.danger : Theme.warning)
++                Text("待发送队列（\(items.count) 条）")
++                    .font(.system(size: 11.5, weight: .semibold))
++                    .foregroundStyle(Theme.textPrimary)
++                Spacer(minLength: 4)
++                if store.isNetworkReachable && items.contains(where: { !$0.failed }) {
++                    Button("立即发送") {
++                        Task { await store.flushOfflineQueue() }
++                    }
++                    .font(.system(size: 11, weight: .semibold))
++                    .foregroundStyle(Theme.accent)
++                    .buttonStyle(.plain)
++                }
++            }
++            ForEach(items) { item in
++                HStack(spacing: 8) {
++                    Circle()
++                        .fill(item.failed ? Theme.danger : Theme.warning)
++                        .frame(width: 6, height: 6)
++                    Text(item.summary)
++                        .font(.system(size: 11.5))
++                        .foregroundStyle(item.failed ? Theme.danger : Theme.textSecondary)
++                        .lineLimit(1)
++                    Spacer(minLength: 4)
++                    if item.failed {
++                        Button("重试") {
++                            store.retryQueuedMessage(item.id)
++                        }
++                        .font(.system(size: 11, weight: .semibold))
++                        .foregroundStyle(Theme.accent)
++                        .buttonStyle(.plain)
++                    }
++                    Button {
++                        store.removeQueuedMessage(item.id)
++                    } label: {
++                        Image(systemName: "xmark")
++                            .font(.system(size: 10, weight: .bold))
++                            .foregroundStyle(Theme.textSecondary)
++                    }
++                    .buttonStyle(.plain)
++                    .accessibilityLabel("移除待发送消息")
++                }
++            }
++        }
++        .padding(.horizontal, 12)
++        .padding(.vertical, 8)
++        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card))
++        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
++        .accessibilityIdentifier("chat.offlineQueue")
++    }
++
+     private var pendingStrip: some View {
+         ScrollView(.horizontal, showsIndicators: false) {
+             HStack(spacing: 8) {
+                 ForEach(pending) { attachment in
+-                    HStack(spacing: 6) {
+-                        Image(systemName: attachment.kind == .image ? "photo" : "doc")
+-                            .font(.system(size: 11, weight: .semibold))
+-                            .foregroundStyle(Theme.accent)
+-                        Text(attachment.name)
+-                            .font(.system(size: 11))
+-                            .foregroundStyle(Theme.textPrimary)
+-                            .lineLimit(1)
+-                        if attachment.isTruncated == true {
+-                            Text("已截断")
+-                                .font(.system(size: 9.5, weight: .medium))
+-                                .foregroundStyle(Theme.warning)
+-                        } else if let note = attachment.placeholderNote, !note.isEmpty {
+-                            Text(note == "空文件" ? "空文件" : "仅文件名")
+-                                .font(.system(size: 9.5, weight: .medium))
+-                                .foregroundStyle(Theme.textSecondary)
++                    if attachment.kind == .image, let uiImage = UIImage(data: attachment.data) {
++                        ZStack(alignment: .topTrailing) {
++                            Image(uiImage: uiImage)
++                                .resizable()
++                                .scaledToFill()
++                                .frame(width: 52, height: 52)
++                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
++                                .overlay(
++                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
++                                        .stroke(Color.cc.border, lineWidth: 1)
++                                )
++                            Button {
++                                pending.removeAll { $0.id == attachment.id }
++                            } label: {
++                                Image(systemName: "xmark.circle.fill")
++                                    .font(.system(size: 15))
++                                    .foregroundStyle(.white, Color.black.opacity(0.65))
++                            }
++                            .buttonStyle(.plain)
++                            .offset(x: 4, y: -4)
++                            .accessibilityLabel("移除图片")
++                        }
++                        .padding(.top, 4)
++                        .padding(.trailing, 4)
++                    } else {
++                        HStack(spacing: 6) {
++                            Image(systemName: attachment.kind == .image ? "photo" : "doc")
++                                .font(.system(size: 11, weight: .semibold))
++                                .foregroundStyle(Theme.accent)
++                            Text(attachment.name)
++                                .font(.system(size: 11))
++                                .foregroundStyle(Theme.textPrimary)
++                                .lineLimit(1)
++                            if attachment.isTruncated == true {
++                                Text("已截断")
++                                    .font(.system(size: 9.5, weight: .medium))
++                                    .foregroundStyle(Theme.warning)
++                            } else if let note = attachment.placeholderNote, !note.isEmpty {
++                                Text(note == "空文件" ? "空文件" : "仅文件名")
++                                    .font(.system(size: 9.5, weight: .medium))
++                                    .foregroundStyle(Theme.textSecondary)
++                            }
++                            Button {
++                                pending.removeAll { $0.id == attachment.id }
++                            } label: {
++                                Image(systemName: "xmark")
++                                    .font(.system(size: 9, weight: .bold))
++                                    .foregroundStyle(Theme.textSecondary)
++                            }
++                            .buttonStyle(.plain)
+                         }
++                        .padding(.horizontal, 9)
++                        .padding(.vertical, 6)
++                        .background(Capsule().fill(Theme.inputBG))
++                    }
++                }
++                ForEach(failedPhotoNames, id: \.self) { failedName in
++                    HStack(spacing: 5) {
++                        Image(systemName: "exclamationmark.triangle.fill")
++                            .font(.system(size: 11))
++                            .foregroundStyle(Theme.danger)
++                        Text("\(failedName) 加载失败")
++                            .font(.system(size: 11))
++                            .foregroundStyle(Theme.danger)
+                         Button {
+-                            pending.removeAll { $0.id == attachment.id }
++                            failedPhotoNames.removeAll { $0 == failedName }
+                         } label: {
+                             Image(systemName: "xmark")
+                                 .font(.system(size: 9, weight: .bold))
+-                                .foregroundStyle(Theme.textSecondary)
++                                .foregroundStyle(Theme.danger)
+                         }
+                         .buttonStyle(.plain)
+                     }
+-                    .padding(.horizontal, 9)
++                    .padding(.horizontal, 10)
+                     .padding(.vertical, 6)
+-                    .background(Capsule().fill(Theme.inputBG))
++                    .background(Capsule().fill(Theme.danger.opacity(0.12)))
+                 }
+             }
+             .padding(.horizontal, 10)
+@@ -977,27 +1125,42 @@
+     }
+ 
+     private func performSend() {
++        if let sizeError = ImagePrep.validateBatchSize(pending) {
++            store.notice = sizeError
++            return
++        }
+         isNearBottom = true
+         let sent = store.send(text: draft, attachments: pending)
+         guard sent else { return }
+         draft = ""
+         store.clearDraft(for: store.selectedID)
+         pending = []
++        failedPhotoNames = []
+         closeModelPicker()
+         inputFocused = false
+         Keyboard.dismiss()
+         DispatchQueue.main.async { Keyboard.dismiss() }
+     }
+ 
+-    private func loadPhoto(_ item: PhotosPickerItem?) {
+-        guard let item else { return }
++    private func loadPhotos(_ items: [PhotosPickerItem]) {
++        guard !items.isEmpty else { return }
++        let selected = items
++        photoItems = []
++        let existingImageCount = pending.filter { $0.kind == .image }.count
+         Task { @MainActor in
+-            if let data = try? await item.loadTransferable(type: Data.self),
+-               let prepared = ImagePrep.prepare(data) {
+-                pending.append(ChatAttachment(name: "图片.jpg", kind: .image, data: prepared))
+-                warnIfOversized(prepared)
++            for (offset, item) in selected.enumerated() {
++                let label = "图片 \(existingImageCount + offset + 1).jpg"
++                if let data = try? await item.loadTransferable(type: Data.self),
++                   let prepared = ImagePrep.prepare(data) {
++                    pending.append(ChatAttachment(name: label, kind: .image, data: prepared))
++                    warnIfOversized(prepared)
++                } else {
++                    failedPhotoNames.append(label)
++                }
++            }
++            if let sizeError = ImagePrep.validateBatchSize(pending) {
++                store.notice = sizeError
+             }
+-            photoItem = nil
+         }
+     }
+ 
+@@ -1046,35 +1209,61 @@
+ }
+ 
+ /// Two bars in a circle, matching the Muse-style button in the approved design.
++/// Three simple equal-length horizontal bars (C-02), ≥44x44pt hit area, no card/border.
+ private struct HamburgerButton: View {
+     var body: some View {
+-        ZStack {
+-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+-                .fill(Color.cc.card)
+-                .frame(width: 36, height: 36)
+-                .overlay(
+-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+-                        .stroke(Color.cc.border, lineWidth: 1)
+-                )
+-
+-            VStack(alignment: .leading, spacing: 4) {
+-                Capsule()
+-                    .fill(Theme.textPrimary)
+-                    .frame(width: 15, height: 1.9)
+-                Capsule()
+-                    .fill(Theme.textPrimary)
+-                    .frame(width: 11, height: 1.9)
+-                Capsule()
+-                    .fill(Theme.accent)
+-                    .frame(width: 15, height: 1.9)
+-            }
++        VStack(spacing: 5) {
++            Capsule()
++                .fill(Theme.textPrimary)
++                .frame(width: 18, height: 2)
++            Capsule()
++                .fill(Theme.textPrimary)
++                .frame(width: 18, height: 2)
++            Capsule()
++                .fill(Theme.textPrimary)
++                .frame(width: 18, height: 2)
+         }
+         .frame(width: 44, height: 44)
+         .contentShape(Rectangle())
+     }
+ }
+ 
++/// C-08 (R-17): Pure pagination window helper for long conversations (> 200 messages).
++enum ChatPagination {
++    static let threshold = 200
++    static let pageSize = 80
++
++    static func windowRange(totalCount: Int, visibleCount: Int) -> Range<Int> {
++        guard totalCount > threshold else { return 0..<totalCount }
++        let clampedVisible = max(pageSize, visibleCount)
++        let start = max(0, totalCount - clampedVisible)
++        return start..<totalCount
++    }
++
++    static func expandedVisibleCount(totalCount: Int, currentVisible: Int, targetIndex: Int) -> Int {
++        guard totalCount > threshold, targetIndex >= 0, targetIndex < totalCount else { return currentVisible }
++        let needed = totalCount - targetIndex
++        return max(currentVisible, needed)
++    }
++}
++
+ enum ImagePrep {
++    static let maxBatchBytes: Int = 5 * 1024 * 1024
++
++    /// C-06: Validates that combined image attachments do not exceed 5 MB, naming oversized items.
++    static func validateBatchSize(_ attachments: [ChatAttachment], maxTotalBytes: Int = maxBatchBytes) -> String? {
++        let images = attachments.filter { $0.kind == .image }
++        guard !images.isEmpty else { return nil }
++        let total = images.reduce(0) { $0 + $1.data.count }
++        guard total > maxTotalBytes else { return nil }
++        let totalMB = String(format: "%.1f", Double(total) / 1_048_576.0)
++        let largest = images
++            .sorted { $0.data.count > $1.data.count }
++            .prefix(2)
++            .map { "\($0.name)（\(String(format: "%.1f", Double($0.data.count) / 1_048_576.0))MB）" }
++            .joined(separator: "、")
++        return "待发图片总大小 \(totalMB) MB 超过 5 MB 上限（较大：\(largest)），请移除部分图片后重试"
++    }
+     static func prepare(_ data: Data, maxBytes: Int = 1_200_000) -> Data? {
+         guard let image = UIImage(data: data) else { return nil }
+         // The request always labels images as JPEG, so anything else (PNG, HEIC)
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/HermesPanel/Views/ConversationDrawer.swift HermesPanel-1.28/HermesPanel/Views/ConversationDrawer.swift
+--- HermesPanel-1.27/HermesPanel/Views/ConversationDrawer.swift	2026-12-15 19:33:24.657948363 +0000
++++ HermesPanel-1.28/HermesPanel/Views/ConversationDrawer.swift	2026-12-16 06:44:44.338406740 +0000
+@@ -76,12 +76,11 @@
+             if !selectMode {
+                 Button(action: onNew) {
+                     HStack(spacing: 8) {
+-                        PikaIcon(PikaIcon.Name.plus, size: 15, color: .cc.foreground)
+                         Text("新建对话")
+                             .ccText(font: .cc.baseBold, color: .cc.foreground)
+                         Spacer(minLength: 0)
+                     }
+-                    .padding(.horizontal, 12)
++                    .padding(.horizontal, 14)
+                     .frame(height: 42)
+                     .background(
+                         RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card)
+@@ -215,7 +214,6 @@
+                         }
+                     } label: {
+                         HStack(spacing: 8) {
+-                            PikaIcon(PikaIcon.Name.listChecklist, size: 15, color: .cc.foreground)
+                             Text("管理对话")
+                                 .ccText(font: .cc.baseBold, color: .cc.foreground)
+                             Spacer(minLength: 0)
+@@ -224,7 +222,7 @@
+                                     .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                             }
+                         }
+-                        .padding(.horizontal, 12)
++                        .padding(.horizontal, 14)
+                         .frame(height: 42)
+                         .background(
+                             RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card)
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/HermesPanel/Views/MCPServersView.swift HermesPanel-1.28/HermesPanel/Views/MCPServersView.swift
+--- HermesPanel-1.27/HermesPanel/Views/MCPServersView.swift	2026-12-15 19:38:04.958946303 +0000
++++ HermesPanel-1.28/HermesPanel/Views/MCPServersView.swift	2026-12-16 06:47:40.519407536 +0000
+@@ -12,6 +12,12 @@
+         store.gatewayCapabilities.mcpWrite
+     }
+ 
++    private var canProbe: Bool {
++        store.gatewayCapabilities.mcpProbe
++    }
++
++    @State private var expandedProbeTools: Set<String> = []
++
+     var body: some View {
+         VStack(spacing: 0) {
+             headerBar
+@@ -180,39 +186,73 @@
+                 .padding(.leading, 32)
+             }
+ 
+-            if canWrite {
++            if canWrite || canProbe {
++                let isProbing = store.mcpProbingNames.contains(server.name)
+                 HStack(spacing: 16) {
+-                    Button {
+-                        presentEditor(existing: server)
+-                    } label: {
+-                        HStack(spacing: 4) {
+-                            PikaIcon(PikaIcon.Name.edit, size: 13, color: .cc.mutedForeground)
+-                            Text("编辑")
+-                                .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                    if canProbe {
++                        Button {
++                            Task {
++                                if let err = await store.probeMCPServer(name: server.name) {
++                                    CCToastCenter.shared.show(.error, err)
++                                }
++                            }
++                        } label: {
++                            HStack(spacing: 4) {
++                                if isProbing {
++                                    ProgressView().controlSize(.mini)
++                                } else {
++                                    Image(systemName: "bolt.horizontal.circle")
++                                        .font(.system(size: 13))
++                                        .foregroundStyle(Color.cc.primary)
++                                }
++                                Text(isProbing ? "探测中…" : "测试连接")
++                                    .ccText(font: .cc.sm, color: .cc.primary)
++                            }
+                         }
++                        .buttonStyle(.plain)
++                        .disabled(isProbing || store.mcpServersSaving)
++                        .accessibilityIdentifier("mcp.probe.\(server.name)")
+                     }
+-                    .buttonStyle(.plain)
+-                    .disabled(store.mcpServersSaving || isToggling)
+-                    .accessibilityIdentifier("mcp.edit.\(server.name)")
+ 
+-                    Button {
+-                        confirmDelete(server)
+-                    } label: {
+-                        HStack(spacing: 4) {
+-                            PikaIcon(PikaIcon.Name.trash, size: 13, color: .cc.destructive)
+-                            Text("删除")
+-                                .ccText(font: .cc.sm, color: .cc.destructive)
++                    if canWrite {
++                        Button {
++                            presentEditor(existing: server)
++                        } label: {
++                            HStack(spacing: 4) {
++                                PikaIcon(PikaIcon.Name.edit, size: 13, color: .cc.mutedForeground)
++                                Text("编辑")
++                                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                            }
+                         }
++                        .buttonStyle(.plain)
++                        .disabled(store.mcpServersSaving || isToggling)
++                        .accessibilityIdentifier("mcp.edit.\(server.name)")
++
++                        Button {
++                            confirmDelete(server)
++                        } label: {
++                            HStack(spacing: 4) {
++                                PikaIcon(PikaIcon.Name.trash, size: 13, color: .cc.destructive)
++                                Text("删除")
++                                    .ccText(font: .cc.sm, color: .cc.destructive)
++                            }
++                        }
++                        .buttonStyle(.plain)
++                        .disabled(store.mcpServersSaving || isToggling)
++                        .accessibilityIdentifier("mcp.delete.\(server.name)")
+                     }
+-                    .buttonStyle(.plain)
+-                    .disabled(store.mcpServersSaving || isToggling)
+-                    .accessibilityIdentifier("mcp.delete.\(server.name)")
+ 
+                     Spacer(minLength: 0)
+                 }
+                 .padding(.leading, 32)
+                 .padding(.top, 2)
+             }
++
++            if let probe = store.mcpProbeResults[server.name] {
++                probeResultCard(probe)
++                    .padding(.leading, 32)
++                    .padding(.top, 4)
++            }
+         }
+         .padding(.horizontal, 16)
+         .padding(.vertical, 12)
+@@ -272,6 +312,57 @@
+         )
+     }
+ 
++    private func probeResultCard(_ result: MCPProbeResult) -> some View {
++        let isExpanded = expandedProbeTools.contains(result.name)
++        return VStack(alignment: .leading, spacing: 6) {
++            HStack(spacing: 6) {
++                Circle()
++                    .fill(result.reachable ? Color.cc.success : Color.cc.destructive)
++                    .frame(width: 7, height: 7)
++                if result.reachable {
++                    Text("已连接 · \(result.latencyMs)ms · \(result.toolCount) 个工具")
++                        .ccText(font: .cc.xs, color: .cc.success)
++                } else {
++                    Text(result.errorMessage ?? "连接不可达")
++                        .ccText(font: .cc.xs, color: .cc.destructive)
++                        .fixedSize(horizontal: false, vertical: true)
++                }
++                Spacer(minLength: 4)
++                if result.reachable && !result.tools.isEmpty {
++                    Button(isExpanded ? "收起工具" : "查看工具") {
++                        if isExpanded {
++                            expandedProbeTools.remove(result.name)
++                        } else {
++                            expandedProbeTools.insert(result.name)
++                        }
++                    }
++                    .font(.cc.xs)
++                    .foregroundStyle(Color.cc.primary)
++                    .buttonStyle(.plain)
++                }
++            }
++            if isExpanded && !result.tools.isEmpty {
++                VStack(alignment: .leading, spacing: 4) {
++                    ForEach(result.tools) { tool in
++                        VStack(alignment: .leading, spacing: 1) {
++                            Text(tool.name)
++                                .font(.cc.mono(11.5))
++                                .foregroundStyle(Color.cc.foreground)
++                            if let desc = tool.description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
++                                Text(desc)
++                                    .ccText(font: .cc.xs, color: .cc.mutedForeground)
++                                    .lineLimit(2)
++                            }
++                        }
++                    }
++                }
++                .padding(.top, 2)
++            }
++        }
++        .padding(10)
++        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.cc.muted.opacity(0.65)))
++    }
++
+     // MARK: - Helpers & States
+ 
+     private func badge(_ title: String, fg: Color, bg: Color) -> some View {
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/HermesPanel/Views/MemoryView.swift HermesPanel-1.28/HermesPanel/Views/MemoryView.swift
+--- HermesPanel-1.27/HermesPanel/Views/MemoryView.swift	2026-12-15 19:35:15.427947545 +0000
++++ HermesPanel-1.28/HermesPanel/Views/MemoryView.swift	2026-12-16 06:47:51.433407573 +0000
+@@ -7,15 +7,26 @@
+     let onBack: () -> Void
+ 
+     @State private var selectedTarget: MemoryTarget = .memory
++    @State private var searchQuery = ""
+ 
+     private var currentFile: MemoryFile {
+         store.memoryFile(for: selectedTarget)
+     }
+ 
+-    private var entries: [MemoryEntry] {
++    private var allEntries: [MemoryEntry] {
+         currentFile.rawEntries
+     }
+ 
++    private var trimmedSearch: String {
++        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
++    }
++
++    private var entries: [MemoryEntry] {
++        let q = trimmedSearch
++        guard !q.isEmpty else { return allEntries }
++        return allEntries.filter { $0.displayText.localizedCaseInsensitiveContains(q) }
++    }
++
+     private var canWrite: Bool {
+         store.gatewayCapabilities.memoryWriteAPI
+     }
+@@ -32,6 +43,8 @@
+                 VStack(alignment: .leading, spacing: 16) {
+                     tabBar
+ 
++                    searchBar
++
+                     Text("记忆是网关 Agent 长期保留的事实，修改会影响后续对话。")
+                         .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                         .fixedSize(horizontal: false, vertical: true)
+@@ -44,10 +57,12 @@
+ 
+                     if store.memoryLoading && !store.memoryLoaded {
+                         loadingCard
+-                    } else if !currentFile.exists && entries.isEmpty {
++                    } else if !currentFile.exists && allEntries.isEmpty {
+                         emptyCard(title: "尚未创建", detail: "\(currentFile.filename) 尚未在网关创建。")
+-                    } else if entries.isEmpty {
++                    } else if allEntries.isEmpty {
+                         emptyCard(title: "暂无记忆", detail: "当前文件没有已保存的条目。")
++                    } else if entries.isEmpty {
++                        emptyCard(title: "无匹配条目", detail: "未找到包含「\(trimmedSearch)」的条目。")
+                     } else {
+                         VStack(spacing: 10) {
+                             ForEach(entries) { entry in
+@@ -140,17 +155,51 @@
+         .accessibilityIdentifier(identifier)
+     }
+ 
++    private var searchBar: some View {
++        HStack(spacing: 8) {
++            PikaIcon(PikaIcon.Name.search, size: 15, color: .cc.mutedForeground)
++            TextField("搜索\(selectedTarget.title)条目", text: $searchQuery)
++                .font(.cc.base)
++                .foregroundStyle(Color.cc.foreground)
++                .textInputAutocapitalization(.never)
++                .autocorrectionDisabled()
++                .accessibilityIdentifier("memory.search")
++            if !searchQuery.isEmpty {
++                Button {
++                    searchQuery = ""
++                } label: {
++                    PikaIcon(PikaIcon.Name.close, size: 14, color: .cc.mutedForeground)
++                }
++                .buttonStyle(.plain)
++                .accessibilityLabel("清除搜索")
++            }
++        }
++        .padding(.horizontal, 12)
++        .frame(height: 40)
++        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.input))
++        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
++    }
++
++    private var statsText: String {
++        let formattedChars = NumberFormatter.localizedString(from: NSNumber(value: currentFile.charCount), number: .decimal)
++        if trimmedSearch.isEmpty {
++            return "\(allEntries.count) 条 · \(formattedChars) 字"
++        }
++        return "匹配 \(entries.count) / \(allEntries.count) 条 · \(formattedChars) 字"
++    }
++
+     private var metaHeader: some View {
+         HStack(spacing: 8) {
++            Text(statsText)
++                .ccText(font: .cc.sm, color: isNearCharLimit ? .cc.warning : .cc.mutedForeground)
++                .lineLimit(1)
++                .accessibilityIdentifier("memory.stats")
++            Spacer(minLength: 4)
+             if let updatedAt = currentFile.updatedAt {
+-                Text("更新于 北京时间 \(MemoryEntryParser.formatBeijingTime(updatedAt))")
+-                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                Text("北京时间 \(MemoryEntryParser.formatBeijingTime(updatedAt))")
++                    .ccText(font: .cc.xs, color: .cc.mutedForeground)
+                     .lineLimit(1)
+             }
+-            Spacer(minLength: 4)
+-            Text("字数 \(currentFile.charCount) / \(selectedTarget.softCharLimit)")
+-                .ccText(font: .cc.sm, color: isNearCharLimit ? .cc.warning : .cc.mutedForeground)
+-                .lineLimit(1)
+         }
+     }
+ 
+@@ -158,8 +207,9 @@
+ 
+     private func entryCard(_ entry: MemoryEntry) -> some View {
+         VStack(alignment: .leading, spacing: 8) {
+-            Text(entry.displayText)
+-                .ccText(font: .cc.base, color: .cc.foreground)
++            highlightedText(entry.displayText, query: trimmedSearch)
++                .font(.cc.base)
++                .foregroundStyle(Color.cc.foreground)
+                 .fixedSize(horizontal: false, vertical: true)
+                 .frame(maxWidth: .infinity, alignment: .leading)
+ 
+@@ -206,6 +256,20 @@
+         .accessibilityIdentifier("memory.row.\(entry.index)")
+     }
+ 
++    private func highlightedText(_ source: String, query: String) -> Text {
++        guard !query.isEmpty else { return Text(source) }
++        var attributed = AttributedString(source)
++        var searchStart = source.startIndex
++        while let range = source.range(of: query, options: [.caseInsensitive], range: searchStart..<source.endIndex) {
++            if let attrRange = Range(range, in: attributed) {
++                attributed[attrRange].foregroundColor = Color.cc.primary
++                attributed[attrRange].backgroundColor = Color.cc.primary.opacity(0.16)
++            }
++            searchStart = range.upperBound
++        }
++        return Text(attributed)
++    }
++
+     // MARK: - Write Actions (N-05)
+ 
+     private enum EditorMode {
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/HermesPanel/Views/MessageBubble.swift HermesPanel-1.28/HermesPanel/Views/MessageBubble.swift
+--- HermesPanel-1.27/HermesPanel/Views/MessageBubble.swift	2026-12-15 19:32:44.112943525 +0000
++++ HermesPanel-1.28/HermesPanel/Views/MessageBubble.swift	2026-12-16 06:50:04.431408175 +0000
+@@ -34,6 +34,7 @@
+     var highlighted: Bool = false
+ 
+     /// nil = follow the default (open while running, collapsed once finished).
++    @ObservedObject private var speaker = SpeechSpeaker.shared
+     @State private var expanded: Bool?
+     /// nil = follow the default (open while streaming with no answer text yet, collapsed once answer arrives).
+     @State private var reasoningExpanded: Bool?
+@@ -79,6 +80,25 @@
+ 
+                 if message.failed { failureBlock }
+ 
++                if !isUser && speaker.speakingMessageID == message.id {
++                    Button {
++                        speaker.stop()
++                    } label: {
++                        HStack(spacing: 5) {
++                            Image(systemName: "stop.circle.fill")
++                                .font(.system(size: 13))
++                            Text("停止朗读")
++                                .font(.system(size: 11.5, weight: .semibold))
++                        }
++                        .foregroundStyle(Theme.accent)
++                        .padding(.horizontal, 10)
++                        .padding(.vertical, 4)
++                        .background(Capsule().fill(Theme.accent.opacity(0.12)))
++                    }
++                    .buttonStyle(.plain)
++                    .accessibilityIdentifier("message.speech.stop")
++                }
++
+                 metadataRow
+             }
+             .padding(.horizontal, 12)
+@@ -111,6 +131,15 @@
+                         Label("编辑并重发", systemImage: "pencil")
+                     }
+                 }
++                if !isUser, !isStreaming, !SpeechSpeaker.plainTextForSpeech(effectiveText).isEmpty {
++                    let isSpeakingThis = speaker.speakingMessageID == message.id
++                    Button {
++                        speaker.toggle(messageID: message.id, markdownText: effectiveText)
++                    } label: {
++                        Label(isSpeakingThis ? "停止朗读" : "朗读",
++                              systemImage: isSpeakingThis ? "stop.circle" : "speaker.wave.2")
++                    }
++                }
+                 if !isUser, !isStreaming, let onRegenerate {
+                     Button(action: onRegenerate) {
+                         Label("重新生成", systemImage: "arrow.clockwise")
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/HermesPanel/Views/RootView.swift HermesPanel-1.28/HermesPanel/Views/RootView.swift
+--- HermesPanel-1.27/HermesPanel/Views/RootView.swift	2026-12-15 19:32:44.111943512 +0000
++++ HermesPanel-1.28/HermesPanel/Views/RootView.swift	2026-12-16 06:50:04.432408175 +0000
+@@ -4,6 +4,7 @@
+ 
+ struct RootView: View {
+     @EnvironmentObject private var store: AppStore
++    @ObservedObject private var appLock = AppLockManager.shared
+     @Environment(\.scenePhase) private var scenePhase
+     @Environment(\.horizontalSizeClass) private var sizeClass
+     /// On iPad (regular width) the drawer stays pinned beside the chat.
+@@ -118,6 +119,17 @@
+                 Self.applyWindowAppearance(store.appearance)
+             }
+             store.handleScenePhase(phase)
++            switch phase {
++            case .active: appLock.handleScenePhase("active")
++            case .inactive: appLock.handleScenePhase("inactive")
++            case .background: appLock.handleScenePhase("background")
++            @unknown default: break
++            }
++        }
++        .overlay {
++            if appLock.privacyShieldVisible || appLock.isLocked {
++                appLockOverlay
++            }
+         }
+         .onPreferenceChange(CellFramePreferenceKey.self) { frames = $0 }
+         .onAppear {
+@@ -144,6 +156,40 @@
+         }
+     }
+ 
++    private var appLockOverlay: some View {
++        ZStack {
++            Color.cc.background.ignoresSafeArea()
++            VStack(spacing: 16) {
++                AvatarView(size: 56, isStreaming: false)
++                Text("Hermes Panel 已锁定")
++                    .ccText(font: .cc.lgBold, color: .cc.foreground)
++                if let err = appLock.authError, !err.isEmpty {
++                    Text(err)
++                        .ccText(font: .cc.sm, color: .cc.destructive)
++                }
++                if !appLock.privacyShieldVisible {
++                    Button {
++                        Task { await appLock.unlock() }
++                    } label: {
++                        HStack(spacing: 6) {
++                            Image(systemName: "lock.open.fill")
++                                .font(.system(size: 14, weight: .semibold))
++                            Text(appLock.authenticating ? "验证中…" : "使用 \(appLock.biometricLabel) 解锁")
++                                .ccText(font: .cc.baseBold, color: .cc.primaryForeground)
++                        }
++                        .padding(.horizontal, 20)
++                        .frame(height: 44)
++                        .background(Capsule().fill(Color.cc.primary))
++                    }
++                    .buttonStyle(.plain)
++                    .disabled(appLock.authenticating)
++                    .accessibilityIdentifier("applock.unlock")
++                }
++            }
++            .padding(24)
++        }
++    }
++
+     private func presentSettingsSheet() {
+         guard !settingsPresented else { return }
+         settingsPresented = true
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/HermesPanel/Views/SettingsView.swift HermesPanel-1.28/HermesPanel/Views/SettingsView.swift
+--- HermesPanel-1.27/HermesPanel/Views/SettingsView.swift	2026-12-15 19:32:44.111943512 +0000
++++ HermesPanel-1.28/HermesPanel/Views/SettingsView.swift	2026-12-16 06:50:04.432408175 +0000
+@@ -9,6 +9,7 @@
+ /// imperative BottomAlert confirmations, and UIKit share sheets.
+ struct SettingsView: View {
+     @EnvironmentObject private var store: AppStore
++    @ObservedObject private var appLock = AppLockManager.shared
+ 
+     @State private var route: Route = .root
+     @State private var showBackupPicker = false
+@@ -249,6 +250,43 @@
+                         .accessibilityIdentifier("settings.appearance")
+                     }
+ 
++                    if appLock.canUseAppLock {
++                        CCFormSection("安全") {
++                            HStack(spacing: 12) {
++                                Image(systemName: "faceid")
++                                    .font(.system(size: 18, weight: .regular))
++                                    .foregroundStyle(Color.cc.primary)
++                                    .frame(width: 24, height: 24)
++                                VStack(alignment: .leading, spacing: 2) {
++                                    Text("应用锁")
++                                        .ccText(font: .cc.baseBold, color: .cc.foreground)
++                                    Text("切回前台时使用 \(appLock.biometricLabel) 验证")
++                                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
++                                }
++                                Spacer(minLength: 8)
++                                Toggle("", isOn: Binding(
++                                    get: { appLock.isEnabled },
++                                    set: { newValue in
++                                        Task {
++                                            let ok = await appLock.setEnabled(newValue)
++                                            if ok {
++                                                CCToastCenter.shared.show(.success, newValue ? "已开启应用锁" : "已关闭应用锁")
++                                            } else if let err = appLock.authError {
++                                                CCToastCenter.shared.show(.error, err)
++                                            }
++                                        }
++                                    }
++                                ))
++                                .labelsHidden()
++                                .tint(Color.cc.primary)
++                                .accessibilityIdentifier("settings.applock")
++                            }
++                            .padding(.horizontal, 16)
++                            .padding(.vertical, 10)
++                            .frame(minHeight: 52)
++                        }
++                    }
++
+                     // 2. 服务器
+                     CCFormSection(
+                         "服务器",
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/HermesPanelTests/PanelTestsV128.swift HermesPanel-1.28/HermesPanelTests/PanelTestsV128.swift
+--- HermesPanel-1.27/HermesPanelTests/PanelTestsV128.swift	1970-01-01 00:00:00.000000000 +0000
++++ HermesPanel-1.28/HermesPanelTests/PanelTestsV128.swift	2026-12-16 06:50:46.477408359 +0000
+@@ -0,0 +1,204 @@
++import XCTest
++@testable import HermesPanel
++
++final class PanelTestsV128: XCTestCase {
++
++    // MARK: - C-04: Capabilities, Skill Detail & Config Encoding
++
++    func testCapabilities128FlagsAndEndpoints() throws {
++        let json = """
++        {
++          "version": "1.28.0",
++          "features": {
++            "skills_api": true,
++            "skills_write": true,
++            "skills_config_write": true,
++            "mcp_probe": true
++          },
++          "endpoints": {
++            "skill_detail": { "method": "GET", "path": "/v1/skills/{skill_name}" },
++            "skill_config_write": { "method": "PATCH", "path": "/v1/skills/{skill_name}" },
++            "mcp_probe": { "method": "POST", "path": "/v1/mcp/servers/{server_name}/probe" }
++          }
++        }
++        """
++        let parsed = try XCTUnwrap(GatewayCapabilities.parse(from: Data(json.utf8)))
++        XCTAssertTrue(parsed.capabilities.skillsConfigWrite)
++        XCTAssertTrue(parsed.capabilities.mcpProbe)
++        XCTAssertEqual(
++            parsed.capabilities.endpointPath(for: "mcp_probe",
++                                             default: "/v1/mcp/servers/{server_name}/probe",
++                                             substituting: ["{server_name}": "my srv"]),
++            "/v1/mcp/servers/my%20srv/probe"
++        )
++    }
++
++    func testSkillDetailDecodingAndSecretMasking() {
++        let json = Data("""
++        {
++          "ok": true,
++          "skill": {
++            "name": "weather",
++            "description": "天气查询",
++            "enabled": true,
++            "essential": false,
++            "source": "user",
++            "enabled_source": "default",
++            "config_vars": [
++              {"key": "units", "description": "温度单位", "default": "metric", "prompt": "单位"},
++              {"key": "api_key", "description": "密钥", "default": null, "prompt": "API Key"}
++            ],
++            "config": {
++              "units": {"value": "imperial", "is_default": false, "is_secret": false, "has_value": true},
++              "api_key": {"value": "SHOULD_BE_IGNORED", "is_default": false, "is_secret": true, "has_value": true}
++            }
++          }
++        }
++        """.utf8)
++        if case let .success(detail) = HermesClient.decodeSkillDetailResponse(status: 200, data: json) {
++            XCTAssertEqual(detail.name, "weather")
++            XCTAssertEqual(detail.configVars.count, 2)
++            XCTAssertEqual(detail.config["units"]?.value, .string("imperial"))
++            XCTAssertEqual(detail.config["api_key"]?.isSecret, true)
++            XCTAssertEqual(detail.config["api_key"]?.value, .null)
++            XCTAssertEqual(detail.config["api_key"]?.hasValue, true)
++        } else {
++            XCTFail("Expected skill detail decode success")
++        }
++    }
++
++    func testEncodeSkillConfigUpdateBodyWithNullReset() throws {
++        let data = try HermesClient.encodeSkillConfigUpdateBody(
++            enabled: nil,
++            config: [
++                "units": .string("metric"),
++                "retries": .int(3),
++                "verbose": .bool(true),
++                "output_dir": .null
++            ]
++        )
++        let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
++        XCTAssertNil(obj["enabled"])
++        let cfg = try XCTUnwrap(obj["config"] as? [String: Any])
++        XCTAssertEqual(cfg["units"] as? String, "metric")
++        XCTAssertEqual(cfg["retries"] as? Int, 3)
++        XCTAssertEqual(cfg["verbose"] as? Bool, true)
++        XCTAssertTrue(cfg["output_dir"] is NSNull)
++    }
++
++    // MARK: - C-05: MCP Probe Decoding
++
++    func testDecodeMCPProbeReachableAndTimeout() {
++        let okData = Data("""
++        {
++          "ok": true, "name": "fs", "transport": "stdio", "enabled": true,
++          "reachable": true, "latency_ms": 812, "tool_count": 2,
++          "tools": [{"name": "read_file", "description": "Read a file"}, {"name": "list_dir"}],
++          "error": null
++        }
++        """.utf8)
++        if case let .success(res) = HermesClient.decodeMCPProbeResponse(status: 200, data: okData, fallbackName: "fs") {
++            XCTAssertTrue(res.reachable)
++            XCTAssertEqual(res.latencyMs, 812)
++            XCTAssertEqual(res.toolCount, 2)
++            XCTAssertEqual(res.tools.map(\.name), ["read_file", "list_dir"])
++        } else {
++            XCTFail("Expected reachable probe result")
++        }
++
++        let failData = Data("""
++        {
++          "ok": true, "name": "remote", "transport": "http", "enabled": true,
++          "reachable": false, "latency_ms": 5001, "tool_count": 0, "tools": [],
++          "error": {"message": "连接超时（5000ms）", "type": "timeout"}
++        }
++        """.utf8)
++        if case let .success(res) = HermesClient.decodeMCPProbeResponse(status: 200, data: failData, fallbackName: "remote") {
++            XCTAssertFalse(res.reachable)
++            XCTAssertEqual(res.errorType, "timeout")
++            XCTAssertEqual(res.errorMessage, "连接超时（5000ms）")
++        } else {
++            XCTFail("Expected unreachable probe result")
++        }
++    }
++
++    // MARK: - C-06: Multi-image Batch Size Validation
++
++    func testImageBatchSizeValidation() {
++        let small = [
++            ChatAttachment(name: "图片 1.jpg", kind: .image, data: Data(count: 1_000_000)),
++            ChatAttachment(name: "图片 2.jpg", kind: .image, data: Data(count: 1_500_000))
++        ]
++        XCTAssertNil(ImagePrep.validateBatchSize(small))
++
++        let oversized = [
++            ChatAttachment(name: "图片 1.jpg", kind: .image, data: Data(count: 3_000_000)),
++            ChatAttachment(name: "图片 2.jpg", kind: .image, data: Data(count: 2_600_000))
++        ]
++        let err = ImagePrep.validateBatchSize(oversized)
++        XCTAssertNotNil(err)
++        XCTAssertTrue(err?.contains("图片 1.jpg") == true)
++    }
++
++    // MARK: - C-07: Offline Queue Persistence & Retry Cap
++
++    func testOfflineQueuePersistenceAndFailureCap() throws {
++        var item = QueuedMessage(conversationID: "conv-1", text: "离线测试消息")
++        item = AppStore.recordQueueFailure(for: item, error: "timeout")
++        XCTAssertFalse(item.failed)
++        item = AppStore.recordQueueFailure(for: item, error: "timeout")
++        XCTAssertFalse(item.failed)
++        item = AppStore.recordQueueFailure(for: item, error: "timeout")
++        XCTAssertTrue(item.failed)
++        XCTAssertEqual(item.retryCount, 3)
++
++        let state = PersistedState(
++            conversations: [],
++            models: [],
++            serverURL: "https://example.com",
++            selectedID: nil,
++            appearance: "dark",
++            modelHealth: nil,
++            defaultModelID: nil,
++            modelOrder: nil,
++            queuedMessages: [item]
++        )
++        let data = try JSONEncoder().encode(state)
++        let decoded = try XCTUnwrap(Persistence.decode(data))
++        XCTAssertEqual(decoded.queuedMessages?.count, 1)
++        XCTAssertEqual(decoded.queuedMessages?.first?.text, "离线测试消息")
++        XCTAssertEqual(decoded.queuedMessages?.first?.failed, true)
++    }
++
++    // MARK: - C-08: Long Conversation Pagination
++
++    func testChatPaginationWindowAndExpansion() {
++        XCTAssertEqual(ChatPagination.windowRange(totalCount: 50, visibleCount: 80), 0..<50)
++        XCTAssertEqual(ChatPagination.windowRange(totalCount: 200, visibleCount: 80), 0..<200)
++        XCTAssertEqual(ChatPagination.windowRange(totalCount: 300, visibleCount: 80), 220..<300)
++        let expanded = ChatPagination.expandedVisibleCount(totalCount: 300, currentVisible: 80, targetIndex: 100)
++        XCTAssertEqual(expanded, 200)
++        XCTAssertEqual(ChatPagination.windowRange(totalCount: 300, visibleCount: expanded), 100..<300)
++    }
++
++    // MARK: - C-11: Speech Markdown Stripping
++
++    func testSpeechPlainTextStripsCodeAndMarkdown() {
++        let md = """
++        ## 标题说明
++        这是 **重点** 文本，带 [链接](https://example.com) 和 `inlineCode()`。
++        ```swift
++        let secret = 42
++        ```
++        - 第一项
++        ![图](https://example.com/a.png)
++        """
++        let plain = SpeechSpeaker.plainTextForSpeech(md)
++        XCTAssertTrue(plain.contains("标题说明"))
++        XCTAssertTrue(plain.contains("这是 重点 文本，带 链接"))
++        XCTAssertTrue(plain.contains("第一项"))
++        XCTAssertFalse(plain.contains("inlineCode"))
++        XCTAssertFalse(plain.contains("let secret"))
++        XCTAssertFalse(plain.contains("https://"))
++    }
++}
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/HermesPanelUITests/ModelSwitchUITests.swift HermesPanel-1.28/HermesPanelUITests/ModelSwitchUITests.swift
+--- HermesPanel-1.27/HermesPanelUITests/ModelSwitchUITests.swift	2026-12-15 19:38:45.188946000 +0000
++++ HermesPanel-1.28/HermesPanelUITests/ModelSwitchUITests.swift	2026-12-16 06:50:48.411408367 +0000
+@@ -177,6 +177,7 @@
+         XCTAssertTrue(app.buttons["memory.tab.memory"].waitForExistence(timeout: 5), "memory tab missing")
+         XCTAssertTrue(app.buttons["memory.tab.user"].exists, "user profile tab missing")
+         XCTAssertTrue(app.buttons["memory.add"].exists, "memory add button missing")
++        XCTAssertTrue(app.textFields["memory.search"].exists, "memory search field missing")
+         app.buttons["memory.tab.user"].tap()
+         app.buttons["返回"].tap()
+     }
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/README.md HermesPanel-1.28/README.md
+--- HermesPanel-1.27/README.md	2026-12-15 19:39:15.681945775 +0000
++++ HermesPanel-1.28/README.md	2026-12-16 06:50:48.418408366 +0000
+@@ -6,7 +6,7 @@
+ 
+ **接手开发请先看 `开发接手说明.md`（构建、代码地图、约定、坑）与 `需求清单-待完成.md`（全部未完成需求的唯一清单，R-01～R-21）。**
+ 
+-独立 SwiftUI App，当前客户端版本 1.27（Build 42）。1.27 补全智能体与 MCP 服务器 CRUD 管理、记忆原始空白匹配、橘猫顶栏头像、抽屉「系统设置」置顶、防遮挡键盘收起按钮与 CI 模拟器重试。已实现项与验证状态见 `docs/实施状态-1.27.md`。
++独立 SwiftUI App，当前客户端版本 1.28（Build 43）。1.28 完成抽屉与三条杠按钮细节修正、arm64 CI 单测提速、技能详情配置编辑、MCP 连通性测试、多图一次发送、离线发送队列、长对话分页、记忆搜索统计、应用锁与本机朗读。已实现项与验证状态见 `docs/实施状态-1.28.md`。
+ 
+ ## 结构
+ 
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' "HermesPanel-1.27/docs/\345\256\236\346\226\275\347\212\266\346\200\201-1.28.md" "HermesPanel-1.28/docs/\345\256\236\346\226\275\347\212\266\346\200\201-1.28.md"
+--- "HermesPanel-1.27/docs/\345\256\236\346\226\275\347\212\266\346\200\201-1.28.md"	1970-01-01 00:00:00.000000000 +0000
++++ "HermesPanel-1.28/docs/\345\256\236\346\226\275\347\212\266\346\200\201-1.28.md"	2026-12-16 06:50:46.710408361 +0000
+@@ -0,0 +1,31 @@
++# Hermes Panel 1.28（Build 43）实施状态
++
++依据 `docs/需求-1.28-细节修正与能力扩展.md` 完成 iOS 客户端全部 P0、P1 与选定 P2 项，版本号升级至 `1.28 (Build 43)`。
++
++## 一、本版本已实现项
++
++### P0 真机反馈与发版阻塞修复
++- **C-01 抽屉「管理对话」「新建对话」去掉前置图标**：`ConversationDrawer.swift` 中仅移除这两行的前置图标，保留 42pt 卡片、`.padding(.horizontal, 14)` 左对齐、会话计数与 `drawer.new`/`drawer.selectMode` 标识；「系统设置」行图标不动。
++- **C-02 左上角抽屉按钮改回三条简单横杠**：`ChatView.swift` 中 `HamburgerButton` 移除底卡、描边、不等长与强调色第三条线，改为三条 18×2pt 等长同色（`Theme.textPrimary`）横杠、5pt 间距，保留 ≥44×44pt 热区与 `drawer.button`。
++- **C-03 CI 单测超时修复**：`.github/workflows/ios.yml` 中 `unit-tests` 切换为 `macos-15`（arm64 runner），保留模拟器启动重试机制，启用 `-parallel-testing-enabled YES` 并打印模拟器启动与测试耗时。
++
++### P1 新能力与体验补全
++- **C-04 技能详情与配置编辑**：`Capabilities.swift` 新增 `skillsConfigWrite`（`skills_config_write`）、`mcpProbe`（`mcp_probe`）及 `SkillConfigValue`/`SkillConfigVar`/`SkillConfigEntry`/`SkillDetail`；`HermesClient.swift` / `AppStore.swift` 接入 `GET /v1/skills/{skill_name}` 与 `PATCH /v1/skills/{skill_name}`（仅提交改动键、`null` 恢复默认、敏感键始终遮蔽不回显）；`CapabilitiesView.swift` 的 `SkillDetailView` 渲染字符串/布尔/数字/密钥表单与只读降级。
++- **C-05 MCP 服务器「测试连接」**：`HermesClient.swift` / `AppStore.swift` / `MCPServersView.swift` 接入 `POST /v1/mcp/servers/{server_name}/probe`（`timeout_ms: 5000`），由 `mcpProbe` 门控，展示可达/耗时/工具数与可展开工具名列表，不可达原样展示脱敏错误，不修改列表顺序与启停状态。
++- **C-06 多图一次发送**：`ChatView.swift` 的 `PhotosPicker` 改为多选（`maxSelectionCount: 6`），附件区展示每张图片 52×52 缩略图与独立删除按钮、单张加载失败标记不阻塞其余张，发送前校验总图片大小 ≤5MB（`ImagePrep.validateBatchSize`）并明确提示较大图片名。
++- **C-07 离线发送队列（R-13 最小版）**：`Persistence.swift` 新增 `QueuedMessage` 持久化；`AppStore.swift` 接入 `NWPathMonitor` 监听网络，离线文本发送自动入队（含附件明确提示需联网重发），网络恢复后按序去重重发，失败 3 次标红支持手动重试/删除；`ChatView.swift` 输入栏上方展示待发送队列条。
++- **C-08 长对话分页与媒体内存（R-17）**：`ChatView.swift` 新增 `ChatPagination`，消息 >200 条时默认渲染最近 80 条并提供顶部「加载更早消息」（保持原顶部锚点不跳动），搜索/引用跳转自动展开目标所在分页；列表内图片沿用 `MediaCache.downsample(..., maxPixel: 512)` 缩略图解码，全屏再加载 2048pt 高清图。
++- **C-12 记忆页搜索与条数统计**：`MemoryView.swift` 新增搜索框（`memory.search`），大小写不敏感子串过滤并高亮命中片段，顶部展示「N 条 · X 字」（搜索态展示「匹配 M / N 条 · X 字」），过滤态编辑/删除仍严格传 `MemoryEntry.rawText` 作为 `old_text`。
++
++### P2 已落地项
++- **C-10 应用锁（Face ID / 生物识别）**：新增 `Core/AppLockManager.swift`，在 `SettingsView.swift` 增加「安全 → 应用锁」开关（支持设备才显示），开启与关闭均需 `LAContext` 认证，切后台/非活跃立即覆盖隐私遮罩防止切换器截图泄露正文，失败 3 次回退设备密码，`Info.plist` 已补充 `NSFaceIDUsageDescription`。
++- **C-11 回答朗读（本机 TTS）**：新增 `Core/Speech.swift`（`AVSpeechSynthesizer` 中文语音，遵守静音键），自动剥离 Markdown 与代码块，助手消息长按菜单新增「朗读/停止朗读」并在朗读中显示停止按钮，切换对话或切后台自动停止。
++- **C-16 / C-17 测试与文档配套**：新增 `HermesPanelTests/PanelTestsV128.swift`、补充 UI 测试断言，同步 `project.yml`（1.28 / Build 43）、`CHANGELOG.md`、`README.md` 与 `改动清单-1.28.diff`。
++
++## 二、网关侧与后续延后项
++- **G-01 ～ G-06**：由 Hermes 在 VPS 侧 `api_server.py` 实施（不在本 iOS 仓库）。
++- **延后 P2 项**：C-09（Live Activity 需独立 Widget Extension target 与签名配置）、C-13（全量 `Localizable.xcstrings` 中英文抽取）、C-14（全量 Dynamic Type / VoiceOver 专项审查）、C-15（视觉基线截图自动对比）。
++
++## 三、验证状态
++- **已完成（本机静态验证）**：全部 Swift 文件括号配对、硬红线扫描（0 违规）、`PikaIcon.Name` 校验、`Info.plist` XML 校验、`project.yml` 校验、`AppIcon` PNG 校验与 UI 测试标识校验全部通过。
++- **待 CI / 真机验证**：Linux 沙箱不含 `swiftc` / `xcodebuild` 与 Instruments；arm64 `unit-tests` 耗时、`ui-tests`、无签名 IPA 构建、Instruments 长对话帧率/峰值内存基线及真机对接 1.28 网关联调需在 GitHub Actions 与真机完成。
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' "HermesPanel-1.27/docs/\351\234\200\346\261\202-1.28-\347\273\206\350\212\202\344\277\256\346\255\243\344\270\216\350\203\275\345\212\233\346\211\251\345\261\225.md" "HermesPanel-1.28/docs/\351\234\200\346\261\202-1.28-\347\273\206\350\212\202\344\277\256\346\255\243\344\270\216\350\203\275\345\212\233\346\211\251\345\261\225.md"
+--- "HermesPanel-1.27/docs/\351\234\200\346\261\202-1.28-\347\273\206\350\212\202\344\277\256\346\255\243\344\270\216\350\203\275\345\212\233\346\211\251\345\261\225.md"	1970-01-01 00:00:00.000000000 +0000
++++ "HermesPanel-1.28/docs/\351\234\200\346\261\202-1.28-\347\273\206\350\212\202\344\277\256\346\255\243\344\270\216\350\203\275\345\212\233\346\211\251\345\261\225.md"	2026-12-16 06:44:24.704406649 +0000
+@@ -0,0 +1,355 @@
++# Hermes Panel iOS 1.28 需求：细节修正、技能配置与后台体验
++
++- 仓库：`elimcorn/hermes-ios`，分支 `chunui-1.24`
++- 基线：1.27 / Build 42（提交 `47ad8a4`）
++- 编写日期：2026-12-16（北京时间）
++- 分工：**网关端（G-01～G-06）由 Hermes 负责实现**；**客户端（C-01～C-17）由用户负责实现**。
++- 编号：G-xx 网关；C-01～C-03 为 1.27 真机反馈与发版阻塞项（P0）；C-04～C-08 为 1.28 新能力（P1）；C-09～C-17 为旧清单 R-13～R-20 的剩余项与新想法（P2，按时间挑做）。
++
++> 说明：客户端「现状」按 `chunui-1.24` 当前代码核对（行号为 1.27 基线），只描述接口缺口与用户反馈，不替用户改 UI；网关字段以本文件为准，落地后与 `/opt/hermes-agent/gateway/platforms/api_server.py` 一致。
++
++---
++
++## 一、优先级总表
++
++| 编号 | 内容 | 端 | 优先级 | 规模 |
++| --- | --- | --- | --- | --- |
++| C-01 | 抽屉「管理对话」「新建对话」去掉文字前图标 | 客户端 | P0 | S |
++| C-02 | 左上角打开对话列表按钮改回三条简单横杠 | 客户端 | P0 | S |
++| C-03 | CI 单测 20 分钟超时修复（1.27 发版遗留） | 客户端 | P0 | S |
++| G-01 | `GET /v1/skills/{name}` 技能详情与配置声明 | 网关 | P1 | M |
++| G-02 | `PATCH /v1/skills/{name}` 支持 `config` 写入 | 网关 | P1 | M |
++| G-03 | 能力声明与端点表扩展 | 网关 | P1 | S |
++| G-04 | `POST /v1/mcp/servers/{name}/probe` 连通性探测 | 网关 | P1 | M |
++| G-05 | 网关测试（技能配置 + MCP 探测） | 网关 | P1 | S |
++| G-06 | 智能体重命名（可选，风险高） | 网关 | P2 | M |
++| C-04 | 技能详情与配置编辑页 | 客户端 | P1 | M |
++| C-05 | MCP 服务器「测试连接」 | 客户端 | P1 | S |
++| C-06 | 多图一次发送（当前只能单张） | 客户端 | P1 | S |
++| C-07 | 离线发送队列（R-13 最小版） | 客户端 | P1 | M |
++| C-08 | 长对话分页与媒体内存（R-17） | 客户端 | P1 | M |
++| C-09 | 后台运行灵动岛 / Live Activity | 客户端 | P2 | L |
++| C-10 | 应用锁（Face ID / 生物识别） | 客户端 | P2 | M |
++| C-11 | 回答朗读（本机 TTS） | 客户端 | P2 | S |
++| C-12 | 记忆页搜索与条数统计 | 客户端 | P1 | S |
++| C-13 | 多语言（中/英，R-15） | 客户端 | P2 | L |
++| C-14 | 动态字体与 VoiceOver（R-16） | 客户端 | P2 | M |
++| C-15 | 主题 Token 与外观基线（R-18） | 客户端 | P2 | L |
++| C-16 | 测试覆盖率与 CI 产物（R-19） | 客户端 | P2 | M |
++| C-17 | 文档、上架材料与发布配套（R-20） | 客户端 | P2 | S |
++
++---
++
++## 二、客户端 P0（用户 1.27 真机反馈 + 发版遗留）
++
++### C-01 抽屉「管理对话」「新建对话」去掉前置图标（P0，S）
++
++- **现状**：`Views/ConversationDrawer.swift:80` 「新建对话」前有 `PikaIcon(PikaIcon.Name.plus)`；`:219` 「管理对话」前有 `PikaIcon(PikaIcon.Name.listChecklist)`。两行均为 42pt 高、`Color.cc.card` 底 + 1pt `Color.cc.border` 描边的圆角卡片。
++- **要做**：
++  1. 两个入口**只去掉文字前的图标**，文字左对齐，左边距与原来图标位置对齐的视觉重心（建议 `.padding(.horizontal, 14)`）。
++  2. 保留 42pt 高度、圆角卡片样式、按压反馈（`CCNeoPressStyle`）、「管理对话」右侧的会话数（`store.activeConversations.count`）、空列表时的 `.disabled`/半透明、`accessibilityIdentifier`（`drawer.new`、`drawer.selectMode`）与 `accessibilityLabel`。
++  3. 「系统设置」行图标不动。
++- **验收**：抽屉内「管理对话」「新建对话」文字前无任何图标；点击行为、计数徽标、禁用态与 1.27 一致；UI 测试 `drawer.new` / `drawer.selectMode` 仍能命中。
++- **主要文件**：`HermesPanel/Views/ConversationDrawer.swift`。**依赖**：无。
++
++### C-02 左上角抽屉按钮改回三条简单横杠（P0，S）
++
++- **现状**：`Views/ChatView.swift:1049` 的 `HamburgerButton` 是 36×36 圆角卡片（`Color.cc.card` 底 + 1pt 描边），内部三条线**不等长**（15 / 11 / 15pt），第三条用 `Theme.accent` 强调色，整体偏「装饰图标」，用户认为不好看。
++- **要做**：
++  1. 去掉圆角底卡与描边，去掉不等长与彩色第三条线；改为三条**等长、等距、同色**的横杠：建议 18×2pt `Capsule`，间距 5pt，颜色 `Theme.textPrimary`（深浅色都跟随主文字色）。
++  2. 点击区域保持 ≥44×44pt（外层 `.frame(width: 44, height: 44)` + `.contentShape(Rectangle())`），视觉居中，不因去底卡导致点不中。
++  3. 保留 `accessibilityIdentifier("drawer.button")` 与 `accessibilityLabel("对话列表")`，保留 `Keyboard.dismiss()` 与抽屉动画逻辑。
++  4. 顶栏高度 84pt、其余布局不动。
++- **验收**：左上角显示三条简洁横杠，无底卡无描边；浅色/深色下清晰；点击可打开抽屉；UI 测试仍通过。
++- **主要文件**：`HermesPanel/Views/ChatView.swift`（`HamburgerButton`）。**依赖**：无。
++
++### C-03 CI 单测超时修复（P0，S）
++
++- **现状**：`.github/workflows/ios.yml` 全部 job 为 `runs-on: macos-15-intel`（Intel x86_64），`unit-tests` 的「Run Unit Tests (simulator)」步骤 `timeout-minutes: 20`。1.27 的运行 `49704204611`（提交 `47ad8a4`）中 `build-ipa` 9 分 43 秒成功，`unit-tests` 在 20 分钟被终止（`The action 'Run Unit Tests (simulator)' has timed out after 20 minutes`），不是测试断言失败；`ui-tests`/`ui-screenshots` 因此被跳过。日志里能看到模拟器上仍在编译 x86_64 的 ChunUI 源码，说明是 Intel 模拟器整体过慢。
++- **要做**：
++  1. 测试类 job（`unit-tests`、`ui-tests`、`ui-screenshots`）改用 arm64 runner（`runs-on: macos-15`），并确认「Select newest Xcode」步骤能选到与本地一致的 Xcode 26.x；若 arm64 镜像不可用，再退而求其次：保持 `macos-15-intel`，把单测步骤超时提到 45 分钟、job 超时提到 60 分钟。
++  2. 在跑测试前先 `xcrun simctl boot` 预热模拟器（已有 `bootstatus` 重试逻辑保留），测试命令加 `-parallel-testing-enabled YES` 或按需 `-only-testing:HermesPanelTests` 先跑单测。
++  3. 在 workflow 里打印模拟器启动耗时与测试耗时，便于下次判断是否还需调整。
++- **验收**：连续两次 push/手动触发的 `unit-tests` 在 20 分钟内完成且通过；`build-ipa` 仍成功并产出 IPA；`ui-tests` 不再因前序 job 超时被跳过。
++- **主要文件**：`.github/workflows/ios.yml`。**依赖**：无。
++
++---
++
++## 三、网关端（Hermes 负责）
++
++### G-01 技能详情 `GET /v1/skills/{skill_name}`（P1，M）
++
++- **现状**：只有 `GET /v1/skills` 列表（`_handle_skills`，约 3030 行），每行是 `name/description/enabled/essential/source/enabled_source`；没有单技能详情，也看不到技能在 SKILL.md frontmatter 里声明的配置项（`metadata.hermes.config`：`key/description/default/prompt`）与当前生效值。
++- **接口**：`GET /v1/skills/{skill_name}`（Bearer 鉴权，与其他 `/v1` 一致）
++  1. 响应：
++
++```json
++{
++  "ok": true,
++  "skill": {
++    "name": "example-skill",
++    "description": "……",
++    "enabled": true,
++    "essential": false,
++    "source": "user",
++    "enabled_source": "default",
++    "config_vars": [
++      {"key": "output_dir", "description": "输出目录", "default": "~/out", "prompt": "输出目录"}
++    ],
++    "config": {
++      "output_dir": {"value": "/root/out", "is_default": false, "is_secret": false, "has_value": true}
++    }
++  }
++}
++```
++
++  2. `config_vars` 用 `agent/skill_utils.py` 的 `extract_skill_config_vars(frontmatter)` 从 SKILL.md 取；没有声明时返回 `[]`、`config` 返回 `{}`。
++  3. `config` 每个键的当前值按 `skills.config.<key>` 解析（与 `resolve_skill_config_values` 同源：缺省或空串回退 `default`；路径类值按现有规则展开 `~`/`$HOME`）；`is_default` 表示当前是否仍在使用 default。
++  4. 敏感键：key 名不区分大小写匹配 `token|secret|password|passwd|api[_-]?key|access[_-]?key|private[_-]?key|credential` 时视为密钥，`is_secret=true`、`value` 返回 `null`，只用 `has_value` 表示是否已设置；**任何情况下不回显密钥值**。
++  5. 技能不存在返回 `404`；`skills_api` 为 false 时不注册该路由（与列表一致）。
++- **验收**：详情里 `name/enabled/essential/source/enabled_source` 与 `GET /v1/skills` 列表行一致；带 config 声明的技能能拿到 `config_vars` 与当前值；无声明技能返回空；敏感键响应中不出现明文；未知技能 404。
++- **主要文件**：`gateway/platforms/api_server.py`（新增 `_handle_skill_detail` 与路由）。**依赖**：无。**规模**：M。
++
++### G-02 技能配置写入 `PATCH /v1/skills/{skill_name}` 扩展 `config`（P1，M）
++
++- **现状**：`_handle_update_skill`（约 3068 行）只接受 `{"enabled": bool}`，其它 body 直接 `400 'enabled' must be a boolean`；不能改技能配置。
++- **接口**：`PATCH /v1/skills/{skill_name}`，body 可带任意子集：
++  - `enabled`: bool（保持现有语义：全局 `skills.disabled` 增删、essential 不可禁用、`restart_required: false`）。
++  - `config`: 对象 `{ "<key>": <scalar|null> }`；`enabled` 与 `config` 至少要有一个，否则 `400`。
++- **要做**：
++  1. 校验 key：必须是该技能 `config_vars` 里声明过的 key，出现未知 key 返回 `400 {"error":{"message":"Unknown config key(s): a, b","type":"invalid_request_error"}}`，不写入任何字段（要么全成要么全不成）。
++  2. 校验类型：值只能是 `string` / `number`（int 或 float）/ `bool` / `null`；若声明里有 `default`，按 `default` 的类型校验（`bool` 不接受数字，数字不接受字符串）；类型不符返回 `400` 并指明 key。单次最多 64 个键。
++  3. `null` 或空字符串表示「恢复默认」：从 `skills.config` 下删除该键（清除自定义值）；其它值写入。**只改传入的键，未出现的键保持原值**。
++  4. 写入 `config.yaml`：`load_config()` → 在 `skills.config` 下按 `key` 的点号逐级建嵌套字典（与 `_resolve_dotpath` 读取方式一致，不能当扁平带点的键写）→ `save_config()`；写前重新读一次配置，避免覆盖并发写入。
++  5. 响应 `200`：
++
++```json
++{"ok": true, "name": "example-skill", "enabled": true,
++ "updated": ["output_dir", "threshold"],
++ "config": {"output_dir": {"value": "/data/out", "is_default": false, "is_secret": false, "has_value": true}}}
++```
++
++  `config` 与 G-01 同形（敏感键遮蔽，不回显明文）。
++  6. 旧客户端只发 `{"enabled": bool}` 必须仍然成功；`enabled` 的 essential 保护、404、500 行为不变；异常日志不记录请求体与配置值。
++- **验收**：改一项后 `GET /v1/skills/{name}` 反映新值；未知 key 返回 400 且文件未变；类型错误 400；`null`/空串回退 default；只改 `config` 时 `enabled` 不变；只改 `enabled` 时 config 不变；点号 key（如 `a.b`）能正确嵌套读写。
++- **主要文件**：`gateway/platforms/api_server.py`（改造 `_handle_update_skill`，复用 G-01 的解析/遮蔽辅助）。**依赖**：G-01。**规模**：M。
++
++### G-03 能力声明与端点表扩展（P1，S）
++
++- **现状**：`_STATIC_FEATURE_FLAGS` 有 `skills_api: True`、`skills_write: True`，无配置写入开关；`_CAPABILITY_ENDPOINTS` 只有 `skills`（GET `/v1/skills`）与 `skills_update`（PATCH `/v1/skills/{skill_name}` 挂 `skills_write`）。
++- **要做**：
++  1. `_STATIC_FEATURE_FLAGS` 增加 `skills_config_write: True`（在 G-02 落地后再置 True，未落地前保持 False，避免客户端提前显示表单）。
++  2. `_CAPABILITY_ENDPOINTS` 增加：`skill_detail`（GET `/v1/skills/{skill_name}`，挂 `skills_api`）、`skill_config_write`（PATCH `/v1/skills/{skill_name}`，挂 `skills_config_write`）、`mcp_probe`（POST `/v1/mcp/servers/{server_name}/probe`，挂 `mcp_probe`）。
++  3. `_STATIC_FEATURE_FLAGS` 增加 `mcp_probe: True`（与 G-04 同步）。
++- **验收**：`GET /v1/capabilities` 出现三个新端点键与两个新开关；旧网关缺键时客户端按 false/缺省处理。
++- **主要文件**：`gateway/platforms/api_server.py`。**依赖**：G-02、G-04。**规模**：S。
++
++### G-04 MCP 服务器连通性探测 `POST /v1/mcp/servers/{server_name}/probe`（P1，M）
++
++- **现状**：`GET /v1/mcp/servers` 只能看到配置（脱敏），不知道服务器当前能否连通、暴露哪些工具；1.27 明确未做探测接口。
++- **接口**：`POST /v1/mcp/servers/{server_name}/probe`，body 可选 `{"timeout_ms": 5000}`（1000–15000，缺省 5000，越界截断）。**只读探测，不保存、不修改配置。**
++  1. 可达响应：
++
++```json
++{"ok": true, "name": "fs", "transport": "stdio", "enabled": true, "reachable": true,
++ "latency_ms": 812, "tool_count": 12,
++ "tools": [{"name": "read_file", "description": "……"}],
++ "error": null}
++```
++
++  2. 不可达也返回 `200`（探测本身成功，结论是不可达）：
++
++```json
++{"ok": true, "name": "fs", "transport": "http", "enabled": true, "reachable": false,
++ "latency_ms": 5001, "tool_count": 0, "tools": [],
++ "error": {"message": "连接超时（5000ms）", "type": "timeout"}}
++```
++
++  `error.type` 取 `timeout` / `connect` / `protocol` / `config` 之一；`error.message` 必须脱敏：不含 `env`/`headers` 值、不含 URL 的 userinfo 与 query。
++  3. 服务器不存在返回 `404`；`mcp_probe` 为 false 时不注册路由。
++  4. 探测在 `asyncio.to_thread` 或子进程里限时执行；`stdio` 探测启动的子进程结束后必须终止（超时也要 kill），不残留进程；`tools` 列表最多返回 100 条、每条 `description` 截断到 200 字符。
++  5. 禁用（`enabled=false`）的服务器**也允许探测**（用于验证配置是否可用），响应里的 `enabled` 如实返回。
++- **验收**：能连的服务器返回工具数与工具名；不能连的返回 `reachable:false` 与可读错误；耗时不超过 `timeout_ms + 1s`；响应中搜不到任何 env/header 值；不存在返回 404。
++- **主要文件**：`gateway/platforms/api_server.py`（新增 `_handle_mcp_probe` 与路由）。**依赖**：现有 MCP 配置读取逻辑。**规模**：M。
++
++### G-05 网关测试（P1，S）
++
++- **现状**：`tests/gateway/` 没有 `/v1/skills/{name}` 详情/配置写入与 MCP probe 的处理器测试。
++- **要做**：新增 `tests/gateway/test_api_server_skill_config.py` 与 `tests/gateway/test_api_server_mcp_probe.py`，用 aiohttp `TestClient(TestServer(app))` + 临时 `HERMES_HOME` 覆盖：
++  1. 技能详情：有/无 config 声明、未知技能 404、敏感键遮蔽；
++  2. 配置写入：改单键、点号嵌套键、未知键 400 且文件未变、类型错误 400、`null`/空串回退默认、只改 enabled 时 config 不变、只改 config 时 enabled 不变；
++  3. MCP probe：可达/超时（mock 客户端）/未知服务器 404、响应不含 env/headers 值；
++  4. capabilities：三个新端点键与两个开关。
++- **验收**：`env -u HERMES_HOME .venv/bin/python -m pytest tests/gateway/test_api_server_skill_config.py tests/gateway/test_api_server_mcp_probe.py -q` 全通过；`tests/gateway/test_api_server.py -k capabilities` 仍通过。
++- **主要文件**：`tests/gateway/test_api_server_skill_config.py`（新）、`tests/gateway/test_api_server_mcp_probe.py`（新）。**依赖**：G-01～G-04。**规模**：S。
++
++### G-06 智能体重命名（P2，可选，风险高）
++
++- **现状**：1.27 明确不做（`rename_profile` 会停网关、改目录、更新引用）；`PATCH /v1/agents/{name}` 只改 `display_name`/`description`/`provider`+`model`。
++- **要做**（先核实 `hermes_cli.profiles` 是否已有可用的重命名实现，没有就不做、不要硬造）：
++  1. `POST /v1/agents/{agent_name}/rename`，body `{"new_name": "..."}`；校验规则与创建一致（小写字母/数字/`-`/`_`，禁止 `default`）。
++  2. 拒绝 `default`（400）；目标名已存在 409；不存在 404；调用现有 rename 流程并返回 `200 {"ok": true, "agent": {…与 GET /v1/agents 单行同形…}}`。
++  3. 若该 profile 的网关在运行，先停后迁；失败回滚目录名与配置。
++- **验收**：重命名后 `GET /v1/agents` 只见新名；旧名 404；其他 profile 不受影响；`default` 被拒。
++- **主要文件**：`gateway/platforms/api_server.py`、`hermes_cli/profiles.py`。**依赖**：现有 rename 能力。**规模**：M。
++
++---
++
++## 四、客户端 P1（新能力，对接网关 1.28）
++
++### C-04 技能详情与配置编辑（P1，M）
++
++- **现状**：`Views/CapabilitiesView.swift` 的技能列表只能看名称/描述与启用开关（`PATCH /v1/skills/{name}` 的 `enabled`），不能看也不能改技能配置。
++- **要做**：
++  1. 能力探测：`GatewayCapabilities` 增加 `skillsConfigWrite`（`skills_config_write`，缺省 false）、`mcpProbe`（`mcp_probe`，缺省 false），解析 `endpoints` 的 `skill_detail`、`skill_config_write`、`mcp_probe`（取不到回退默认路径）。
++  2. 技能行点击进入详情（新 `SkillDetailView` 或 sheet）：标题、描述、来源徽标、启用开关（沿用现有 PATCH）；`config_vars` 非空时渲染表单：
++     - `string` → `TextField`；`bool` → `Toggle`；`number` → 数字键盘 `TextField`；有 `default` 时在占位或副标题显示默认值，有 `prompt` 时作字段说明。
++     - 敏感键（`is_secret=true`）：不显示值，占位「已设置，留空保持不变」/「未设置」，输入框初始为空；用户输入才提交该键。
++     - 「恢复默认」按钮：对该键发送 `null`。
++  3. 保存只提交改动过的键；`skillsConfigWrite == false` 时表单只读（显示当前值，不显示保存按钮），不弹横幅；保存失败保留输入并在页内显示服务端 `error.message`；成功后回拉 `GET /v1/skills/{name}` 刷新。
++  4. 无 `config_vars` 时详情页只显示描述与启用开关，不显示空表单。
++- **验收**：改一项字符串、一项布尔保存后刷新保持；「恢复默认」后回显 default；敏感键界面与日志不出现明文；旧网关只读不崩。
++- **主要文件**：`Core/Capabilities.swift`、`Core/HermesClient.swift`、`Views/CapabilitiesView.swift`（或新 `Views/SkillDetailView.swift`）。**依赖**：G-01～G-03。
++
++### C-05 MCP 服务器「测试连接」（P1，S）
++
++- **现状**：`Views/MCPServersView.swift` 只有列表、启停与增删改，没有连通性检测。
++- **要做**：
++  1. 行内菜单/编辑页增加「测试连接」，调用 `POST /v1/mcp/servers/{name}/probe`（`timeout_ms: 5000`）；`mcpProbe == false` 时隐藏入口。
++  2. 探测中显示 loading 并禁用重复点击；结果以页内卡片/Toast 展示：可达 → 「已连接 · 812ms · 12 个工具」并可展开工具名列表；不可达 → 错误文案（服务端 `error.message` 已脱敏，原样展示）。
++  3. 不因探测修改列表排序或启停状态；探测失败不影响其它服务器。
++- **验收**：对已配置服务器点测试能显示可达/耗时/工具数；断开或错误地址显示不可达原因；不出现 env/header 值。
++- **主要文件**：`Views/MCPServersView.swift`、`Core/HermesClient.swift`、`Core/Capabilities.swift`。**依赖**：G-03、G-04。
++
++### C-06 多图一次发送（P1，S）
++
++- **现状**：`Views/ChatView.swift:41` 为单个 `@State private var photoItem: PhotosPickerItem?`，`:143` `.photosPicker(isPresented:selection:matching:)` 只能选一张；文件选择器已支持多选（`allowsMultipleSelection: true`）。
++- **要做**：
++  1. 照片选择改为多选：`@State private var photoItems: [PhotosPickerItem] = []`，`maxSelectionCount: 6`（或按网关/模型上限 9，先取 6）；`onChange` 逐张读取并按现有 `ImagePrep.prepare` 压缩。
++  2. 输入栏上方附件区（若已有单张缩略图则扩展）展示所有待发图片缩略图，每张右上角可删除；加载失败的单张显示失败标记并可移除，不阻塞其它张。
++  3. 发送时按选择顺序组成多个 `image_url` parts；总大小超过 5MB 时本地提示并拒绝发送（提示哪几张过大），不静默丢弃。
++  4. 与草稿/引用共存：切会话回来未发送的图片保留与否按现有附件逻辑（若不保留需在切换时提示）。
++- **验收**：一次选 3 张图发送，网关收到 3 张且顺序正确；删掉其中一张后只发剩余 2 张；选 7 张时最多取 6 张并提示。
++- **主要文件**：`Views/ChatView.swift`、`Core/AppStore.swift`（如附件结构需要）。**依赖**：无。
++
++### C-07 离线发送队列（R-13 最小版，P1，M）
++
++- **现状**：断网时发送直接失败需手动重发；无 `NWPathMonitor`、无持久化队列。
++- **要做**：
++  1. 文本发送在「网络不可达/超时/连接失败」时进入待发送队列（按会话保存到 `Persistence`，退出重开仍在），输入栏上方显示队列条（条数、每条内容摘要、删除/立即重试）。
++  2. `NWPathMonitor` 监听恢复，恢复后按入队顺序逐条发送；同一会话串行，不同会话按时间顺序；发送前检查该条是否已成功（避免重复提交，按本地消息 ID 去重）。
++  3. 单条失败 3 次后停止并标红，提供手动重试/删除；附件不入队（提示需联网后重发）。
++  4. 发送中的队列条不阻塞输入；发送成功从队列移除并清除对应草稿。
++- **验收**：飞行模式发 2 条 → 恢复网络 → 按序送达且不重复；杀进程重开后队列仍在；删除某条后不再发送。
++- **主要文件**：`Core/AppStore.swift`、`Core/HermesClient.swift`、`Core/Persistence.swift`、`Views/ChatView.swift`。**依赖**：无。
++
++### C-08 长对话分页与媒体内存（R-17，P1，M）
++
++- **现状**：`ChatView` 用 `ForEach(conversation.messages)` 一次性渲染全部消息；图片未限解码尺寸。
++- **要做**：
++  1. 消息 >200 时分页：初始只渲染最近 80 条，上滑到顶加载更早 80 条（保持滚动位置不跳）；搜索定位/引用跳转时若目标在未加载区，先加载到该条再滚动。
++  2. 列表内图片用缩略图解码（长边 ≤512），点开全屏再加载原图；复用 `MediaCache`。
++  3. 提供 Instruments 基线（启动时间、滚动帧率、峰值内存）写入 `docs/实施状态-1.28.md`。
++- **验收**：1000 条纯文本会话滚动 ≥55fps；50 张图会话峰值内存较 1.27 下降 ≥30%；跳转定位仍准确。
++- **主要文件**：`Views/ChatView.swift`、`Views/MediaViews.swift`、`Core/MediaCache.swift`。**依赖**：无。
++
++### C-12 记忆页搜索与条数统计（P1，S）
++
++- **现状**：`Views/MemoryView.swift` 按 `§` 拆分展示「记忆」「用户画像」两栏，可增/改/删，但没有搜索；条目多时找一条要翻很久。
++- **要做**：
++  1. 顶部搜索框：按关键词过滤当前标签页条目（大小写不敏感、支持中文子串），命中片段高亮；空结果给明确文案。
++  2. 显示统计：条目数、总字符数（如「12 条 · 3,204 字」）。
++  3. 过滤状态下编辑/删除仍使用原始条目文本作为 `old_text`（沿用 `MemoryEntryParser.splitRaw`，不能拿高亮/裁剪后的文本提交）；操作成功后回到过滤列表并刷新。
++  4. 搜索不改变服务端数据，不额外发请求。
++- **验收**：搜关键词只显示命中条目；在过滤结果里编辑/删除成功且其他条目不变；清空搜索恢复全部。
++- **主要文件**：`Views/MemoryView.swift`、`Core/Models.swift`（`MemoryEntryParser`）。**依赖**：无。
++
++---
++
++## 五、客户端 P2（旧清单剩余 + 新想法）
++
++### C-09 后台运行灵动岛 / Live Activity（P2，L）
++
++- **现状**：App 退后台后只能靠通知得知完成；无 `ActivityKit`/Widget Extension。
++- **要做**：新增 Widget Extension（Live Activity）与 `NSSupportsLiveActivities=YES`；run 开始且 App 进入后台时启动活动：会话标题、模型名、已用时、状态（生成中 / 等待审批 / 完成 / 失败），提供「停止」按钮（App Intents 调 `POST /v1/runs/{id}/stop`）；run 结束自动结束活动并保留最多 30 秒；设置页开关默认关；无活动时不常驻；审批等待状态与 App 内授权卡片一致。
++- **验收**：后台生成时锁屏/灵动岛可见并显示用时；点停止后 run 停止且 App 内状态同步；完成后活动消失。
++- **主要文件**：新 Widget target、`Core/BackgroundTurn.swift`、`Core/RunEvents.swift`、`Views/SettingsView.swift`、`project.yml`。**依赖**：无（网关 `/v1/runs` 已有）。
++
++### C-10 应用锁（Face ID / 生物识别）（P2，M）
++
++- **现状**：无本地认证；App 打开即可看到全部会话。
++- **要做**：设置页「安全」分区新增「应用锁」开关；开启时先做一次 `LAContext` 生物识别验证（不可用/未录入时回退设备密码，均不可用则不允许开启）；App 进入后台立即覆盖遮罩（App Switcher 快照不含正文），回前台需验证；验证失败 3 次回退设备密码；关闭应用锁也需先验证；无生物识别设备隐藏入口；不影响 Keychain 与网络请求。
++- **验收**：开启后切后台再回需验证；App 切换器截图无会话正文；关闭后不再验证。
++- **主要文件**：`Core/Keychain.swift`、`Views/SettingsView.swift`、`App/SceneDelegate.swift`（或 `HermesPanelApp.swift`）。**依赖**：无。
++
++### C-11 回答朗读（本机 TTS）（P2，S）
++
++- **现状**：消息只能复制/分享/引用；无朗读。
++- **要做**：消息长按菜单加「朗读」（仅助手文本消息）；用 `AVSpeechSynthesizer` 本机中文语音，不调用网关 `audio_api`；流式完成后也可点朗读；朗读时消息旁显示停止按钮，同一时刻只读一条；退出会话/切后台/开始新朗读时自动停止；遵守静音键；朗读文本去掉 Markdown 标记与代码块（只读正文）。
++- **验收**：点朗读有中文语音；再点另一条会停上一条；退出会话无残留朗读；代码块不朗读。
++- **主要文件**：`Views/MessageBubble.swift`、`Views/MarkdownMessageView.swift`、新 `Core/Speech.swift`。**依赖**：无。
++
++### C-13 多语言（中/英，R-15，P2，L）
++
++- **现状**：全部中文硬编码，`CFBundleDevelopmentRegion=zh_CN`，无 `Localizable.xcstrings`。
++- **要做**：引入 String Catalog，先抽设置页、连接页、错误提示、抽屉、聊天关键文案；英文为第二语言；服务端返回的错误保持原文；语言跟随系统。
++- **验收**：系统切英文后主要界面无中文残留（产品名/服务端内容除外）；中文环境与现状一致。
++- **主要文件**：新增 `Localizable.xcstrings`、全部 View。
++
++### C-14 动态字体与 VoiceOver（R-16，P2，M）
++
++- **现状**：字号多为固定 pt；约 30 处 `accessibilityLabel`，未系统检查。
++- **要做**：设置页、聊天页、定时任务页关键文字支持 Dynamic Type（到 XXXL 不截断关键按钮）；图标按钮补 `accessibilityLabel`（含 C-02 后的三条杠、C-01 后的抽屉入口）；开关补 `accessibilityValue`；媒体（图片/播放器）补描述。
++- **验收**：最大字号下可完整操作发送消息与设置；VoiceOver 走通「选服务器→发消息→听回答」。
++- **主要文件**：`Core/Theme.swift`、全部 View。
++
++### C-15 主题 Token 与外观基线（R-18，P2，L）
++
++- **现状**：`Core/Theme.swift` 存在但视图里仍有硬编码字号/间距/颜色；外观回归靠人眼。
++- **要做**：抽取语义化 token（背景/卡片/分隔线/文字三级/强调/警告/字号阶梯）；用 token 替换硬编码；用模拟器截图脚本对 6 个界面 × 3 种外观做基线对比并接入 CI。
++- **验收**：替换后界面与现状一致或仅有预期变化；基线脚本可在 CI 运行。
++- **主要文件**：`Core/Theme.swift`、全部 View、`.github/workflows/`。
++
++### C-16 测试覆盖率与 CI 产物（R-19，P2，M）
++
++- **现状**：单测已接入 CI 但 1.27 因超时未跑完；覆盖率只收集未设门槛。
++- **要做**：C-03 之后为 C-04/C-06/C-07 补单测；Core 关键状态机（SSE 解析、重连、后台交接、存档迁移、离线队列）覆盖率 ≥70%；CI 输出覆盖率并在 PR 摘要展示；连续 3 次全绿并记录。
++- **验收**：3 次全绿；覆盖率报告可在 CI 产物下载；新单测随功能提交。
++- **主要文件**：`HermesPanelTests/`、`.github/workflows/ios.yml`。
++
++### C-17 文档、上架材料与发布配套（R-20，P2，S）
++
++- **现状**：`README.md` 与 `设计与项目说明.md` 部分章节停留在旧版本；`dl.lcorn.top/version.json` 尚未发布。
++- **要做**：发版时同步 README、设计与项目说明、CHANGELOG、需求状态、回归清单；发布 `version.json`（build、download_url、release_notes、minimum_supported_version）；核对隐私与审核草稿与 `PrivacyInfo.xcprivacy`（如 C-10/C-11 新增权限需补用途说明）。
++- **验收**：发版 PR 含文档更新；更新检查能发现新 build；隐私清单 `plutil -lint` 通过。
++- **主要文件**：`README.md`、`设计与项目说明.md`、`CHANGELOG.md`、`docs/`、`dl.lcorn.top/version.json`。
++
++---
++
++## 六、明确不做（本轮）
++
++- 不做智能体重命名客户端入口（G-06 仅在网关侧可选，未完成前客户端不显示）。
++- 不做 MCP 服务器「从网关拉取工具列表并缓存」的持久化（probe 返回即用即丢）。
++- 不做网关侧技能配置 schema 的新格式（沿用 SKILL.md `metadata.hermes.config` 的 `key/description/default/prompt`）。
++- 不新增客户端第三方依赖，不改最低系统版本（iOS 18.6），不做 iPad 适配。
++- 不改 `audio_api`/`realtime_voice`/`admin_config_rw` 等 feature 开关；C-11 只用本机 TTS。
++- 不做消息端到端加密/多用户。
++
++## 七、网关接口速查（1.28 新增）
++
++| 方法 | 路径 | 成功响应 | 主要错误 |
++| --- | --- | --- | --- |
++| GET | `/v1/skills/{name}` | `200 {"ok":true,"skill":{…}}` | 404 技能不存在 |
++| PATCH | `/v1/skills/{name}` | `200 {"ok":true,"name":…,"enabled":…,"updated":[…],"config":{…}}` | 400 无字段/未知 key/类型错误；404；500 |
++| POST | `/v1/mcp/servers/{name}/probe` | `200 {"ok":true,"reachable":bool,…}` | 404 服务器不存在；400 timeout 非法（截断处理） |
++
++- 错误体统一 `{"error":{"message":…,"type":"invalid_request_error"|"server_error"}}`。
++- 技能 `config` 每项 `{"value","is_default","is_secret","has_value"}`；敏感键 `value=null`。
++- capabilities 新增开关 `skills_config_write`、`mcp_probe`，端点 `skill_detail`、`skill_config_write`、`mcp_probe`。
++
++## 八、建议顺序
++
++1. **客户端 P0（先做，当天可发）**：C-01 → C-02 → C-03；跑一次 CI 确认单测不再超时。
++2. **网关（Hermes）**：G-01 → G-02 → G-04 → G-03 → G-05（本地 pytest 通过后由用户在服务器重启网关并验证）；G-06 视时间。
++3. **客户端 P1**：C-12（无依赖）→ C-06 → C-05 → C-04 → C-07 → C-08。
++4. **客户端 P2**：按用户兴趣挑：C-11 → C-10 → C-09 → C-13 → C-14 → C-15 → C-16 → C-17（C-17 随发版必做）。
+diff -ruN '--exclude=.git' '--exclude=build' '--exclude=*.diff' '--exclude=*.zip' '--exclude=.DS_Store' '--exclude=__pycache__' HermesPanel-1.27/project.yml HermesPanel-1.28/project.yml
+--- HermesPanel-1.27/project.yml	2026-12-15 19:38:45.188946000 +0000
++++ HermesPanel-1.28/project.yml	2026-12-16 06:50:48.409408367 +0000
+@@ -11,8 +11,8 @@
+ settings:
+   base:
+     SWIFT_VERSION: "5.9"
+-    MARKETING_VERSION: "1.27"
+-    CURRENT_PROJECT_VERSION: "42"
++    MARKETING_VERSION: "1.28"
++    CURRENT_PROJECT_VERSION: "43"
+     TARGETED_DEVICE_FAMILY: "1"
+     SUPPORTS_MACCATALYST: NO
+ targets:

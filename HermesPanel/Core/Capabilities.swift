@@ -22,6 +22,9 @@ struct GatewayCapabilities: Equatable {
     /// N-12 (1.27): Agents & MCP write capability switches (default false for older gateways).
     var agentsWrite: Bool = false
     var mcpWrite: Bool = false
+    /// C-04 / C-05 (1.28): Skill config write & MCP probe capability switches (default false for older gateways).
+    var skillsConfigWrite: Bool = false
+    var mcpProbe: Bool = false
     /// N-01 / N-12: endpoint path mapping keyed by capability endpoint name
     /// (e.g. "agents", "agents_create", "agents_update", "agents_delete",
     /// "mcp_servers", "mcp_create", "mcp_update", "mcp_delete", "memory").
@@ -113,6 +116,8 @@ struct GatewayCapabilities: Equatable {
             memoryWriteAPI: (features["memory_write_api"] as? Bool) == true,
             agentsWrite: (features["agents_write"] as? Bool) == true,
             mcpWrite: (features["mcp_write"] as? Bool) == true,
+            skillsConfigWrite: (features["skills_config_write"] as? Bool) == true,
+            mcpProbe: (features["mcp_probe"] as? Bool) == true,
             endpoints: endpoints,
             mediaEndpoint: mediaEndpoint,
             inlineMedia: inlineMedia,
@@ -228,4 +233,112 @@ struct ToolsetInfo: Decodable, Identifiable, Hashable {
 struct CapabilitiesSnapshot {
     var skills: [SkillInfo]
     var toolsets: [ToolsetInfo]
+}
+
+
+// MARK: - 1.28 Skill Detail & Config Models (C-04)
+
+/// JSON scalar value for a skill configuration entry (`string` | `number` | `bool` | `null`).
+enum SkillConfigValue: Equatable, Hashable {
+    case string(String)
+    case int(Int)
+    case double(Double)
+    case bool(Bool)
+    case null
+
+    var displayString: String {
+        switch self {
+        case let .string(s): return s
+        case let .int(i): return String(i)
+        case let .double(d): return String(d)
+        case let .bool(b): return b ? "true" : "false"
+        case .null: return ""
+        }
+    }
+
+    var boolValue: Bool? {
+        if case let .bool(b) = self { return b }
+        return nil
+    }
+
+    var isNumber: Bool {
+        switch self {
+        case .int, .double: return true
+        default: return false
+        }
+    }
+
+    var jsonObject: Any {
+        switch self {
+        case let .string(s): return s
+        case let .int(i): return i
+        case let .double(d): return d
+        case let .bool(b): return b
+        case .null: return NSNull()
+        }
+    }
+
+    static func fromAny(_ raw: Any?) -> SkillConfigValue {
+        guard let raw, !(raw is NSNull) else { return .null }
+        if let num = raw as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return .bool(num.boolValue)
+            }
+            let d = num.doubleValue
+            if floor(d) == d && d >= Double(Int.min) && d <= Double(Int.max) {
+                return .int(num.intValue)
+            }
+            return .double(d)
+        }
+        if let s = raw as? String { return .string(s) }
+        return .string(String(describing: raw))
+    }
+}
+
+/// Declaration of a single config variable from `SKILL.md` (`metadata.hermes.config`).
+struct SkillConfigVar: Identifiable, Equatable, Hashable {
+    var key: String
+    var description: String?
+    var defaultValue: SkillConfigValue?
+    var prompt: String?
+
+    var id: String { key }
+
+    enum Kind {
+        case bool
+        case number
+        case string
+    }
+
+    func inferredKind(currentValue: SkillConfigValue?) -> Kind {
+        if let d = defaultValue {
+            if case .bool = d { return .bool }
+            if d.isNumber { return .number }
+        }
+        if let c = currentValue {
+            if case .bool = c { return .bool }
+            if c.isNumber { return .number }
+        }
+        return .string
+    }
+}
+
+/// Runtime value metadata for one skill config key returned by `GET /v1/skills/{name}`.
+struct SkillConfigEntry: Equatable, Hashable {
+    var value: SkillConfigValue
+    var isDefault: Bool
+    var isSecret: Bool
+    var hasValue: Bool
+}
+
+/// Full detail payload returned by `GET /v1/skills/{skill_name}` (G-01 / C-04).
+struct SkillDetail: Equatable {
+    var name: String
+    var description: String
+    var enabled: Bool
+    var essential: Bool
+    var source: String?
+    var enabledSource: String?
+    var configVars: [SkillConfigVar]
+    var config: [String: SkillConfigEntry]
 }

@@ -38,8 +38,11 @@ struct ChatView: View {
     @State private var showModelPicker = ProcessInfo.processInfo.arguments.contains("-uiDemoPicker")
     @State private var modelQuery = ""
     @State private var pending: [ChatAttachment] = []
-    @State private var photoItem: PhotosPickerItem?
+    @State private var photoItems: [PhotosPickerItem] = []
+    @State private var failedPhotoNames: [String] = []
     @State private var showPhotoPicker = false
+    /// C-08 (R-17): number of newest messages currently rendered when conversation exceeds 200 messages.
+    @State private var visibleMessageCount = ChatPagination.pageSize
     @State private var showFilePicker = false
     @StateObject private var voice = VoiceInputController()
     /// True while the list should follow new content. Only the user changes it:
@@ -140,16 +143,20 @@ struct ChatView: View {
         .background(Theme.chatBG)
         .overlay(alignment: .top) { errorBanner }
         .safeAreaInset(edge: .bottom, spacing: 0) { inputBar }
-        .photosPicker(isPresented: $showPhotoPicker, selection: $photoItem, matching: .images)
-        .onChange(of: photoItem) { _, item in loadPhoto(item) }
+        .photosPicker(isPresented: $showPhotoPicker, selection: $photoItems, maxSelectionCount: 6, matching: .images)
+        .onChange(of: photoItems) { _, items in loadPhotos(items) }
         .onChange(of: conversation?.id) { _, _ in
             closeModelPicker()
             pending = []
+            failedPhotoNames = []
+            visibleMessageCount = ChatPagination.pageSize
             voice.stopPreservingDraft()
+            SpeechSpeaker.shared.stop()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
                 voice.stopPreservingDraft()
+                SpeechSpeaker.shared.stop()
             }
         }
         .onChange(of: voice.errorMessage) { _, message in
@@ -350,7 +357,32 @@ struct ChatView: View {
                 ScrollView {
                     LazyVStack(spacing: 10) {
                         if let conversation {
-                            ForEach(Array(conversation.messages.enumerated()), id: \.element.id) { index, message in
+                            let window = ChatPagination.windowRange(
+                                totalCount: conversation.messages.count,
+                                visibleCount: visibleMessageCount
+                            )
+                            if window.lowerBound > 0 {
+                                Button {
+                                    let anchorID = conversation.messages[window.lowerBound].id
+                                    visibleMessageCount += ChatPagination.pageSize
+                                    DispatchQueue.main.async {
+                                        proxy.scrollTo(anchorID, anchor: .top)
+                                    }
+                                } label: {
+                                    Text("加载更早消息（还有 \(window.lowerBound) 条）")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(Theme.accent)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(Capsule().fill(Color.cc.card))
+                                        .overlay(Capsule().stroke(Color.cc.border, lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.bottom, 4)
+                                .accessibilityIdentifier("chat.loadEarlier")
+                            }
+                            ForEach(Array(window), id: \.self) { index in
+                                let message = conversation.messages[index]
                                 if showsDate(conversation, index: index) {
                                     DatePill(date: message.date)
                                 }
@@ -454,6 +486,14 @@ struct ChatView: View {
                 }
                 .onChange(of: store.scrollToMessageNonce) { _, _ in
                     guard let targetID = store.highlightedMessageID else { return }
+                    if let conversation,
+                       let targetIdx = conversation.messages.firstIndex(where: { $0.id == targetID }) {
+                        visibleMessageCount = ChatPagination.expandedVisibleCount(
+                            totalCount: conversation.messages.count,
+                            currentVisible: visibleMessageCount,
+                            targetIndex: targetIdx
+                        )
+                    }
                     isNearBottom = false
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                         withAnimation(.easeInOut(duration: 0.25)) {
@@ -540,7 +580,12 @@ struct ChatView: View {
 
     private var inputBar: some View {
         VStack(spacing: 8) {
-            if !pending.isEmpty { pendingStrip }
+            let queued = store.queuedMessages(for: conversation?.id)
+            if !queued.isEmpty {
+                offlineQueueStrip(queued)
+            }
+
+            if !pending.isEmpty || !failedPhotoNames.isEmpty { pendingStrip }
 
             if voice.isListening || voice.isFinalizing {
                 voiceStatusStrip
@@ -748,39 +793,142 @@ struct ChatView: View {
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.inputBG))
     }
 
+    private func offlineQueueStrip(_ items: [QueuedMessage]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: store.isNetworkReachable ? "arrow.triangle.2.circlepath" : "wifi.slash")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(items.contains(where: \.failed) ? Theme.danger : Theme.warning)
+                Text("待发送队列（\(items.count) 条）")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                Spacer(minLength: 4)
+                if store.isNetworkReachable && items.contains(where: { !$0.failed }) {
+                    Button("立即发送") {
+                        Task { await store.flushOfflineQueue() }
+                    }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .buttonStyle(.plain)
+                }
+            }
+            ForEach(items) { item in
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(item.failed ? Theme.danger : Theme.warning)
+                        .frame(width: 6, height: 6)
+                    Text(item.summary)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(item.failed ? Theme.danger : Theme.textSecondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if item.failed {
+                        Button("重试") {
+                            store.retryQueuedMessage(item.id)
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                        .buttonStyle(.plain)
+                    }
+                    Button {
+                        store.removeQueuedMessage(item.id)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("移除待发送消息")
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
+        .accessibilityIdentifier("chat.offlineQueue")
+    }
+
     private var pendingStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(pending) { attachment in
-                    HStack(spacing: 6) {
-                        Image(systemName: attachment.kind == .image ? "photo" : "doc")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Theme.accent)
-                        Text(attachment.name)
-                            .font(.system(size: 11))
-                            .foregroundStyle(Theme.textPrimary)
-                            .lineLimit(1)
-                        if attachment.isTruncated == true {
-                            Text("已截断")
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundStyle(Theme.warning)
-                        } else if let note = attachment.placeholderNote, !note.isEmpty {
-                            Text(note == "空文件" ? "空文件" : "仅文件名")
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundStyle(Theme.textSecondary)
+                    if attachment.kind == .image, let uiImage = UIImage(data: attachment.data) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(uiImage: uiImage)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 52, height: 52)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(Color.cc.border, lineWidth: 1)
+                                )
+                            Button {
+                                pending.removeAll { $0.id == attachment.id }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 15))
+                                    .foregroundStyle(.white, Color.black.opacity(0.65))
+                            }
+                            .buttonStyle(.plain)
+                            .offset(x: 4, y: -4)
+                            .accessibilityLabel("移除图片")
                         }
+                        .padding(.top, 4)
+                        .padding(.trailing, 4)
+                    } else {
+                        HStack(spacing: 6) {
+                            Image(systemName: attachment.kind == .image ? "photo" : "doc")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Theme.accent)
+                            Text(attachment.name)
+                                .font(.system(size: 11))
+                                .foregroundStyle(Theme.textPrimary)
+                                .lineLimit(1)
+                            if attachment.isTruncated == true {
+                                Text("已截断")
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(Theme.warning)
+                            } else if let note = attachment.placeholderNote, !note.isEmpty {
+                                Text(note == "空文件" ? "空文件" : "仅文件名")
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(Theme.textSecondary)
+                            }
+                            Button {
+                                pending.removeAll { $0.id == attachment.id }
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(Theme.textSecondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(Theme.inputBG))
+                    }
+                }
+                ForEach(failedPhotoNames, id: \.self) { failedName in
+                    HStack(spacing: 5) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.danger)
+                        Text("\(failedName) 加载失败")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.danger)
                         Button {
-                            pending.removeAll { $0.id == attachment.id }
+                            failedPhotoNames.removeAll { $0 == failedName }
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(Theme.textSecondary)
+                                .foregroundStyle(Theme.danger)
                         }
                         .buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 9)
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(Capsule().fill(Theme.inputBG))
+                    .background(Capsule().fill(Theme.danger.opacity(0.12)))
                 }
             }
             .padding(.horizontal, 10)
@@ -977,27 +1125,42 @@ struct ChatView: View {
     }
 
     private func performSend() {
+        if let sizeError = ImagePrep.validateBatchSize(pending) {
+            store.notice = sizeError
+            return
+        }
         isNearBottom = true
         let sent = store.send(text: draft, attachments: pending)
         guard sent else { return }
         draft = ""
         store.clearDraft(for: store.selectedID)
         pending = []
+        failedPhotoNames = []
         closeModelPicker()
         inputFocused = false
         Keyboard.dismiss()
         DispatchQueue.main.async { Keyboard.dismiss() }
     }
 
-    private func loadPhoto(_ item: PhotosPickerItem?) {
-        guard let item else { return }
+    private func loadPhotos(_ items: [PhotosPickerItem]) {
+        guard !items.isEmpty else { return }
+        let selected = items
+        photoItems = []
+        let existingImageCount = pending.filter { $0.kind == .image }.count
         Task { @MainActor in
-            if let data = try? await item.loadTransferable(type: Data.self),
-               let prepared = ImagePrep.prepare(data) {
-                pending.append(ChatAttachment(name: "图片.jpg", kind: .image, data: prepared))
-                warnIfOversized(prepared)
+            for (offset, item) in selected.enumerated() {
+                let label = "图片 \(existingImageCount + offset + 1).jpg"
+                if let data = try? await item.loadTransferable(type: Data.self),
+                   let prepared = ImagePrep.prepare(data) {
+                    pending.append(ChatAttachment(name: label, kind: .image, data: prepared))
+                    warnIfOversized(prepared)
+                } else {
+                    failedPhotoNames.append(label)
+                }
             }
-            photoItem = nil
+            if let sizeError = ImagePrep.validateBatchSize(pending) {
+                store.notice = sizeError
+            }
         }
     }
 
@@ -1046,35 +1209,61 @@ struct ChatView: View {
 }
 
 /// Two bars in a circle, matching the Muse-style button in the approved design.
+/// Three simple equal-length horizontal bars (C-02), ≥44x44pt hit area, no card/border.
 private struct HamburgerButton: View {
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.cc.card)
-                .frame(width: 36, height: 36)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(Color.cc.border, lineWidth: 1)
-                )
-
-            VStack(alignment: .leading, spacing: 4) {
-                Capsule()
-                    .fill(Theme.textPrimary)
-                    .frame(width: 15, height: 1.9)
-                Capsule()
-                    .fill(Theme.textPrimary)
-                    .frame(width: 11, height: 1.9)
-                Capsule()
-                    .fill(Theme.accent)
-                    .frame(width: 15, height: 1.9)
-            }
+        VStack(spacing: 5) {
+            Capsule()
+                .fill(Theme.textPrimary)
+                .frame(width: 18, height: 2)
+            Capsule()
+                .fill(Theme.textPrimary)
+                .frame(width: 18, height: 2)
+            Capsule()
+                .fill(Theme.textPrimary)
+                .frame(width: 18, height: 2)
         }
         .frame(width: 44, height: 44)
         .contentShape(Rectangle())
     }
 }
 
+/// C-08 (R-17): Pure pagination window helper for long conversations (> 200 messages).
+enum ChatPagination {
+    static let threshold = 200
+    static let pageSize = 80
+
+    static func windowRange(totalCount: Int, visibleCount: Int) -> Range<Int> {
+        guard totalCount > threshold else { return 0..<totalCount }
+        let clampedVisible = max(pageSize, visibleCount)
+        let start = max(0, totalCount - clampedVisible)
+        return start..<totalCount
+    }
+
+    static func expandedVisibleCount(totalCount: Int, currentVisible: Int, targetIndex: Int) -> Int {
+        guard totalCount > threshold, targetIndex >= 0, targetIndex < totalCount else { return currentVisible }
+        let needed = totalCount - targetIndex
+        return max(currentVisible, needed)
+    }
+}
+
 enum ImagePrep {
+    static let maxBatchBytes: Int = 5 * 1024 * 1024
+
+    /// C-06: Validates that combined image attachments do not exceed 5 MB, naming oversized items.
+    static func validateBatchSize(_ attachments: [ChatAttachment], maxTotalBytes: Int = maxBatchBytes) -> String? {
+        let images = attachments.filter { $0.kind == .image }
+        guard !images.isEmpty else { return nil }
+        let total = images.reduce(0) { $0 + $1.data.count }
+        guard total > maxTotalBytes else { return nil }
+        let totalMB = String(format: "%.1f", Double(total) / 1_048_576.0)
+        let largest = images
+            .sorted { $0.data.count > $1.data.count }
+            .prefix(2)
+            .map { "\($0.name)（\(String(format: "%.1f", Double($0.data.count) / 1_048_576.0))MB）" }
+            .joined(separator: "、")
+        return "待发图片总大小 \(totalMB) MB 超过 5 MB 上限（较大：\(largest)），请移除部分图片后重试"
+    }
     static func prepare(_ data: Data, maxBytes: Int = 1_200_000) -> Data? {
         guard let image = UIImage(data: data) else { return nil }
         // The request always labels images as JPEG, so anything else (PNG, HEIC)

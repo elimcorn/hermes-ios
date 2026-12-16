@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import SwiftUI
 import UIKit
 
@@ -51,6 +52,13 @@ final class AppStore: ObservableObject {
 
     /// R-08: Unsent composer drafts keyed by conversation ID.
     @Published private(set) var drafts: [String: SavedDraft] = [:]
+    /// C-07 (R-13): Offline outgoing text queue & network reachability.
+    @Published private(set) var queuedMessages: [QueuedMessage] = []
+    @Published private(set) var isNetworkReachable: Bool = true
+    @Published private(set) var flushingQueue = false
+    private let pathMonitor = NWPathMonitor()
+    private let pathMonitorQueue = DispatchQueue(label: "com.hermespanel.network.monitor", qos: .utility)
+    private var inFlightQueuedIDs: Set<String> = []
 
     var preferredScheme: ColorScheme? {
         switch appearance {
@@ -138,6 +146,20 @@ final class AppStore: ObservableObject {
                 AppDelegate.pendingNotificationRoute = nil
                 self?.openFromNotification(userInfo: info)
             }
+        }
+        if !Self.isDemoMode {
+            pathMonitor.pathUpdateHandler = { [weak self] path in
+                let reachable = (path.status == .satisfied)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let wasOffline = !self.isNetworkReachable
+                    self.isNetworkReachable = reachable
+                    if reachable && (wasOffline || !self.queuedMessages.isEmpty) {
+                        await self.flushOfflineQueue()
+                    }
+                }
+            }
+            pathMonitor.start(queue: pathMonitorQueue)
         }
         if Self.isDemoMode {
             loadDemo()
@@ -730,6 +752,16 @@ final class AppStore: ObservableObject {
         if conversations[index].serverSessionID != nil, !attachments.isEmpty, !gatewayCapabilities.runsMultimodal {
             notice = "服务器会话暂不支持图片或文件，只能发送文字"
             return false
+        }
+
+        if !isNetworkReachable && !Self.isDemoMode {
+            if !attachments.isEmpty {
+                notice = "当前无网络，含附件的消息需联网后重发"
+                return false
+            }
+            enqueueOfflineMessage(conversationID: conversationID, text: trimmed)
+            notice = "当前离线，消息已加入待发送队列"
+            return true
         }
 
         lastError = nil
@@ -1635,8 +1667,6 @@ final class AppStore: ObservableObject {
                 let detail = message.isEmpty ? "" : "：\(String(message.prefix(80)))"
                 return "请求被拒绝（\(status)）\(detail)"
             case let .transport(message):
-                return message
-            case let .decode(message):
                 return message
             }
         }
@@ -2913,6 +2943,215 @@ final class AppStore: ObservableObject {
         }
     }
 
+    // MARK: - 1.28 Skill Detail/Config, MCP Probe & Offline Queue (C-04 / C-05 / C-07)
+
+    @Published private(set) var mcpProbingNames: Set<String> = []
+    @Published private(set) var mcpProbeResults: [String: MCPProbeResult] = [:]
+    private var demoSkillConfig: [String: [String: SkillConfigEntry]] = [
+        "weather": [
+            "units": SkillConfigEntry(value: .string("metric"), isDefault: true, isSecret: false, hasValue: true),
+            "api_key": SkillConfigEntry(value: .null, isDefault: false, isSecret: true, hasValue: true)
+        ]
+    ]
+
+    func fetchSkillDetail(name: String) async -> Result<SkillDetail, HermesError> {
+        if Self.isDemoMode {
+            let info = skills.first(where: { $0.name == name }) ?? SkillInfo(name: name, description: "Demo skill")
+            let vars: [SkillConfigVar] = name == "weather" ? [
+                SkillConfigVar(key: "units", description: "温度单位（metric / imperial）", defaultValue: .string("metric"), prompt: "温度单位"),
+                SkillConfigVar(key: "api_key", description: "天气服务密钥", defaultValue: nil, prompt: "API Key")
+            ] : []
+            let detail = SkillDetail(
+                name: info.name,
+                description: info.description,
+                enabled: info.isEnabled,
+                essential: info.isEssential,
+                source: info.source ?? "user",
+                enabledSource: info.enabledSource ?? "default",
+                configVars: vars,
+                config: demoSkillConfig[name] ?? [:]
+            )
+            return .success(detail)
+        }
+        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else {
+            return .failure(.server(status: 401, message: "未连接到服务器或缺少访问密钥"))
+        }
+        let path = gatewayCapabilities.endpointPath(
+            for: "skill_detail",
+            default: "/v1/skills/{skill_name}",
+            substituting: ["{skill_name}": name]
+        )
+        do {
+            let detail = try await client.fetchSkillDetail(base: serverURL, token: token, path: path)
+            return .success(detail)
+        } catch let err as HermesError {
+            return .failure(err)
+        } catch {
+            return .failure(.transport(Self.friendly(error)))
+        }
+    }
+
+    func updateSkillConfig(name: String,
+                           enabled: Bool? = nil,
+                           config: [String: SkillConfigValue]? = nil) async -> String? {
+        if config != nil && !gatewayCapabilities.skillsConfigWrite {
+            return "当前网关未开启技能配置写入能力"
+        }
+        if Self.isDemoMode {
+            if let enabled, let idx = skills.firstIndex(where: { $0.name == name }) {
+                skills[idx].enabled = enabled
+            }
+            if let config {
+                var current = demoSkillConfig[name] ?? [:]
+                for (k, v) in config {
+                    let isSecret = current[k]?.isSecret ?? false
+                    if case .null = v {
+                        current[k] = SkillConfigEntry(value: isSecret ? .null : .string("metric"), isDefault: true, isSecret: isSecret, hasValue: !isSecret)
+                    } else {
+                        current[k] = SkillConfigEntry(value: isSecret ? .null : v, isDefault: false, isSecret: isSecret, hasValue: true)
+                    }
+                }
+                demoSkillConfig[name] = current
+            }
+            return nil
+        }
+        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else {
+            return "未连接到服务器或缺少访问密钥"
+        }
+        let path = gatewayCapabilities.endpointPath(
+            for: "skill_config_write",
+            default: "/v1/skills/{skill_name}",
+            substituting: ["{skill_name}": name]
+        )
+        do {
+            _ = try await client.updateSkillConfig(base: serverURL, token: token, path: path, enabled: enabled, config: config)
+            if enabled != nil {
+                await refreshCapabilities(force: true)
+            }
+            return nil
+        } catch {
+            return extractMutationError(error)
+        }
+    }
+
+    func probeMCPServer(name: String, timeoutMs: Int = 5000) async -> String? {
+        guard gatewayCapabilities.mcpProbe else {
+            return "当前网关未开启 MCP 探测能力"
+        }
+        guard !mcpProbingNames.contains(name) else { return nil }
+        mcpProbingNames.insert(name)
+        defer { mcpProbingNames.remove(name) }
+
+        if Self.isDemoMode {
+            let srv = mcpServers.first(where: { $0.name == name })
+            let reachable = srv?.enabled ?? true
+            mcpProbeResults[name] = MCPProbeResult(
+                ok: true,
+                name: name,
+                transport: srv?.transport ?? "http",
+                enabled: srv?.enabled ?? true,
+                reachable: reachable,
+                latencyMs: reachable ? 128 : 5001,
+                toolCount: reachable ? 2 : 0,
+                tools: reachable ? [
+                    MCPProbeTool(name: "list_issues", description: "列出仓库 Issue"),
+                    MCPProbeTool(name: "get_pr", description: "查看 Pull Request 详情")
+                ] : [],
+                errorMessage: reachable ? nil : "连接超时（5000ms）",
+                errorType: reachable ? nil : "timeout"
+            )
+            return nil
+        }
+        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else {
+            return "未连接到服务器或缺少访问密钥"
+        }
+        let path = gatewayCapabilities.endpointPath(
+            for: "mcp_probe",
+            default: "/v1/mcp/servers/{server_name}/probe",
+            substituting: ["{server_name}": name]
+        )
+        do {
+            let res = try await client.probeMCPServer(base: serverURL, token: token, path: path, name: name, timeoutMs: timeoutMs)
+            mcpProbeResults[name] = res
+            return nil
+        } catch {
+            return extractMutationError(error)
+        }
+    }
+
+    // MARK: Offline Queue (C-07)
+
+    func queuedMessages(for conversationID: String?) -> [QueuedMessage] {
+        guard let conversationID else { return [] }
+        return queuedMessages.filter { $0.conversationID == conversationID }
+    }
+
+    func enqueueOfflineMessage(conversationID: String, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let item = QueuedMessage(conversationID: conversationID, text: trimmed)
+        queuedMessages.append(item)
+        persist()
+    }
+
+    func removeQueuedMessage(_ id: String) {
+        queuedMessages.removeAll { $0.id == id }
+        inFlightQueuedIDs.remove(id)
+        persist()
+    }
+
+    func retryQueuedMessage(_ id: String) {
+        guard let idx = queuedMessages.firstIndex(where: { $0.id == id }) else { return }
+        queuedMessages[idx].failed = false
+        queuedMessages[idx].retryCount = 0
+        queuedMessages[idx].lastError = nil
+        persist()
+        Task { await flushOfflineQueue() }
+    }
+
+    func flushOfflineQueue() async {
+        guard isNetworkReachable || Self.isDemoMode else { return }
+        guard !flushingQueue else { return }
+        flushingQueue = true
+        defer { flushingQueue = false }
+
+        let snapshot = queuedMessages.filter { !$0.failed }
+        for item in snapshot {
+            guard isNetworkReachable || Self.isDemoMode else { break }
+            guard !inFlightQueuedIDs.contains(item.id) else { continue }
+            guard let convIdx = conversations.firstIndex(where: { $0.id == item.conversationID }) else {
+                removeQueuedMessage(item.id)
+                continue
+            }
+            // Wait if this conversation is already streaming.
+            if streaming.contains(item.conversationID) { continue }
+            inFlightQueuedIDs.insert(item.id)
+            // Send by appending user message and starting stream.
+            let userMsg = ChatMessage(role: .user, text: item.text)
+            conversations[convIdx].messages.append(userMsg)
+            if conversations[convIdx].title == "新对话", conversations[convIdx].titleLocked != true {
+                conversations[convIdx].title = String(item.text.prefix(14))
+            }
+            conversations[convIdx].updatedAt = Date()
+            removeQueuedMessage(item.id)
+            clearDraft(for: item.conversationID)
+            startStream(conversationID: item.conversationID)
+            // Brief yield so multiple queued messages in the same conversation stay serial.
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+    }
+
+    /// Pure helper for testing retry capping logic (C-07).
+    nonisolated static func recordQueueFailure(for item: QueuedMessage, error: String) -> QueuedMessage {
+        var copy = item
+        copy.retryCount += 1
+        copy.lastError = error
+        if copy.retryCount >= QueuedMessage.maxRetries {
+            copy.failed = true
+        }
+        return copy
+    }
+
     // MARK: - Capabilities (skills / toolsets)
 
     @Published private(set) var skills: [SkillInfo] = []
@@ -3381,6 +3620,8 @@ final class AppStore: ObservableObject {
             memoryWriteAPI: true,
             agentsWrite: true,
             mcpWrite: true,
+            skillsConfigWrite: true,
+            mcpProbe: true,
             version: "1.0.0"
         )
         skills = [SkillInfo(name: "weather", description: "Weather lookup", enabled: true)]
@@ -3466,7 +3707,8 @@ final class AppStore: ObservableObject {
                                    defaultModelID: defaultModelID,
                                    modelOrder: modelOrder,
                                    imageTurnBudget: imageTurnBudget,
-                                   drafts: drafts.isEmpty ? nil : drafts)
+                                   drafts: drafts.isEmpty ? nil : drafts,
+                                   queuedMessages: queuedMessages.isEmpty ? nil : queuedMessages)
         do {
             try Persistence.save(state, backendID: activeBackendID)
         } catch {
@@ -3508,6 +3750,7 @@ final class AppStore: ObservableObject {
                 imageTurnBudget = min(max(savedBudget, 1), 12)
             }
             drafts = state.drafts ?? [:]
+            queuedMessages = state.queuedMessages ?? []
             hasToken = Keychain.value(account: serverTokenAccount) != nil
             adoptLegacyBackendIfNeeded()
             let pendingItems = Persistence.loadPendingResults(backendID: activeBackendID)
