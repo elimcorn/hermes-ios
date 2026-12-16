@@ -190,7 +190,7 @@ struct ConversationDrawer: View {
                         Menu {
                             ForEach(store.backends) { backend in
                                 Button {
-                                    store.switchBackend(to: backend.id)
+                                    store.switchBackend(backend.id)
                                 } label: {
                                     if backend.id == active.id {
                                         Label(backend.name, systemImage: "checkmark")
