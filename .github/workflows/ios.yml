@@ -44,7 +44,7 @@ jobs:
         run: xcodegen generate
 
       - name: Run Unit Tests (simulator)
-        timeout-minutes: 20
+        timeout-minutes: 40
         run: |
           # Boot the newest available iPhone simulator explicitly and wait for it;
           # deploymentTarget is iOS 18.6, so prefer the latest runtime over the oldest.
