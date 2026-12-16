@@ -871,7 +871,7 @@ struct MessageBubble: View {
                             .appendingPathComponent("ql-\(attachment.id)-\(safeName)")
                         if (try? rawData.write(to: url, options: .atomic)) != nil {
                             AppHelper.shared.presentSheet(.sheet) {
-                                QuickLookPreviewView(url: url)
+                                QuickLookPreviewView(fileURL: url)
                             }
                         }
                     } label: {
