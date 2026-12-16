@@ -321,10 +321,10 @@ struct MCPServersView: View {
                     .frame(width: 7, height: 7)
                 if result.reachable {
                     Text("已连接 · \(result.latencyMs)ms · \(result.toolCount) 个工具")
-                        .ccText(font: .cc.xs, color: .cc.success)
+                        .ccText(font: .cc.sm, color: .cc.success)
                 } else {
                     Text(result.errorMessage ?? "连接不可达")
-                        .ccText(font: .cc.xs, color: .cc.destructive)
+                        .ccText(font: .cc.sm, color: .cc.destructive)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)
@@ -336,7 +336,7 @@ struct MCPServersView: View {
                             expandedProbeTools.insert(result.name)
                         }
                     }
-                    .font(.cc.xs)
+                    .font(.cc.sm)
                     .foregroundStyle(Color.cc.primary)
                     .buttonStyle(.plain)
                 }
@@ -350,7 +350,7 @@ struct MCPServersView: View {
                                 .foregroundStyle(Color.cc.foreground)
                             if let desc = tool.description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
                                 Text(desc)
-                                    .ccText(font: .cc.xs, color: .cc.mutedForeground)
+                                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
                                     .lineLimit(2)
                             }
                         }
@@ -725,7 +725,7 @@ private struct MCPServerEditorSheet: View {
             content()
             if let hint, !hint.isEmpty {
                 Text(hint)
-                    .ccText(font: .cc.xs, color: .cc.mutedForeground)
+                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
             }
         }
     }

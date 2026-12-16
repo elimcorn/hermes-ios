@@ -197,7 +197,7 @@ struct MemoryView: View {
             Spacer(minLength: 4)
             if let updatedAt = currentFile.updatedAt {
                 Text("北京时间 \(MemoryEntryParser.formatBeijingTime(updatedAt))")
-                    .ccText(font: .cc.xs, color: .cc.mutedForeground)
+                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
                     .lineLimit(1)
             }
         }

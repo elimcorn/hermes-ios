@@ -605,7 +605,7 @@ private struct SkillDetailView: View {
                         .padding(.top, 4)
                     } else if let loadError, detail == nil {
                         Text(loadError)
-                            .ccText(font: .cc.xs, color: .cc.mutedForeground)
+                            .ccText(font: .cc.sm, color: .cc.mutedForeground)
                     }
 
                     Text("名称：\(skill.name)")
@@ -648,13 +648,13 @@ private struct SkillDetailView: View {
                             stringDrafts[item.key] = ""
                         }
                     }
-                    .font(.cc.xs)
+                    .font(.cc.sm)
                     .foregroundStyle(Color.cc.primary)
                     .buttonStyle(.plain)
                     .disabled(saving)
                 } else if isReset {
                     Text("将恢复默认")
-                        .ccText(font: .cc.xs, color: .cc.warning)
+                        .ccText(font: .cc.sm, color: .cc.warning)
                 }
             }
 
@@ -736,7 +736,7 @@ private struct SkillDetailView: View {
 
             if let desc = item.description, !desc.isEmpty {
                 Text(desc)
-                    .ccText(font: .cc.xs, color: .cc.mutedForeground)
+                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
             }
         }
         .padding(12)
