@@ -634,7 +634,7 @@ private struct MCPServerEditorSheet: View {
             content()
             if let hint, !hint.isEmpty {
                 Text(hint)
-                    .ccText(font: .cc.xs, color: .cc.mutedForeground)
+                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
             }
         }
     }
