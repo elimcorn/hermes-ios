@@ -279,8 +279,8 @@ final class PanelTestsV129: XCTestCase {
             source: "telegram",
             model: "claude-sonnet-4",
             title: "缓存测试",
-            messageCount: 120,
-            lastActive: Date().timeIntervalSince1970
+            lastActive: Date().timeIntervalSince1970,
+            messageCount: 120
         )
         cache.saveSessions([session], backendID: backendID)
         let loadedSessions = cache.loadSessions(backendID: backendID)
