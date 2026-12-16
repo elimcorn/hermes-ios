@@ -4292,10 +4292,6 @@ final class AppStore: ObservableObject {
 
     // MARK: - Backends (machines)
 
-    var activeBackend: Backend? {
-        backends.first { $0.id == activeBackendID }
-    }
-
     /// Probes every saved server concurrently and independently so one offline host
     /// never delays or hides the status of the others.
     func probeAllBackends() async {
