@@ -176,9 +176,9 @@ struct BackendsView: View {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
-                            if let tagColor = Theme.tagColor(hex: backend.tagColorHex) {
+                            if backend.tagColorHex?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
                                 Circle()
-                                    .fill(tagColor)
+                                    .fill(Theme.tagColor(hex: backend.tagColorHex))
                                     .frame(width: 8, height: 8)
                             }
                             Text(backend.name.isEmpty ? "未命名服务器" : backend.name)

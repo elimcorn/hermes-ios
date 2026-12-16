@@ -3866,7 +3866,7 @@ final class AppStore: ObservableObject {
             let id = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             if !id.isEmpty, let conv = conversations.first(where: { $0.id == id }) {
                 select(id)
-                retry(conv)
+                retry(conv.id)
                 notificationRouteNonce &+= 1
             }
         case "share":

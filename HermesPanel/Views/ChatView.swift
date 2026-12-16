@@ -49,6 +49,8 @@ struct ChatView: View {
     @State private var showVideoPicker = false
     @State private var showAudioPicker = false
     @StateObject private var voice = VoiceInputController()
+    @StateObject private var speech = SpeechSpeaker.shared
+    @State private var modelPillMidX: CGFloat = 0
     /// True while the list should follow new content. Only the user changes it:
     /// a growing message must not be mistaken for "scrolled up".
     @State private var isNearBottom = true
@@ -1228,7 +1230,7 @@ struct ChatView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(pending) { attachment in
-                    if attachment.kind == .image, let uiImage = UIImage(data: attachment.data) {
+                    if attachment.kind == .image, let rawData = attachment.data, let uiImage = UIImage(data: rawData) {
                         ZStack(alignment: .topTrailing) {
                             Image(uiImage: uiImage)
                                 .resizable()
@@ -1685,13 +1687,13 @@ enum ImagePrep {
     static func validateBatchSize(_ attachments: [ChatAttachment], maxTotalBytes: Int = maxBatchBytes) -> String? {
         let images = attachments.filter { $0.kind == .image }
         guard !images.isEmpty else { return nil }
-        let total = images.reduce(0) { $0 + $1.data.count }
+        let total = images.reduce(0) { $0 + ($1.data?.count ?? 0) }
         guard total > maxTotalBytes else { return nil }
         let totalMB = String(format: "%.1f", Double(total) / 1_048_576.0)
         let largest = images
-            .sorted { $0.data.count > $1.data.count }
+            .sorted { ($0.data?.count ?? 0) > ($1.data?.count ?? 0) }
             .prefix(2)
-            .map { "\($0.name)（\(String(format: "%.1f", Double($0.data.count) / 1_048_576.0))MB）" }
+            .map { "\($0.name)（\(String(format: "%.1f", Double($0.data?.count ?? 0) / 1_048_576.0))MB）" }
             .joined(separator: "、")
         return "待发图片总大小 \(totalMB) MB 超过 5 MB 上限（较大：\(largest)），请移除部分图片后重试"
     }
