@@ -170,13 +170,15 @@ enum ContextLimits {
             return "\(safe)"
         }
         if safe < 100_000 {
-            let text = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), Double(safe) / 1000.0)
+            let tenths = (Double(safe) / 100.0).rounded()
+            let text = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), tenths / 10.0)
             return (text.hasSuffix(".0") ? String(text.dropLast(2)) : text) + "k"
         }
         if safe < 1_000_000 {
             return "\(safe / 1000)k"
         }
-        let text = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), Double(safe) / 1_000_000.0)
+        let tenths = (Double(safe) / 100_000.0).rounded()
+        let text = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), tenths / 10.0)
         return (text.hasSuffix(".0") ? String(text.dropLast(2)) : text) + "M"
     }
 
