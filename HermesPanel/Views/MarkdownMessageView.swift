@@ -165,6 +165,7 @@ private struct MarkdownCodeBlock: View {
     @State private var expanded = false
     @State private var wrapLines = false
     @State private var copied = false
+    @State private var showLineNumbers = false
 
     private static let collapseLineThreshold = 25
 

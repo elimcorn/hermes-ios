@@ -1811,6 +1811,8 @@ final class AppStore: ObservableObject {
                 return "请求被拒绝（\(status)）\(detail)"
             case let .transport(message):
                 return message
+            case let .decode(message):
+                return message
             }
         }
         return HermesClient.describe(error)

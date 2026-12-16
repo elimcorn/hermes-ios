@@ -15,6 +15,7 @@ enum HermesError: LocalizedError {
     case badURL
     case server(status: Int, message: String)
     case transport(String)
+    case decode(String)
 
     var errorDescription: String? {
         switch self {
@@ -24,6 +25,8 @@ enum HermesError: LocalizedError {
             let detail = message.isEmpty ? "请求失败" : message
             return "服务器返回 \(status)：\(detail)"
         case let .transport(message):
+            return message
+        case let .decode(message):
             return message
         }
     }
