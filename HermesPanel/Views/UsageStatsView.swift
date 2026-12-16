@@ -77,6 +77,31 @@ struct UsageStatsView: View {
     }
 
     @State private var range: TimeRange = .week
+    @AppStorage("usage.monthlyBudgetUSD") private var monthlyBudgetUSD: Double = 20
+    @AppStorage("usage.budgetAlertEnabled") private var budgetAlertEnabled: Bool = false
+
+    struct DailyPoint: Identifiable {
+        let id: String
+        let label: String
+        let tokens: Int
+    }
+
+    static func dailyTrend(sessions: [ServerSession], days: Int = 7, now: Date = Date()) -> [DailyPoint] {
+        let cal = Calendar.current
+        let fmt = DateFormatter()
+        fmt.dateFormat = "MM/dd"
+        var points: [DailyPoint] = []
+        for offset in stride(from: days - 1, through: 0, by: -1) {
+            guard let day = cal.date(byAdding: .day, value: -offset, to: cal.startOfDay(for: now)),
+                  let next = cal.date(byAdding: .day, value: 1, to: day) else { continue }
+            let dayTotal = sessions
+                .filter { $0.updatedAt >= day && $0.updatedAt < next }
+                .reduce(0) { $0 + ($1.inputTokens ?? 0) + ($1.outputTokens ?? 0) }
+            let label = fmt.string(from: day)
+            points.append(DailyPoint(id: label, label: label, tokens: dayTotal))
+        }
+        return points
+    }
 
     static func aggregateServer(sessions: [ServerSession], range: TimeRange, now: Date = Date()) -> AggregatedStats {
         let cutoff = range.cutoffDate(now: now)
@@ -192,6 +217,46 @@ struct UsageStatsView: View {
                                 }
                             }
                         }
+                    }
+
+                    let trend = Self.dailyTrend(sessions: store.allServerSessionsForStats)
+                    let maxTrend = max(trend.map(\.tokens).max() ?? 1, 1)
+                    if trend.contains(where: { $0.tokens > 0 }) {
+                        CCFormSection("近 7 天用量趋势") {
+                            HStack(alignment: .bottom, spacing: 8) {
+                                ForEach(trend) { pt in
+                                    VStack(spacing: 4) {
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .fill(pt.tokens > 0 ? Color.cc.primary : Color.cc.muted)
+                                            .frame(height: max(6, CGFloat(pt.tokens) / CGFloat(maxTrend) * 64))
+                                        Text(pt.label)
+                                            .font(.system(size: 9.5))
+                                            .foregroundStyle(Color.cc.mutedForeground)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                        }
+                    }
+
+                    CCFormSection("月度预算提醒（本机计算）") {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("启用月度预算提醒")
+                                    .font(.body)
+                                    .foregroundStyle(Color.cc.foreground)
+                                Text(String(format: "预算上限 $%.0f · 当前区间 %@", monthlyBudgetUSD, serverStats.costText))
+                                    .ccText(font: .cc.sm, color: (budgetAlertEnabled && serverStats.estimatedCostUSD > monthlyBudgetUSD) ? .cc.destructive : .cc.mutedForeground)
+                            }
+                            Spacer()
+                            Toggle("", isOn: $budgetAlertEnabled)
+                                .labelsHidden()
+                                .tint(Color.cc.primary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
                     }
 
                     CCFormSection("本机对话记录（估算）") {

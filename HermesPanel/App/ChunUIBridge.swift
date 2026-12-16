@@ -9,16 +9,10 @@ import ChunUI
 enum ChunUIBridge {
     private static var configured = false
 
-    static func configure(oledBlack: Bool = false) {
+    static func configure() {
         var colors = CCColors.default
         colors.primary = Theme.brandAccent
         colors.ring = Theme.brandAccent
-        if oledBlack {
-            colors.background = .black
-            colors.sidebarBg = .black
-            colors.panel = Color(hex: 0x0A0A0A)
-            colors.card = Color(hex: 0x111111)
-        }
 
         var strings = CCStrings()
         strings.cancel = "取消"

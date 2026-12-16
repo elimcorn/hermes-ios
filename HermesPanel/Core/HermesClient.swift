@@ -6,13 +6,15 @@ struct ChatEndpoint {
     let provider: String?
     let model: String
     let sessionKey: String
+    var reasoningEffort: String? = nil
+    var temperature: Double? = nil
+    var maxTokens: Int? = nil
 }
 
 enum HermesError: LocalizedError {
     case badURL
     case server(status: Int, message: String)
     case transport(String)
-    case decode(String)
 
     var errorDescription: String? {
         switch self {
@@ -22,8 +24,6 @@ enum HermesError: LocalizedError {
             let detail = message.isEmpty ? "请求失败" : message
             return "服务器返回 \(status)：\(detail)"
         case let .transport(message):
-            return message
-        case let .decode(message):
             return message
         }
     }
@@ -57,11 +57,14 @@ struct ModelCapabilities: Decodable {
     let reasoning: Bool?
     /// Optional per-model context window reported by newer gateways.
     let contextWindow: Int?
+    /// N-05: Allowed reasoning effort levels per model.
+    let reasoningEfforts: [String]?
 
     enum CodingKeys: String, CodingKey {
         case fast
         case reasoning
         case contextWindow = "context_window"
+        case reasoningEfforts = "reasoning_efforts"
     }
 }
 
@@ -206,11 +209,14 @@ final class HermesClient {
             let ordered = preferred + names.filter { !preferred.contains($0) }
 
             for name in ordered {
+                let caps = provider.capabilities?[name]
                 let entry = ModelEntry.seeded(provider: provider.slug,
                                               model: name,
                                               displayName: ModelDisplay.pretty(name),
-                                              contextWindow: provider.capabilities?[name]?.contextWindow ?? provider.contextWindow,
-                                              reasoning: provider.capabilities?[name]?.reasoning,
+                                              contextWindow: caps?.contextWindow ?? provider.contextWindow,
+                                              reasoning: caps?.reasoning,
+                                              fast: caps?.fast,
+                                              reasoningEfforts: caps?.reasoningEfforts,
                                               pricing: provider.pricing?[name])
                 if seen.insert(entry.id).inserted {
                     entries.append(entry)
@@ -286,6 +292,15 @@ final class HermesClient {
                     ]
                     if let provider = endpoint.provider, !provider.isEmpty {
                         body["provider"] = provider
+                    }
+                    if let effort = endpoint.reasoningEffort, !effort.isEmpty {
+                        body["reasoning_effort"] = effort
+                    }
+                    if let temperature = endpoint.temperature {
+                        body["temperature"] = temperature
+                    }
+                    if let maxTokens = endpoint.maxTokens, maxTokens > 0 {
+                        body["max_tokens"] = maxTokens
                     }
                     var request = self.request(url: endpoint.url,
                                                token: endpoint.token,
@@ -405,7 +420,10 @@ final class HermesClient {
                    sessionKey: String,
                    input: String, history: [[String: String]],
                    idempotencyKey: String,
-                   sessionID: String? = nil) async throws -> RunHandle {
+                   sessionID: String? = nil,
+                   reasoningEffort: String? = nil,
+                   temperature: Double? = nil,
+                   maxTokens: Int? = nil) async throws -> RunHandle {
         guard let url = Self.endpointURL(base: base, path: "/v1/runs") else { throw HermesError.badURL }
         var payload: [String: Any] = ["input": input]
         let boundSession = (sessionID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -415,6 +433,19 @@ final class HermesClient {
             if !history.isEmpty { payload["conversation_history"] = history }
         } else {
             payload["session_id"] = boundSession
+        }
+        var modelOptions: [String: Any] = [:]
+        if let reasoningEffort, !reasoningEffort.isEmpty {
+            modelOptions["reasoning_effort"] = reasoningEffort
+        }
+        if let temperature {
+            modelOptions["temperature"] = temperature
+        }
+        if let maxTokens, maxTokens > 0 {
+            modelOptions["max_tokens"] = maxTokens
+        }
+        if !modelOptions.isEmpty {
+            payload["model_options"] = modelOptions
         }
         var request = self.request(url: url, token: token, method: "POST",
                                    body: try JSONSerialization.data(withJSONObject: payload))

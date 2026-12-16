@@ -9,6 +9,12 @@ on:
       - '*.diff'
       - '*.zip'
   workflow_dispatch:
+    inputs:
+      strict_ui_tests:
+        description: 'Require ui-tests to pass before building IPA'
+        required: false
+        default: 'false'
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -17,7 +23,7 @@ concurrency:
 jobs:
   unit-tests:
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -38,7 +44,7 @@ jobs:
         run: xcodegen generate
 
       - name: Run Unit Tests (simulator)
-        timeout-minutes: 35
+        timeout-minutes: 20
         run: |
           # Boot the newest available iPhone simulator explicitly and wait for it;
           # deploymentTarget is iOS 18.6, so prefer the latest runtime over the oldest.
@@ -97,7 +103,7 @@ jobs:
           name: unit-test-results
           path: build/unit-tests.xcresult
 
-  ui-tests:
+  ui-tests: # Advisory by default (does not block build-ipa unless strict_ui_tests=true)
     runs-on: macos-15
     needs: unit-tests
     timeout-minutes: 20

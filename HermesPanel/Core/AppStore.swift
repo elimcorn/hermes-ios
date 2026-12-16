@@ -70,6 +70,14 @@ final class AppStore: ObservableObject {
     @Published private(set) var usageStatsLoading = false
     /// C-18: True when displaying disk-cached server sessions while offline.
     @Published private(set) var isShowingOfflineServerCache = false
+    /// N-14: Local conversation folders.
+    @Published private(set) var conversationFolders: [String] = []
+    /// N-11: Side-by-side multi-model comparison state.
+    @Published private(set) var compareResults: [CompareModelResult] = []
+    @Published private(set) var isComparing = false
+    private var compareTasks: [Task<Void, Never>] = []
+    /// N-24: Suggested fallback backend when current server fails.
+    @Published var suggestedFallbackBackend: Backend? = nil
     /// C-05: Tracks whether model-lock failure notice has already been shown once this session.
     private var modelLockWarned = false
 
@@ -81,13 +89,13 @@ final class AppStore: ObservableObject {
         switch appearance {
         case .system: return nil
         case .light: return .light
-        case .dark, .oledBlack: return .dark
+        case .dark: return .dark
         }
     }
 
     func setAppearance(_ value: AppAppearance) {
         appearance = value
-        ChunUIBridge.configure(oledBlack: value == .oledBlack)
+        ChunUIBridge.configure()
         persist()
     }
 
@@ -1130,8 +1138,12 @@ final class AppStore: ObservableObject {
                             lastFlush = Date()
                             append(pending, to: conversationID, messageID: messageID)
                         }
-                    case let .usage(prompt, completion):
-                        updateUsage(conversationID: conversationID, prompt: prompt, completion: completion)
+                    case let .usage(prompt, completion, cacheRead, cacheWrite, _):
+                        updateUsage(conversationID: conversationID,
+                                    prompt: prompt,
+                                    completion: completion,
+                                    cacheRead: cacheRead > 0 ? cacheRead : nil,
+                                    cacheWrite: cacheWrite > 0 ? cacheWrite : nil)
                     case let .served(name):
                         setServedModel(name, conversationID: conversationID, messageID: messageID)
                     case .done:
@@ -1239,7 +1251,10 @@ final class AppStore: ObservableObject {
                                                     input: split.input,
                                                     history: split.history,
                                                     idempotencyKey: idempotencyKey,
-                                                    sessionID: sessionID)
+                                                    sessionID: sessionID,
+                                                    reasoningEffort: endpoint.reasoningEffort,
+                                                    temperature: endpoint.temperature,
+                                                    maxTokens: endpoint.maxTokens)
             } catch is CancellationError {
                 return .cancelled
             } catch {
@@ -1795,8 +1810,6 @@ final class AppStore: ObservableObject {
                 let detail = message.isEmpty ? "" : "：\(String(message.prefix(80)))"
                 return "请求被拒绝（\(status)）\(detail)"
             case let .transport(message):
-                return message
-            case let .decode(message):
                 return message
             }
         }
@@ -2544,19 +2557,28 @@ final class AppStore: ObservableObject {
     }
 
     private func endpoint(for entry: ModelEntry, conversation: Conversation) -> ChatEndpoint? {
+        let effort = conversation.reasoningEffort
+        let temp = conversation.temperature
+        let maxTok = conversation.maxTokens
         if let base = entry.baseURL {
             guard let account = entry.keychainAccount,
                   let token = Keychain.value(account: account),
                   let url = HermesClient.chatURL(base: base) else { return nil }
             return ChatEndpoint(url: url, token: token, provider: nil,
                                 model: entry.model,
-                                sessionKey: conversation.sessionKey(for: entry.id))
+                                sessionKey: conversation.sessionKey(for: entry.id),
+                                reasoningEffort: effort,
+                                temperature: temp,
+                                maxTokens: maxTok)
         }
         guard let token = Keychain.value(account: serverTokenAccount),
               let url = HermesClient.chatURL(base: serverURL) else { return nil }
         return ChatEndpoint(url: url, token: token, provider: entry.provider,
                             model: entry.model,
-                            sessionKey: conversation.sessionKey(for: entry.id))
+                            sessionKey: conversation.sessionKey(for: entry.id),
+                            reasoningEffort: effort,
+                            temperature: temp,
+                            maxTokens: maxTok)
     }
 
     private func payloadMessages(_ messages: [ChatMessage],
@@ -3834,6 +3856,16 @@ final class AppStore: ObservableObject {
             if !id.isEmpty, conversations.contains(where: { $0.id == id }) {
                 select(id)
                 notificationRouteNonce &+= 1
+            } else if !id.isEmpty {
+                notice = "未找到对应对话，已回到首页"
+                notificationRouteNonce &+= 1
+            }
+        case "retry":
+            let id = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !id.isEmpty, let conv = conversations.first(where: { $0.id == id }) {
+                select(id)
+                retry(conv)
+                notificationRouteNonce &+= 1
             }
         case "share":
             consumePendingShareIfNeeded()
@@ -4204,7 +4236,8 @@ final class AppStore: ObservableObject {
                                    queuedMessages: queuedMessages.isEmpty ? nil : queuedMessages,
                                    promptTemplates: promptTemplates.isEmpty ? nil : promptTemplates,
                                    favorites: favorites.isEmpty ? nil : favorites,
-                                   chatFontScale: chatFontScale == .standard ? nil : chatFontScale.rawValue)
+                                   chatFontScale: chatFontScale == .standard ? nil : chatFontScale.rawValue,
+                                   conversationFolders: conversationFolders.isEmpty ? nil : conversationFolders)
         do {
             try Persistence.save(state, backendID: activeBackendID)
             syncWidgetSnapshot()
@@ -4239,7 +4272,7 @@ final class AppStore: ObservableObject {
                 serverURL = saved.url
             }
             selectedID = state.selectedID
-            appearance = AppAppearance(rawValue: state.appearance ?? "system") ?? .system
+            appearance = AppAppearance.migrated(from: state.appearance)
             modelHealth = state.modelHealth ?? [:]
             defaultModelID = state.defaultModelID
             modelOrder = state.modelOrder ?? state.models.map { $0.id }
@@ -4251,9 +4284,7 @@ final class AppStore: ObservableObject {
             promptTemplates = state.promptTemplates ?? []
             favorites = state.favorites ?? []
             chatFontScale = ChatFontScale(rawValue: state.chatFontScale ?? "standard") ?? .standard
-            if appearance == .oledBlack {
-                ChunUIBridge.configure(oledBlack: true)
-            }
+            conversationFolders = state.conversationFolders ?? []
             hasToken = Keychain.value(account: serverTokenAccount) != nil
             adoptLegacyBackendIfNeeded()
             let pendingItems = Persistence.loadPendingResults(backendID: activeBackendID)
@@ -4293,6 +4324,10 @@ final class AppStore: ObservableObject {
     }
 
     // MARK: - Backends (machines)
+
+    var activeBackend: Backend? {
+        backends.first { $0.id == activeBackendID }
+    }
 
     /// Probes every saved server concurrently and independently so one offline host
     /// never delays or hides the status of the others.
@@ -4604,5 +4639,206 @@ final class AppStore: ObservableObject {
             Persistence.remove(backendID: id)
         }
         return nil
+    }
+}
+
+// MARK: - 1.30 Extensions (N-05 / N-09 / N-11 / N-14 / N-24)
+
+struct CompareModelResult: Identifiable, Equatable {
+    let id: String
+    let modelID: String
+    let modelLabel: String
+    var text: String = ""
+    var isStreaming: Bool = true
+    var errorText: String? = nil
+    var elapsedSeconds: Double? = nil
+    var promptTokens: Int = 0
+    var completionTokens: Int = 0
+}
+
+extension AppStore {
+    func setReasoningEffort(_ effort: String?, for conversationID: String?) {
+        guard let conversationID,
+              let idx = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        conversations[idx].reasoningEffort = effort
+        persist()
+    }
+
+    func updateConversationSettings(_ conversationID: String,
+                                    systemPrompt: String?,
+                                    temperature: Double?,
+                                    maxTokens: Int?,
+                                    reasoningEffort: String?,
+                                    autoTitle: Bool?,
+                                    sendWithReturn: Bool?,
+                                    streamEnabled: Bool?) {
+        guard let idx = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        let cleanedPrompt = systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        conversations[idx].systemPrompt = (cleanedPrompt?.isEmpty == true) ? nil : cleanedPrompt
+        conversations[idx].temperature = temperature
+        conversations[idx].maxTokens = maxTokens
+        conversations[idx].reasoningEffort = reasoningEffort
+        conversations[idx].autoTitle = autoTitle
+        conversations[idx].sendWithReturn = sendWithReturn
+        conversations[idx].streamEnabled = streamEnabled
+        persist()
+    }
+
+    func resetConversationSettings(_ conversationID: String) {
+        updateConversationSettings(conversationID,
+                                   systemPrompt: nil,
+                                   temperature: nil,
+                                   maxTokens: nil,
+                                   reasoningEffort: nil,
+                                   autoTitle: nil,
+                                   sendWithReturn: nil,
+                                   streamEnabled: nil)
+    }
+
+    // MARK: - N-14 Folders & Tags
+
+    func createFolder(_ name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !conversationFolders.contains(trimmed) else { return }
+        conversationFolders.append(trimmed)
+        persist()
+    }
+
+    func renameFolder(from oldName: String, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, oldName != trimmed else { return }
+        if let idx = conversationFolders.firstIndex(of: oldName) {
+            conversationFolders[idx] = trimmed
+        }
+        for i in conversations.indices where conversations[i].folderName == oldName {
+            conversations[i].folderName = trimmed
+        }
+        persist()
+    }
+
+    func deleteFolder(_ name: String) {
+        conversationFolders.removeAll { $0 == name }
+        for i in conversations.indices where conversations[i].folderName == name {
+            conversations[i].folderName = nil
+        }
+        persist()
+    }
+
+    func setConversationFolder(_ conversationID: String, folder: String?) {
+        guard let idx = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        conversations[idx].folderName = folder
+        persist()
+    }
+
+    func setConversationTags(_ conversationID: String, tags: [String]) {
+        guard let idx = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        let cleaned = Array(Set(tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
+        conversations[idx].tags = cleaned.isEmpty ? nil : cleaned
+        persist()
+    }
+
+    // MARK: - N-11 Side-by-side Multi-Model Compare
+
+    func cancelCompare() {
+        for t in compareTasks { t.cancel() }
+        compareTasks.removeAll()
+        isComparing = false
+    }
+
+    func runSideBySideCompare(prompt: String, modelA: ModelEntry, modelB: ModelEntry) {
+        cancelCompare()
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        isComparing = true
+        compareResults = [
+            CompareModelResult(id: "A", modelID: modelA.id, modelLabel: modelA.displayName),
+            CompareModelResult(id: "B", modelID: modelB.id, modelLabel: modelB.displayName)
+        ]
+
+        let conv = currentConversation ?? Conversation()
+        for (idx, entry) in [modelA, modelB].enumerated() {
+            let resultID = idx == 0 ? "A" : "B"
+            let task = Task { [weak self] in
+                guard let self else { return }
+                let started = Date()
+                guard let ep = self.endpoint(for: entry, conversation: conv) else {
+                    self.updateCompareResult(id: resultID) {
+                        $0.isStreaming = false
+                        $0.errorText = "未配置密钥或地址"
+                    }
+                    self.refreshCompareDone()
+                    return
+                }
+                let payload: [[String: Any]] = [["role": "user", "content": trimmed]]
+                do {
+                    for try await ev in self.client.streamChat(endpoint: ep, messages: payload) {
+                        if Task.isCancelled { break }
+                        switch ev {
+                        case let .delta(chunk):
+                            self.updateCompareResult(id: resultID) { $0.text += chunk }
+                        case let .usage(promptTok, compTok, _, _, _):
+                            self.updateCompareResult(id: resultID) {
+                                $0.promptTokens = promptTok
+                                $0.completionTokens = compTok
+                            }
+                        case .served, .done:
+                            break
+                        }
+                    }
+                    let elapsed = Date().timeIntervalSince(started)
+                    self.updateCompareResult(id: resultID) {
+                        $0.isStreaming = false
+                        $0.elapsedSeconds = elapsed
+                    }
+                } catch is CancellationError {
+                    self.updateCompareResult(id: resultID) { $0.isStreaming = false }
+                } catch {
+                    let elapsed = Date().timeIntervalSince(started)
+                    self.updateCompareResult(id: resultID) {
+                        $0.isStreaming = false
+                        $0.elapsedSeconds = elapsed
+                        $0.errorText = Self.friendly(error)
+                    }
+                }
+                self.refreshCompareDone()
+            }
+            compareTasks.append(task)
+        }
+    }
+
+    private func updateCompareResult(id: String, _ mutate: (inout CompareModelResult) -> Void) {
+        guard let idx = compareResults.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&compareResults[idx])
+    }
+
+    private func refreshCompareDone() {
+        if compareResults.allSatisfy({ !$0.isStreaming }) {
+            isComparing = false
+        }
+    }
+
+    func adoptCompareResult(_ result: CompareModelResult, prompt: String) {
+        let trimmed = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if currentConversation == nil { startNewConversation() }
+        guard let id = selectedID,
+              let idx = conversations.firstIndex(where: { $0.id == id }) else { return }
+        conversations[idx].messages.append(ChatMessage(role: .user, text: prompt))
+        conversations[idx].messages.append(ChatMessage(role: .assistant, text: trimmed, servedModel: result.modelID))
+        conversations[idx].updatedAt = Date()
+        persist()
+        notice = "已采纳「\(result.modelLabel)」的回复"
+    }
+
+    // MARK: - N-24 Multi-server Fallback Suggestion
+
+    func evaluateFallbackBackendSuggestion() {
+        guard backends.count > 1 else {
+            suggestedFallbackBackend = nil
+            return
+        }
+        suggestedFallbackBackend = backends.first { b in
+            b.id != activeBackendID && backendHealth[b.id]?.state == .online
+        } ?? backends.first { $0.id != activeBackendID }
     }
 }

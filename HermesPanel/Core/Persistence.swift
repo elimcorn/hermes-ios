@@ -21,6 +21,7 @@ struct QueuedMessage: Identifiable, Codable, Equatable, Hashable {
     var retryCount: Int = 0
     var lastError: String? = nil
     var failed: Bool = false
+    var idempotencyKey: String? = nil
 
     static let maxRetries = 3
 
@@ -74,6 +75,8 @@ struct PersistedState: Codable {
     var favorites: [FavoriteMessage]?
     /// C-15: chat font scale (`small`, `standard`, `large`, `extraLarge`).
     var chatFontScale: String?
+    /// N-14: Custom conversation folders.
+    var conversationFolders: [String]?
 
     init(conversations: [Conversation],
          models: [ModelEntry],
@@ -88,7 +91,8 @@ struct PersistedState: Codable {
          queuedMessages: [QueuedMessage]? = nil,
          promptTemplates: [PromptTemplate]? = nil,
          favorites: [FavoriteMessage]? = nil,
-         chatFontScale: String? = nil) {
+         chatFontScale: String? = nil,
+         conversationFolders: [String]? = nil) {
         self.schemaVersion = Self.currentVersion
         self.conversations = conversations
         self.models = models
@@ -104,6 +108,7 @@ struct PersistedState: Codable {
         self.promptTemplates = promptTemplates
         self.favorites = favorites
         self.chatFontScale = chatFontScale
+        self.conversationFolders = conversationFolders
     }
 
     enum CodingKeys: String, CodingKey {
@@ -122,6 +127,7 @@ struct PersistedState: Codable {
         case promptTemplates
         case favorites
         case chatFontScale
+        case conversationFolders
     }
 
     init(from decoder: Decoder) throws {
@@ -141,6 +147,7 @@ struct PersistedState: Codable {
         promptTemplates = try container.decodeIfPresent([PromptTemplate].self, forKey: .promptTemplates)
         favorites = try container.decodeIfPresent([FavoriteMessage].self, forKey: .favorites)
         chatFontScale = try container.decodeIfPresent(String.self, forKey: .chatFontScale)
+        conversationFolders = try container.decodeIfPresent([String].self, forKey: .conversationFolders)
     }
 }
 

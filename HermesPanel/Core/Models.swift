@@ -1,5 +1,6 @@
 import Foundation
 import PDFKit
+import UIKit
 
 /// Price per million tokens as reported by `/api/model/options`.
 /// Values are already display-ready strings (e.g. `"$1.20"`, `"free"`).
@@ -73,8 +74,19 @@ struct ModelEntry: Identifiable, Codable, Hashable {
     var contextWindow: Int?
     /// Whether the gateway advertises reasoning support for this model.
     var reasoning: Bool? = nil
+    /// N-13: Whether the gateway advertises fast-tier support for this model.
+    var fast: Bool? = nil
+    /// N-05: Allowed reasoning effort levels reported by the gateway (e.g. ["low","medium","high"]).
+    var reasoningEfforts: [String]? = nil
     /// Pricing reported by `/api/model/options`; nil when the gateway has none.
     var pricing: ModelPricing? = nil
+
+    var availableReasoningEfforts: [String] {
+        let cleaned = (reasoningEfforts ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        return cleaned
+    }
 
     var isCustom: Bool { baseURL != nil }
 
@@ -100,6 +112,8 @@ struct ModelEntry: Identifiable, Codable, Hashable {
                        displayName: String,
                        contextWindow: Int? = nil,
                        reasoning: Bool? = nil,
+                       fast: Bool? = nil,
+                       reasoningEfforts: [String]? = nil,
                        pricing: ModelPricing? = nil) -> ModelEntry {
         ModelEntry(id: "\(provider)|\(model)",
                    provider: provider,
@@ -109,6 +123,8 @@ struct ModelEntry: Identifiable, Codable, Hashable {
                    keychainAccount: nil,
                    contextWindow: contextWindow,
                    reasoning: reasoning,
+                   fast: fast,
+                   reasoningEfforts: reasoningEfforts,
                    pricing: pricing)
     }
 }
@@ -332,6 +348,17 @@ struct Conversation: Identifiable, Codable, Hashable {
     var pinnedOrder: Int? = nil
     /// C-13: Per-conversation notification mute flag.
     var notificationsMuted: Bool? = nil
+    /// N-09: Per-conversation overrides (nil = follow global / server default).
+    var systemPrompt: String? = nil
+    var temperature: Double? = nil
+    var maxTokens: Int? = nil
+    var reasoningEffort: String? = nil
+    var autoTitle: Bool? = nil
+    var sendWithReturn: Bool? = nil
+    var streamEnabled: Bool? = nil
+    /// N-14: Local folder & tags for organization and drawer filtering.
+    var folderName: String? = nil
+    var tags: [String]? = nil
 
     var isPinned: Bool { pinned == true }
     var isMuted: Bool { notificationsMuted == true }
@@ -381,7 +408,6 @@ enum AppAppearance: String, CaseIterable, Identifiable {
     case system
     case light
     case dark
-    case oledBlack
 
     var id: String { rawValue }
 
@@ -390,8 +416,14 @@ enum AppAppearance: String, CaseIterable, Identifiable {
         case .system: return "跟随系统"
         case .light: return "浅色"
         case .dark: return "深色"
-        case .oledBlack: return "纯黑"
         }
+    }
+
+    /// N-02 (B-04): Migrates deprecated values (e.g. `oledBlack`) to `.system`.
+    static func migrated(from raw: String?) -> AppAppearance {
+        guard let raw, !raw.isEmpty else { return .system }
+        if raw == "oledBlack" { return .system }
+        return AppAppearance(rawValue: raw) ?? .system
     }
 }
 
@@ -647,7 +679,7 @@ enum ConversationExport {
         role == .user ? "我" : "Hermes"
     }
 
-    static func markdown(for message: ChatMessage, textOverride: String? = nil) -> String {
+    static func markdown(for message: ChatMessage, textOverride: String? = nil, includeTools: Bool = true) -> String {
         let body = (textOverride ?? message.text).trimmingCharacters(in: .whitespacesAndNewlines)
         var header = "### \(roleTitle(message.role)) · \(timestamp(message.date))"
         if let served = message.servedModel, !served.isEmpty {
@@ -658,16 +690,23 @@ enum ConversationExport {
             let names = message.attachments.map { "[\($0.kind == .image ? "图片" : "文件") \($0.name)]" }
             sections.append(names.joined(separator: " "))
         }
+        if includeTools, !message.steps.isEmpty {
+            let toolLines = message.steps.map { step in
+                let dur = step.durationText.map { " (\($0))" } ?? ""
+                return "- 工具 `\(step.tool)`\(dur): \(step.summary)"
+            }
+            sections.append(toolLines.joined(separator: "\n"))
+        }
         if !body.isEmpty {
             sections.append(body)
         }
         return sections.joined(separator: "\n\n")
     }
 
-    static func markdown(for conversation: Conversation, includeImages: Bool = false) -> String {
+    static func markdown(for conversation: Conversation, includeImages: Bool = false, includeTools: Bool = true) -> String {
         var blocks: [String] = ["# \(conversation.title)"]
         for message in conversation.messages {
-            var block = markdown(for: message)
+            var block = markdown(for: message, includeTools: includeTools)
             if includeImages {
                 let imageLines = message.attachments.compactMap { att -> String? in
                     guard att.kind == .image else { return nil }
@@ -686,6 +725,77 @@ enum ConversationExport {
             blocks.append(block)
         }
         return blocks.joined(separator: "\n\n")
+    }
+
+    /// N-21: Renders the conversation as a paginated A4 PDF with Chinese & code styling.
+    static func pdf(for conversation: Conversation, includeTools: Bool = true) -> Data {
+        let pageRect = CGRect(x: 0, y: 0, width: 595, height: 842)
+        let margin: CGFloat = 40
+        let contentWidth = pageRect.width - margin * 2
+        let renderer = UIGraphicsPDFRenderer(bounds: pageRect)
+
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 18, weight: .bold),
+            .foregroundColor: UIColor.label
+        ]
+        let metaAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 10.5, weight: .regular),
+            .foregroundColor: UIColor.secondaryLabel
+        ]
+        let roleAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 12, weight: .semibold),
+            .foregroundColor: UIColor.systemBlue
+        ]
+        let bodyAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 11.5, weight: .regular),
+            .foregroundColor: UIColor.label
+        ]
+        let codeAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedSystemFont(ofSize: 10, weight: .regular),
+            .foregroundColor: UIColor.darkGray
+        ]
+
+        return renderer.pdfData { ctx in
+            var y: CGFloat = margin
+            func beginPage() {
+                ctx.beginPage()
+                y = margin
+            }
+            func drawText(_ text: String, attrs: [NSAttributedString.Key: Any], spacing: CGFloat = 8) {
+                let attr = NSAttributedString(string: text, attributes: attrs)
+                let box = attr.boundingRect(with: CGSize(width: contentWidth, height: .greatestFiniteMagnitude),
+                                            options: [.usesLineFragmentOrigin, .usesFontLeading],
+                                            context: nil)
+                if y + box.height > pageRect.height - margin {
+                    beginPage()
+                }
+                attr.draw(in: CGRect(x: margin, y: y, width: contentWidth, height: ceil(box.height)))
+                y += ceil(box.height) + spacing
+            }
+
+            beginPage()
+            drawText(conversation.title, attrs: titleAttrs, spacing: 4)
+            drawText("导出时间：\(timestamp(Date())) · 共 \(conversation.messages.count) 条消息", attrs: metaAttrs, spacing: 14)
+
+            for message in conversation.messages {
+                let header = "\(roleTitle(message.role)) · \(timestamp(message.date))"
+                drawText(header, attrs: roleAttrs, spacing: 4)
+                if includeTools && !message.steps.isEmpty {
+                    let tools = message.steps.map { "• \($0.tool): \($0.summary)" }.joined(separator: "\n")
+                    drawText(tools, attrs: codeAttrs, spacing: 6)
+                }
+                let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    let parts = text.components(separatedBy: "```")
+                    for (idx, part) in parts.enumerated() {
+                        let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmed.isEmpty { continue }
+                        drawText(trimmed, attrs: idx % 2 == 1 ? codeAttrs : bodyAttrs, spacing: 8)
+                    }
+                }
+                y += 6
+            }
+        }
     }
 
     /// C-07: Exports the conversation as pretty-printed JSON.

@@ -13,6 +13,7 @@ struct BackendsView: View {
     @State private var error: String?
     @State private var showImportPicker = false
     @State private var reordering = false
+    @State private var lastProbeAt: Date = .distantPast
 
     var body: some View {
         VStack(spacing: 0) {
@@ -105,7 +106,10 @@ struct BackendsView: View {
         }
         .background(Color.cc.background)
         .task {
-            await store.probeAllBackends()
+            if Date().timeIntervalSince(lastProbeAt) >= 30 {
+                lastProbeAt = Date()
+                await store.probeAllBackends()
+            }
         }
         .fileImporter(isPresented: $showImportPicker, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
             guard case let .success(urls) = result, let url = urls.first else { return }
@@ -172,9 +176,9 @@ struct BackendsView: View {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
-                            if backend.tagColorHex?.isEmpty == false {
+                            if let tagColor = Theme.tagColor(hex: backend.tagColorHex) {
                                 Circle()
-                                    .fill(Theme.tagColor(hex: backend.tagColorHex))
+                                    .fill(tagColor)
                                     .frame(width: 8, height: 8)
                             }
                             Text(backend.name.isEmpty ? "未命名服务器" : backend.name)
@@ -430,7 +434,7 @@ struct EditBackendView: View {
                             .buttonStyle(.plain)
 
                             ForEach(Backend.tagColorPalette, id: \.self) { hex in
-                                let swatch = Theme.tagColor(hex: hex)
+                                let swatch = Theme.tagColor(hex: hex) ?? Color.cc.primary
                                 let isSelected = selectedTagColorHex == hex
                                 Button {
                                     selectedTagColorHex = hex

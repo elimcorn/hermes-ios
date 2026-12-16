@@ -254,8 +254,8 @@ struct SettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    // 1. 外观（置顶，与卡片同宽同圆角，无多余外框）
-                    VStack(alignment: .leading, spacing: 8) {
+                    // 1. 外观（主题 + 聊天字号合并为一组）
+                    VStack(alignment: .leading, spacing: 10) {
                         SectionTitle("外观")
                         CCSegmentedControl(
                             selection: Binding(
@@ -266,8 +266,6 @@ struct SettingsView: View {
                         )
                         .accessibilityIdentifier("settings.appearance")
 
-                        SectionTitle("聊天字号")
-                            .padding(.top, 4)
                         CCSegmentedControl(
                             selection: Binding(
                                 get: { store.chatFontScale },
@@ -314,37 +312,6 @@ struct SettingsView: View {
                             .padding(.vertical, 10)
                             .frame(minHeight: 52)
                         }
-                    }
-
-                    // 2. 服务器
-                    CCFormSection(
-                        "服务器",
-                        footer: "最低客户端版本：\(GatewayCapabilities.minimumVersion)\n协议要求：\(GatewayCapabilities.requiredProtocol)"
-                    ) {
-                        let versionValue = store.gatewayCapabilities.version ?? "未提供"
-                        settingsRow(
-                            "Hermes 版本",
-                            systemImage: "cpu",
-                            value: versionValue,
-                            valueTruncation: .middle,
-                            chevron: false
-                        ) {
-                            guard let v = store.gatewayCapabilities.version, !v.isEmpty else { return }
-                            UIPasteboard.general.string = v
-                            CCToastCenter.shared.show(.success, "已复制 Hermes 版本")
-                        }
-                        .accessibilityIdentifier("settings.hermesVersion")
-
-                        settingsRow(
-                            "服务器",
-                            systemImage: "server.rack",
-                            value: serverDetail,
-                            valueTruncation: .middle,
-                            divider: false
-                        ) {
-                            route = .servers
-                        }
-                        .accessibilityIdentifier("settings.servers")
                     }
 
                     // 3. 对话与模型
@@ -459,8 +426,34 @@ struct SettingsView: View {
                         .accessibilityIdentifier("settings.archive")
                     }
 
-                    // 5. 本机
-                    CCFormSection("本机") {
+                    // 5. 本机（含原服务器与 Hermes 版本行，N-31）
+                    CCFormSection(
+                        "本机",
+                        footer: "最低客户端版本：\(GatewayCapabilities.minimumVersion)\n协议要求：\(GatewayCapabilities.requiredProtocol)"
+                    ) {
+                        let versionValue = store.gatewayCapabilities.version ?? "未提供"
+                        settingsRow(
+                            "Hermes 版本",
+                            systemImage: "cpu",
+                            value: versionValue,
+                            valueTruncation: .middle,
+                            chevron: false
+                        ) {
+                            guard let v = store.gatewayCapabilities.version, !v.isEmpty else { return }
+                            UIPasteboard.general.string = v
+                            CCToastCenter.shared.show(.success, "已复制 Hermes 版本")
+                        }
+                        .accessibilityIdentifier("settings.hermesVersion")
+
+                        settingsRow(
+                            "服务器",
+                            systemImage: "server.rack",
+                            value: serverDetail,
+                            valueTruncation: .middle
+                        ) {
+                            route = .servers
+                        }
+                        .accessibilityIdentifier("settings.servers")
                         settingsRow(
                             "存储",
                             systemImage: "internaldrive",
@@ -505,24 +498,256 @@ struct SettingsView: View {
 
     // MARK: - Sub-page: 对话设置
 
+    @State private var convPromptDraft: String = ""
+    @State private var convTempEnabled: Bool = false
+    @State private var convTempValue: Double = 0.7
+    @State private var convMaxTokensText: String = ""
+    @State private var convEffort: String = ""
+    @State private var convAutoTitle: Bool = true
+    @State private var convSendWithReturn: Bool = false
+    @State private var convStreamEnabled: Bool = true
+    @ObservedObject private var speech = SpeechSpeaker.shared
+
     private var conversationSubpage: some View {
-        VStack(spacing: 0) {
+        let conv = store.currentConversation
+        let isServer = conv?.serverSessionID != nil
+        return VStack(spacing: 0) {
             DarkHeader(title: "对话设置", leadingTitle: "返回", onLeading: {
+                if let conv {
+                    store.updateConversationSettings(
+                        conv.id,
+                        systemPrompt: isServer ? conv.systemPrompt : convPromptDraft,
+                        temperature: isServer ? conv.temperature : (convTempEnabled ? convTempValue : nil),
+                        maxTokens: isServer ? conv.maxTokens : Int(convMaxTokensText.trimmingCharacters(in: .whitespaces)),
+                        reasoningEffort: convEffort.isEmpty ? nil : convEffort,
+                        autoTitle: convAutoTitle,
+                        sendWithReturn: convSendWithReturn,
+                        streamEnabled: isServer ? conv.streamEnabled : convStreamEnabled
+                    )
+                }
                 route = .root
             })
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     CCFormSection(
-                        "图片上下文",
+                        "图片上下文（全局）",
                         footer: "仅控制发送给模型的最近图片轮数，本地消息中的原图不会被删除。"
                     ) {
                         imageBudgetRow
+                    }
+
+                    if let conv {
+                        CCFormSection(
+                            "当前对话参数",
+                            footer: isServer
+                                ? "当前为服务器会话，系统提示词与采样参数由服务端会话配置托管。"
+                                : "以下设置仅对当前对话「\(conv.title)」生效，重启后保留。"
+                        ) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("系统提示词（仅当前对话）")
+                                    .font(.body)
+                                    .foregroundStyle(Color.cc.foreground)
+                                TextField("留空则使用网关默认提示词", text: $convPromptDraft, axis: .vertical)
+                                    .lineLimit(2...5)
+                                    .font(.cc.sm)
+                                    .foregroundStyle(Color.cc.foreground)
+                                    .disabled(isServer)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .opacity(isServer ? 0.5 : 1)
+
+                            Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
+
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("自定义温度（Temperature）")
+                                        .font(.body)
+                                        .foregroundStyle(Color.cc.foreground)
+                                    Text(convTempEnabled ? String(format: "%.1f", convTempValue) : "跟随模型默认")
+                                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                                }
+                                Spacer()
+                                Toggle("", isOn: $convTempEnabled)
+                                    .labelsHidden()
+                                    .tint(Color.cc.primary)
+                                    .disabled(isServer)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .opacity(isServer ? 0.5 : 1)
+
+                            if convTempEnabled && !isServer {
+                                Slider(value: $convTempValue, in: 0...2, step: 0.1)
+                                    .tint(Color.cc.primary)
+                                    .padding(.horizontal, 16)
+                                    .padding(.bottom, 8)
+                            }
+
+                            Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
+
+                            HStack {
+                                Text("最大输出 Token")
+                                    .font(.body)
+                                    .foregroundStyle(Color.cc.foreground)
+                                Spacer()
+                                TextField("默认", text: $convMaxTokensText)
+                                    .keyboardType(.numberPad)
+                                    .multilineTextAlignment(.trailing)
+                                    .frame(width: 90)
+                                    .disabled(isServer)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .opacity(isServer ? 0.5 : 1)
+
+                            Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
+
+                            HStack {
+                                Text("思考深度")
+                                    .font(.body)
+                                    .foregroundStyle(Color.cc.foreground)
+                                Spacer()
+                                Picker("思考深度", selection: $convEffort) {
+                                    Text("默认").tag("")
+                                    ForEach(["none", "minimal", "low", "medium", "high", "xhigh"], id: \.self) { lv in
+                                        Text(lv).tag(lv)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+
+                            Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
+
+                            HStack {
+                                Text("自动生成对话标题")
+                                    .font(.body)
+                                    .foregroundStyle(Color.cc.foreground)
+                                Spacer()
+                                Toggle("", isOn: $convAutoTitle)
+                                    .labelsHidden()
+                                    .tint(Color.cc.primary)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+
+                            Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
+
+                            HStack {
+                                Text("回车键直接发送")
+                                    .font(.body)
+                                    .foregroundStyle(Color.cc.foreground)
+                                Spacer()
+                                Toggle("", isOn: $convSendWithReturn)
+                                    .labelsHidden()
+                                    .tint(Color.cc.primary)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+
+                            Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
+
+                            HStack {
+                                Text("流式输出显示")
+                                    .font(.body)
+                                    .foregroundStyle(Color.cc.foreground)
+                                Spacer()
+                                Toggle("", isOn: $convStreamEnabled)
+                                    .labelsHidden()
+                                    .tint(Color.cc.primary)
+                                    .disabled(isServer)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .opacity(isServer ? 0.5 : 1)
+
+                            Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
+
+                            Button {
+                                store.resetConversationSettings(conv.id)
+                                convPromptDraft = ""
+                                convTempEnabled = false
+                                convTempValue = 0.7
+                                convMaxTokensText = ""
+                                convEffort = ""
+                                convAutoTitle = true
+                                convSendWithReturn = false
+                                convStreamEnabled = true
+                                CCToastCenter.shared.show(.success, "已恢复默认对话设置")
+                            } label: {
+                                Text("恢复当前对话默认设置")
+                                    .font(.body)
+                                    .foregroundStyle(Color.cc.destructive)
+                                    .frame(maxWidth: .infinity, alignment: .center)
+                                    .padding(.vertical, 12)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    CCFormSection("朗读设置（N-12）") {
+                        HStack {
+                            Text("自动朗读新回复")
+                                .font(.body)
+                                .foregroundStyle(Color.cc.foreground)
+                            Spacer()
+                            Toggle("", isOn: $speech.autoSpeakEnabled)
+                                .labelsHidden()
+                                .tint(Color.cc.primary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+
+                        Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
+
+                        HStack {
+                            Text("朗读时保持屏幕常亮")
+                                .font(.body)
+                                .foregroundStyle(Color.cc.foreground)
+                            Spacer()
+                            Toggle("", isOn: $speech.keepScreenAwake)
+                                .labelsHidden()
+                                .tint(Color.cc.primary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+
+                        Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("朗读语速")
+                                    .font(.body)
+                                    .foregroundStyle(Color.cc.foreground)
+                                Spacer()
+                                Text(String(format: "%.2fx", speech.rate * 2))
+                                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                            }
+                            Slider(value: $speech.rate, in: 0.35...0.65, step: 0.05)
+                                .tint(Color.cc.primary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 16)
                 .padding(.bottom, 32)
+            }
+            .onAppear {
+                if let conv {
+                    convPromptDraft = conv.systemPrompt ?? ""
+                    convTempEnabled = conv.temperature != nil
+                    convTempValue = conv.temperature ?? 0.7
+                    convMaxTokensText = conv.maxTokens.map(String.init) ?? ""
+                    convEffort = conv.reasoningEffort ?? ""
+                    convAutoTitle = conv.autoTitle ?? true
+                    convSendWithReturn = conv.sendWithReturn ?? false
+                    convStreamEnabled = conv.streamEnabled ?? true
+                }
             }
         }
     }
@@ -727,6 +952,39 @@ struct SettingsView: View {
                         .background(Color.cc.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
                         .accessibilityIdentifier("settings.update.available")
+                    }
+
+                    CCFormSection("应用内更新") {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("自动检查更新")
+                                    .font(.body)
+                                    .foregroundStyle(Color.cc.foreground)
+                                Text(updates.lastStatusText ?? "每日最多检查一次")
+                                    .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                            }
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { UpdateChecker.isAutoCheckEnabled },
+                                set: { UpdateChecker.isAutoCheckEnabled = $0 }
+                            ))
+                            .labelsHidden()
+                            .tint(Color.cc.primary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+
+                        Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
+
+                        settingsRow(
+                            updates.isChecking ? "正在检查更新…" : "立即检查更新",
+                            systemImage: "arrow.triangle.2.circlepath",
+                            chevron: false,
+                            divider: false
+                        ) {
+                            Task { await updates.check(force: true) }
+                        }
+                        .accessibilityIdentifier("settings.update.checkNow")
                     }
 
                     CCFormSection("诊断日志") {

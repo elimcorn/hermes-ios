@@ -11,8 +11,8 @@ struct PromptTemplatesView: View {
             DarkHeader(
                 title: "提示词模板",
                 leadingTitle: "返回",
-                onLeading: onBack,
                 trailingTitle: "新建",
+                onLeading: onBack,
                 onTrailing: { presentEditor(existing: nil) }
             )
 

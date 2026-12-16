@@ -118,6 +118,8 @@ enum LocalNotifications {
         post(title: title(serverName: serverName, approval: false),
              body: finalBody,
              identifier: identifier,
+             threadIdentifier: conversationID,
+             categoryIdentifier: "HERMES_COMPLETE",
              userInfo: userInfo,
              bypassCompletionToggle: true)
     }
@@ -149,9 +151,19 @@ enum LocalNotifications {
              bypassCompletionToggle: true)
     }
 
+    static func registerCategories() {
+        let viewAction = UNNotificationAction(identifier: "HERMES_VIEW", title: "查看", options: [.foreground])
+        let retryAction = UNNotificationAction(identifier: "HERMES_RETRY", title: "重试", options: [.foreground])
+        let completeCat = UNNotificationCategory(identifier: "HERMES_COMPLETE", actions: [viewAction], intentIdentifiers: [])
+        let failCat = UNNotificationCategory(identifier: "HERMES_FAILED", actions: [retryAction, viewAction], intentIdentifiers: [])
+        UNUserNotificationCenter.current().setNotificationCategories([completeCat, failCat])
+    }
+
     static func post(title: String,
                      body: String,
                      identifier: String = UUID().uuidString,
+                     threadIdentifier: String? = nil,
+                     categoryIdentifier: String? = nil,
                      userInfo: [AnyHashable: Any] = [:],
                      bypassCompletionToggle: Bool = false) {
         guard bypassCompletionToggle || isBackgroundCompletionEnabled else { return }
@@ -165,6 +177,12 @@ enum LocalNotifications {
             let quiet = isQuietNow
             content.sound = quiet ? nil : .default
             if quiet { content.interruptionLevel = .passive }
+            if let threadIdentifier, !threadIdentifier.isEmpty {
+                content.threadIdentifier = threadIdentifier
+            }
+            if let categoryIdentifier, !categoryIdentifier.isEmpty {
+                content.categoryIdentifier = categoryIdentifier
+            }
             content.userInfo = userInfo
             center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
         }

@@ -55,7 +55,8 @@ enum ContextLimits {
 
     static func limit(forModel model: String) -> Int {
         let name = model.lowercased()
-        if name.contains("deepseek") || name.contains("gemini") { return 1_048_576 }
+        if name.contains("gemini") { return 1_048_576 }
+        if name.contains("deepseek") { return 131_072 }
         if name.contains("gpt-6") || name.contains("gpt-5") { return 400_000 }
         if name.contains("claude") { return 200_000 }
         if name.contains("glm") { return 200_000 }
@@ -170,15 +171,13 @@ enum ContextLimits {
             return "\(safe)"
         }
         if safe < 100_000 {
-            let tenths = (Double(safe) / 100.0).rounded()
-            let text = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), tenths / 10.0)
+            let text = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), Double(safe) / 1000.0)
             return (text.hasSuffix(".0") ? String(text.dropLast(2)) : text) + "k"
         }
         if safe < 1_000_000 {
             return "\(safe / 1000)k"
         }
-        let tenths = (Double(safe) / 100_000.0).rounded()
-        let text = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), tenths / 10.0)
+        let text = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), Double(safe) / 1_000_000.0)
         return (text.hasSuffix(".0") ? String(text.dropLast(2)) : text) + "M"
     }
 

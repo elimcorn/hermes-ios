@@ -154,9 +154,21 @@ struct ChatView: View {
 
     /// Full height of the floating picker, used to lift it above the input bar
     /// without taking any layout space away from the transcript.
+    private var activeReasoningEfforts: [String] {
+        activeModel?.availableReasoningEfforts ?? []
+    }
+
     private var pickerTotalHeight: CGFloat {
         let search: CGFloat = store.models.count > 8 ? 36 : 0
-        return 28 + search + 1 + pickerContentHeight
+        let effortBar: CGFloat = activeReasoningEfforts.isEmpty ? 0 : 38
+        return 28 + search + 1 + pickerContentHeight + effortBar
+    }
+
+    /// N-07 (B-09): Centers the floating picker above the model pill and clamps within safe horizontal margins.
+    static func clampedPickerX(pillMidX: CGFloat, pickerWidth: CGFloat, containerWidth: CGFloat, margin: CGFloat = 10) -> CGFloat {
+        let ideal = pillMidX - pickerWidth / 2
+        let maxX = max(margin, containerWidth - pickerWidth - margin)
+        return min(max(ideal, margin), maxX)
     }
 
     private var scrollTick: String {
@@ -360,15 +372,6 @@ struct ChatView: View {
                         .minimumScaleFactor(0.8)
                         .truncationMode(.tail)
                         .accessibilityIdentifier("chat.title")
-                    if store.backends.count > 1, let active = store.activeBackend {
-                        Text(active.name)
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(Capsule().fill(Theme.tagColor(hex: active.tagColorHex)))
-                            .lineLimit(1)
-                    }
                     if store.isShowingOfflineServerCache && conversation?.serverSessionID != nil {
                         Text("离线缓存")
                             .font(.system(size: 9.5, weight: .semibold))
@@ -607,6 +610,15 @@ struct ChatView: View {
                                             store.notice = "导出 JSON 失败"
                                         }
                                     },
+                                    onExportPDF: {
+                                        let fname = ConversationExport.filename(for: conversation, ext: "pdf")
+                                        let pdfData = ConversationExport.pdf(for: conversation, includeTools: true)
+                                        if let fileURL = ConversationExport.writeTempFile(data: pdfData, filename: fname) {
+                                            ChunUIBridge.presentShareSheet(items: [fileURL])
+                                        } else {
+                                            store.notice = "导出 PDF 失败"
+                                        }
+                                    },
                                     onDelete: {
                                         store.deleteMessage(conversationID: conversation.id, messageID: message.id)
                                     },
@@ -842,6 +854,10 @@ struct ChatView: View {
                 .accessibilityIdentifier("chat.templates.quick")
             }
 
+            if speech.isActive {
+                speechControlStrip
+            }
+
             if voice.isListening || voice.isFinalizing {
                 voiceStatusStrip
             }
@@ -913,6 +929,15 @@ struct ChatView: View {
                             } label: {
                                 Label("文件", systemImage: "folder")
                             }
+                            if store.models.count >= 2 {
+                                Button {
+                                    AppHelper.shared.presentSheet(.sheet) {
+                                        CompareView().environmentObject(store)
+                                    }
+                                } label: {
+                                    Label("双模型对比", systemImage: "rectangle.split.2x1")
+                                }
+                            }
                         } label: {
                             Image(systemName: "plus")
                                 .font(.system(size: 19, weight: .semibold))
@@ -975,6 +1000,17 @@ struct ChatView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear
+                                .onAppear {
+                                    modelPillMidX = geo.frame(in: .named("inputBar")).midX
+                                }
+                                .onChange(of: geo.frame(in: .named("inputBar")).midX) { _, newVal in
+                                    modelPillMidX = newVal
+                                }
+                        }
+                    )
                     .accessibilityIdentifier("model.pill")
                     .accessibilityLabel("当前模型 \(activeModel?.label ?? "未选择")")
 
@@ -1045,16 +1081,69 @@ struct ChatView: View {
         .padding(.top, 8)
         .padding(.bottom, 8)
         .background(Theme.barBG)
-        .overlay(alignment: .topTrailing) {
+        .coordinateSpace(name: "inputBar")
+        .overlay(alignment: .topLeading) {
             if showModelPicker {
+                let x = Self.clampedPickerX(pillMidX: modelPillMidX,
+                                            pickerWidth: pickerWidth,
+                                            containerWidth: max(viewportWidth, pickerWidth + 20))
                 modelPicker
                     .frame(width: pickerWidth)
-                    .padding(.trailing, 10)
-                    .padding(.bottom, 6)
-                    .offset(y: -(pickerTotalHeight + 6))
+                    .offset(x: x, y: -(pickerTotalHeight + 6))
                     .transition(.opacity)
             }
         }
+    }
+
+    private var speechControlStrip: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "speaker.wave.2.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.accent)
+            Text(speech.isPaused ? "朗读已暂停" : "正在朗读")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.textPrimary)
+            Spacer(minLength: 4)
+            Button {
+                speech.speakPrevious()
+            } label: {
+                Image(systemName: "backward.end.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(speech.canStepPrevious ? Theme.textPrimary : Theme.textSecondary.opacity(0.4))
+            }
+            .buttonStyle(.plain)
+            .disabled(!speech.canStepPrevious)
+
+            Button {
+                speech.togglePause()
+            } label: {
+                Image(systemName: speech.isPaused ? "play.fill" : "pause.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.accent)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                speech.speakNext()
+            } label: {
+                Image(systemName: "forward.end.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(speech.canStepNext ? Theme.textPrimary : Theme.textSecondary.opacity(0.4))
+            }
+            .buttonStyle(.plain)
+            .disabled(!speech.canStepNext)
+
+            Button("停止") {
+                speech.stop()
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(Theme.danger)
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Capsule().fill(Color.cc.card))
+        .overlay(Capsule().stroke(Color.cc.border, lineWidth: 1))
     }
 
     private var voiceStatusStrip: some View {
@@ -1139,7 +1228,7 @@ struct ChatView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(pending) { attachment in
-                    if attachment.kind == .image, let data = attachment.data, let uiImage = UIImage(data: data) {
+                    if attachment.kind == .image, let uiImage = UIImage(data: attachment.data) {
                         ZStack(alignment: .topTrailing) {
                             Image(uiImage: uiImage)
                                 .resizable()
@@ -1269,6 +1358,33 @@ struct ChatView: View {
                 .padding(.vertical, 2)
             }
             .frame(height: pickerContentHeight)
+
+            if !activeReasoningEfforts.isEmpty, let conv = conversation {
+                Rectangle().fill(Theme.glassDivider.opacity(0.12)).frame(height: 1)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        Text("思考")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Theme.textSecondary)
+                        ForEach(activeReasoningEfforts, id: \.self) { level in
+                            let selected = conv.reasoningEffort == level
+                            Button {
+                                store.setReasoningEffort(selected ? nil : level, for: conv.id)
+                            } label: {
+                                Text(level)
+                                    .font(.system(size: 10, weight: selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? .white : Theme.textPrimary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Capsule().fill(selected ? Theme.accent : Theme.glassField.opacity(0.14)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 37)
+                }
+            }
         }
         // Frosted glass with scheme-aware tints so light and dark both stay readable.
         .background(
@@ -1352,6 +1468,22 @@ struct ChatView: View {
                                 .background(Capsule().fill(Theme.accent.opacity(0.14)))
                                 .layoutPriority(1)
                         }
+                        if entry.fast == true {
+                            Text("快速")
+                                .font(.system(size: 8.5, weight: .medium))
+                                .foregroundStyle(Theme.online)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Theme.online.opacity(0.14)))
+                                .layoutPriority(1)
+                        }
+                        Text(ContextLimits.abbreviated(ContextLimits.limit(for: entry)))
+                            .font(.system(size: 8.5, weight: .medium))
+                            .foregroundStyle(Theme.textSecondary)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Theme.glassField.opacity(0.12)))
+                            .layoutPriority(1)
                     }
                     Text(entry.subtitle)
                         .font(.system(size: 10))
@@ -1553,13 +1685,13 @@ enum ImagePrep {
     static func validateBatchSize(_ attachments: [ChatAttachment], maxTotalBytes: Int = maxBatchBytes) -> String? {
         let images = attachments.filter { $0.kind == .image }
         guard !images.isEmpty else { return nil }
-        let total = images.reduce(0) { $0 + ($1.data?.count ?? 0) }
+        let total = images.reduce(0) { $0 + $1.data.count }
         guard total > maxTotalBytes else { return nil }
         let totalMB = String(format: "%.1f", Double(total) / 1_048_576.0)
         let largest = images
-            .sorted { ($0.data?.count ?? 0) > ($1.data?.count ?? 0) }
+            .sorted { $0.data.count > $1.data.count }
             .prefix(2)
-            .map { "\($0.name)（\(String(format: "%.1f", Double($0.data?.count ?? 0) / 1_048_576.0))MB）" }
+            .map { "\($0.name)（\(String(format: "%.1f", Double($0.data.count) / 1_048_576.0))MB）" }
             .joined(separator: "、")
         return "待发图片总大小 \(totalMB) MB 超过 5 MB 上限（较大：\(largest)），请移除部分图片后重试"
     }
@@ -1743,10 +1875,9 @@ private struct ContextBreakdownSheet: View {
                                 .ccText(font: .cc.smBold, color: .cc.mutedForeground)
                             breakdownRow("输入", tokens: info.actualPromptTokens)
                             breakdownRow("输出", tokens: info.actualCompletionTokens)
+                            breakdownTextRow("缓存读取", value: info.actualCacheReadTokens > 0 ? ContextLimits.abbreviated(info.actualCacheReadTokens) : "—")
+                            breakdownTextRow("缓存写入", value: info.actualCacheWriteTokens > 0 ? ContextLimits.abbreviated(info.actualCacheWriteTokens) : "—")
                             breakdownTextRow("缓存命中", value: info.cacheHitText)
-                            if info.actualCacheWriteTokens > 0 {
-                                breakdownRow("缓存写入", tokens: info.actualCacheWriteTokens)
-                            }
                             Rectangle().fill(Color.cc.border).frame(height: 0.5)
                             breakdownRow("合计", tokens: info.actualTotal, bold: true)
                         }

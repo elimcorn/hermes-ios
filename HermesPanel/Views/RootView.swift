@@ -223,12 +223,12 @@ struct RootView: View {
     /// Appearance changes are driven solely by window-level `overrideUserInterfaceStyle`
     /// across all windows (including ChunUI Toast & BottomAlert overlay windows).
     static func applyWindowAppearance(_ appearance: AppAppearance) {
-        ChunUIBridge.configure(oledBlack: appearance == .oledBlack)
+        ChunUIBridge.configure()
         let style: UIUserInterfaceStyle
         switch appearance {
         case .system: style = .unspecified
         case .light: style = .light
-        case .dark, .oledBlack: style = .dark
+        case .dark: style = .dark
         }
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene else { continue }

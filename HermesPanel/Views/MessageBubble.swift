@@ -30,6 +30,7 @@ struct MessageBubble: View {
     var onShareMessage: (() -> Void)? = nil
     var onExportConversation: (() -> Void)? = nil
     var onExportJSON: (() -> Void)? = nil
+    var onExportPDF: (() -> Void)? = nil
     var onDelete: (() -> Void)? = nil
     var onFork: (() -> Void)? = nil
     var isFavorited: Bool = false
@@ -183,6 +184,11 @@ struct MessageBubble: View {
                 if let onExportJSON {
                     Button(action: onExportJSON) {
                         Label("导出对话 (JSON)", systemImage: "curlybraces")
+                    }
+                }
+                if let onExportPDF {
+                    Button(action: onExportPDF) {
+                        Label("导出对话 (PDF)", systemImage: "doc.richtext")
                     }
                 }
                 if !isStreaming, let onDelete {
@@ -865,7 +871,7 @@ struct MessageBubble: View {
                             .appendingPathComponent("ql-\(attachment.id)-\(safeName)")
                         if (try? rawData.write(to: url, options: .atomic)) != nil {
                             AppHelper.shared.presentSheet(.sheet) {
-                                QuickLookPreviewView(fileURL: url)
+                                QuickLookPreviewView(url: url)
                             }
                         }
                     } label: {

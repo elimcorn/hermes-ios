@@ -49,6 +49,7 @@ struct ConversationDrawer: View {
     @State private var debouncedQuery = ""
     @State private var debounceTask: Task<Void, Never>?
     @State private var searchScope: ConversationSearch.Scope = .titleAndBody
+    @State private var selectedFolder: String? = nil
     @State private var includeArchived = false
 
     // R-06 Batch selection mode
@@ -105,6 +106,10 @@ struct ConversationDrawer: View {
                     searchControls
                         .padding(.horizontal, 12)
                         .padding(.top, 6)
+                } else if !store.conversationFolders.isEmpty && !selectMode {
+                    folderFilterBar
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
                 }
             }
 
@@ -121,7 +126,7 @@ struct ConversationDrawer: View {
                         normalListContent
                     }
 
-                    if trimmedQuery.isEmpty, !selectMode, store.supportsServerSessions {
+                    if trimmedQuery.isEmpty, store.supportsServerSessions {
                         serverSection
                     }
                 }
@@ -186,41 +191,6 @@ struct ConversationDrawer: View {
                 .padding(.bottom, 8)
             } else {
                 VStack(spacing: 8) {
-                    if store.backends.count > 1, let active = store.activeBackend {
-                        Menu {
-                            ForEach(store.backends) { backend in
-                                Button {
-                                    store.switchBackend(backend.id)
-                                } label: {
-                                    if backend.id == active.id {
-                                        Label(backend.name, systemImage: "checkmark")
-                                    } else {
-                                        Text(backend.name)
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 8) {
-                                Circle()
-                                    .fill(Theme.tagColor(hex: active.tagColorHex))
-                                    .frame(width: 8, height: 8)
-                                Text(active.name)
-                                    .ccText(font: .cc.smBold, color: .cc.foreground)
-                                    .lineLimit(1)
-                                Spacer(minLength: 0)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(Color.cc.mutedForeground)
-                            }
-                            .padding(.horizontal, 14)
-                            .frame(height: 36)
-                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.cc.card))
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
-                        }
-                        .accessibilityIdentifier("drawer.server.switcher")
-                        .accessibilityLabel("快速切换服务器，当前 \(active.name)")
-                    }
-
                     Button(action: onOpenSettings) {
                         HStack(spacing: 8) {
                             Text("系统设置")
@@ -269,13 +239,45 @@ struct ConversationDrawer: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(CCNeoPressStyle())
-                    .disabled(store.activeConversations.isEmpty)
-                    .opacity(store.activeConversations.isEmpty ? 0.5 : 1)
+                    .disabled(store.activeConversations.isEmpty && store.serverSessions.isEmpty)
+                    .opacity(store.activeConversations.isEmpty && store.serverSessions.isEmpty ? 0.5 : 1)
                     .accessibilityIdentifier("drawer.selectMode")
                     .accessibilityLabel("管理对话")
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 12)
+            }
+        }
+    }
+
+    private var folderFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Button {
+                    selectedFolder = nil
+                } label: {
+                    Text("全部")
+                        .font(.cc.sm)
+                        .foregroundStyle(selectedFolder == nil ? Color.cc.primaryForeground : Color.cc.mutedForeground)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(selectedFolder == nil ? Color.cc.primary : Color.cc.muted))
+                }
+                .buttonStyle(.plain)
+
+                ForEach(store.conversationFolders, id: \.self) { folder in
+                    Button {
+                        selectedFolder = (selectedFolder == folder) ? nil : folder
+                    } label: {
+                        Text(folder)
+                            .font(.cc.sm)
+                            .foregroundStyle(selectedFolder == folder ? Color.cc.primaryForeground : Color.cc.mutedForeground)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(selectedFolder == folder ? Color.cc.primary : Color.cc.muted))
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
     }
@@ -296,7 +298,16 @@ struct ConversationDrawer: View {
             Spacer(minLength: 4)
 
             Button {
-                store.batchArchive(selectedIDs)
+                let localIDs = Set(selectedIDs.filter { !$0.hasPrefix("srv:") })
+                let serverIDs = selectedIDs.filter { $0.hasPrefix("srv:") }.map { String($0.dropFirst(4)) }
+                if !localIDs.isEmpty { store.batchArchive(localIDs) }
+                if !serverIDs.isEmpty {
+                    Task {
+                        for sid in serverIDs {
+                            await store.toggleArchiveServerSession(sessionID: sid, archived: true)
+                        }
+                    }
+                }
                 selectedIDs.removeAll()
                 selectMode = false
             } label: {
@@ -310,12 +321,21 @@ struct ConversationDrawer: View {
 
             Button {
                 let ids = selectedIDs
+                let localIDs = Set(ids.filter { !$0.hasPrefix("srv:") })
+                let serverIDs = ids.filter { $0.hasPrefix("srv:") }.map { String($0.dropFirst(4)) }
                 AppHelper.shared.showBottomAlert(
                     title: "删除选中的 \(ids.count) 个对话？",
-                    message: "删除后可在 5 秒内撤销。",
+                    message: serverIDs.isEmpty ? "删除后可在 5 秒内撤销。" : "含 \(serverIDs.count) 个服务器会话，将从服务器一并删除。",
                     actions: [
                         CCAlertAction(title: "删除", role: .destructive) {
-                            store.batchDelete(ids)
+                            if !localIDs.isEmpty { store.batchDelete(localIDs) }
+                            if !serverIDs.isEmpty {
+                                Task {
+                                    for sid in serverIDs {
+                                        await store.deleteServerSession(sessionID: sid)
+                                    }
+                                }
+                            }
                             selectedIDs.removeAll()
                             selectMode = false
                         }
@@ -626,10 +646,27 @@ struct ConversationDrawer: View {
             } else {
                 ForEach(store.serverSessions) { session in
                     let boundID = boundConversationID(for: session.id)
-                    ServerSessionRow(session: session,
-                                     bound: boundID != nil,
-                                     selected: boundID != nil && boundID == store.selectedID)
-                        .onTapGesture { onOpenServer(session) }
+                    let srvKey = "srv:\(session.id)"
+                    let srvChecked = selectedIDs.contains(srvKey)
+                    HStack(spacing: 6) {
+                        if selectMode {
+                            Image(systemName: srvChecked ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 16))
+                                .foregroundStyle(srvChecked ? Color.cc.primary : Color.cc.mutedForeground)
+                                .padding(.leading, 6)
+                        }
+                        ServerSessionRow(session: session,
+                                         bound: boundID != nil,
+                                         selected: !selectMode && boundID != nil && boundID == store.selectedID)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if selectMode {
+                            if srvChecked { selectedIDs.remove(srvKey) } else { selectedIDs.insert(srvKey) }
+                        } else {
+                            onOpenServer(session)
+                        }
+                    }
                         .contextMenu {
                             Button {
                                 ChunUIBridge.presentTextPrompt(

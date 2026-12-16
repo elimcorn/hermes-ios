@@ -190,6 +190,16 @@ private struct MarkdownCodeBlock: View {
                 }
                 Spacer()
                 Button {
+                    showLineNumbers.toggle()
+                } label: {
+                    Text(showLineNumbers ? "隐行号" : "行号")
+                        .font(.caption)
+                        .foregroundStyle(showLineNumbers ? Theme.accent : Theme.textSecondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(showLineNumbers ? "隐藏代码行号" : "显示代码行号")
+
+                Button {
                     wrapLines.toggle()
                 } label: {
                     Text(wrapLines ? "横滚" : "换行")
@@ -215,14 +225,20 @@ private struct MarkdownCodeBlock: View {
                 .accessibilityLabel("复制代码")
             }
 
+            let renderedSource: String = {
+                guard showLineNumbers else { return visibleText }
+                return visibleText.components(separatedBy: "\n").enumerated()
+                    .map { String(format: "%3d │ %@", $0.offset + 1, $0.element) }
+                    .joined(separator: "\n")
+            }()
             if wrapLines {
-                Text(CodeHighlighter.highlight(visibleText, language: language))
+                Text(CodeHighlighter.highlight(renderedSource, language: language))
                     .font(.system(size: fontScale.codeSize, design: .monospaced))
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 ScrollView(.horizontal, showsIndicators: true) {
-                    Text(CodeHighlighter.highlight(visibleText, language: language))
+                    Text(CodeHighlighter.highlight(renderedSource, language: language))
                         .font(.system(size: fontScale.codeSize, design: .monospaced))
                         .fixedSize(horizontal: true, vertical: true)
                 }
