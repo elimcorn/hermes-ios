@@ -223,11 +223,12 @@ struct RootView: View {
     /// Appearance changes are driven solely by window-level `overrideUserInterfaceStyle`
     /// across all windows (including ChunUI Toast & BottomAlert overlay windows).
     static func applyWindowAppearance(_ appearance: AppAppearance) {
+        ChunUIBridge.configure(oledBlack: appearance == .oledBlack)
         let style: UIUserInterfaceStyle
         switch appearance {
         case .system: style = .unspecified
         case .light: style = .light
-        case .dark: style = .dark
+        case .dark, .oledBlack: style = .dark
         }
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene else { continue }
@@ -300,7 +301,7 @@ struct RootView: View {
 
     private func menuLayer(menu: MenuTarget, conversation: Conversation, size: CGSize) -> some View {
         let cardWidth: CGFloat = 156
-        let cardHeight: CGFloat = 180
+        let cardHeight: CGFloat = 224
         let drawerWidth = min(Theme.drawerWidth, size.width * 0.82)
         let outside = drawerWidth + 10
         let inside = max(8, drawerWidth - cardWidth - 12)
@@ -317,6 +318,11 @@ struct RootView: View {
                 isPinned: conversation.isPinned,
                 onTogglePin: {
                     store.togglePin(conversation)
+                    self.menu = nil
+                },
+                isMuted: conversation.isMuted,
+                onToggleMute: {
+                    store.toggleMuteNotifications(conversation)
                     self.menu = nil
                 },
                 onRename: {

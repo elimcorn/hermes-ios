@@ -438,6 +438,13 @@ struct JobEditorView: View {
         ("每 30 分钟", "every 30m")
     ]
 
+    private static let routineTemplates: [(title: String, name: String, schedule: String, prompt: String)] = [
+        ("每日简报", "每日简报", "0 9 * * *", "请汇总今天的重要待办、日程和最新动态，生成简明晨间简报。"),
+        ("每周复盘", "每周复盘", "0 18 * * 5", "请回顾本周完成的关键工作与未完成项，并给出下周优先级建议。"),
+        ("定时提醒", "定时提醒", "0 20 * * *", "请提醒我检查今日收尾事项并确认明日安排。"),
+        ("系统巡检", "系统巡检", "0 */6 * * *", "请检查服务状态、磁盘空间与最近错误日志，异常时简明汇报。")
+    ]
+
     private static let deliverOptions: [(String, String)] = [
         ("telegram", "Telegram"),
         ("local", "仅保存"),

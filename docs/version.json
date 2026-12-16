@@ -1,0 +1,7 @@
+{
+  "version": "1.29",
+  "build": 44,
+  "minimum_supported_version": "1.24",
+  "download_url": "https://dl.lcorn.top/HermesPanel-1.29.ipa",
+  "release_notes": "Hermes Panel 1.29 (Build 44)：完成 F-01～F-08 反馈修复、C-01～C-20 全部客户端能力扩展（会话内搜索、分叉、服务器会话管理与模型锁定、用量统计、导出、模板、拍照/视频/音频、QuickLook、桌面小组件、分享扩展、离线缓存、纯黑 OLED、字号档位、代码高亮、收藏与全局搜索）及 E-01～E-06 工程配套。"
+}

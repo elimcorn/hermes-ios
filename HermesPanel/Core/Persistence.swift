@@ -30,6 +30,25 @@ struct QueuedMessage: Identifiable, Codable, Equatable, Hashable {
     }
 }
 
+/// C-08: Reusable user prompt template persisted locally and included in backup export.
+struct PromptTemplate: Identifiable, Codable, Equatable, Hashable {
+    var id: String = UUID().uuidString
+    var title: String
+    var content: String
+    var sortOrder: Int = 0
+}
+
+/// C-17: Bookmarked chat message persisted locally and included in backup export.
+struct FavoriteMessage: Identifiable, Codable, Equatable, Hashable {
+    var id: String = UUID().uuidString
+    var conversationID: String
+    var conversationTitle: String
+    var messageID: String
+    var role: ChatMessage.Role
+    var snippet: String
+    var savedAt: Date = Date()
+}
+
 /// On-disk shape of the app state. Every field is optional on decode so an older
 /// build's file still loads instead of being silently discarded.
 struct PersistedState: Codable {
@@ -49,6 +68,12 @@ struct PersistedState: Codable {
     var drafts: [String: SavedDraft]?
     /// C-07 (R-13): offline outgoing text queue.
     var queuedMessages: [QueuedMessage]?
+    /// C-08: saved prompt templates.
+    var promptTemplates: [PromptTemplate]?
+    /// C-17: bookmarked messages.
+    var favorites: [FavoriteMessage]?
+    /// C-15: chat font scale (`small`, `standard`, `large`, `extraLarge`).
+    var chatFontScale: String?
 
     init(conversations: [Conversation],
          models: [ModelEntry],
@@ -60,7 +85,10 @@ struct PersistedState: Codable {
          modelOrder: [String]?,
          imageTurnBudget: Int? = nil,
          drafts: [String: SavedDraft]? = nil,
-         queuedMessages: [QueuedMessage]? = nil) {
+         queuedMessages: [QueuedMessage]? = nil,
+         promptTemplates: [PromptTemplate]? = nil,
+         favorites: [FavoriteMessage]? = nil,
+         chatFontScale: String? = nil) {
         self.schemaVersion = Self.currentVersion
         self.conversations = conversations
         self.models = models
@@ -73,6 +101,9 @@ struct PersistedState: Codable {
         self.imageTurnBudget = imageTurnBudget
         self.drafts = drafts
         self.queuedMessages = queuedMessages
+        self.promptTemplates = promptTemplates
+        self.favorites = favorites
+        self.chatFontScale = chatFontScale
     }
 
     enum CodingKeys: String, CodingKey {
@@ -88,6 +119,9 @@ struct PersistedState: Codable {
         case imageTurnBudget
         case drafts
         case queuedMessages
+        case promptTemplates
+        case favorites
+        case chatFontScale
     }
 
     init(from decoder: Decoder) throws {
@@ -104,6 +138,9 @@ struct PersistedState: Codable {
         imageTurnBudget = try container.decodeIfPresent(Int.self, forKey: .imageTurnBudget)
         drafts = try container.decodeIfPresent([String: SavedDraft].self, forKey: .drafts)
         queuedMessages = try container.decodeIfPresent([QueuedMessage].self, forKey: .queuedMessages)
+        promptTemplates = try container.decodeIfPresent([PromptTemplate].self, forKey: .promptTemplates)
+        favorites = try container.decodeIfPresent([FavoriteMessage].self, forKey: .favorites)
+        chatFontScale = try container.decodeIfPresent(String.self, forKey: .chatFontScale)
     }
 }
 

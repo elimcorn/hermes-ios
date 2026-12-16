@@ -56,6 +56,23 @@ final class AppStore: ObservableObject {
     @Published private(set) var queuedMessages: [QueuedMessage] = []
     @Published private(set) var isNetworkReachable: Bool = true
     @Published private(set) var flushingQueue = false
+    /// C-08: Prompt templates library.
+    @Published private(set) var promptTemplates: [PromptTemplate] = []
+    /// C-17: Bookmarked messages.
+    @Published private(set) var favorites: [FavoriteMessage] = []
+    /// C-15: User-selected chat font scale.
+    @Published var chatFontScale: ChatFontScale = .standard
+    /// C-19: Server-side search results (`GET /api/sessions?q=...`).
+    @Published private(set) var serverSearchResults: [ServerSession] = []
+    @Published private(set) var serverSearchLoading = false
+    /// C-06: Server sessions fetched for usage stats aggregation.
+    @Published private(set) var allServerSessionsForStats: [ServerSession] = []
+    @Published private(set) var usageStatsLoading = false
+    /// C-18: True when displaying disk-cached server sessions while offline.
+    @Published private(set) var isShowingOfflineServerCache = false
+    /// C-05: Tracks whether model-lock failure notice has already been shown once this session.
+    private var modelLockWarned = false
+
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "com.hermespanel.network.monitor", qos: .utility)
     private var inFlightQueuedIDs: Set<String> = []
@@ -64,12 +81,19 @@ final class AppStore: ObservableObject {
         switch appearance {
         case .system: return nil
         case .light: return .light
-        case .dark: return .dark
+        case .dark, .oledBlack: return .dark
         }
     }
 
     func setAppearance(_ value: AppAppearance) {
         appearance = value
+        ChunUIBridge.configure(oledBlack: value == .oledBlack)
+        persist()
+    }
+
+    func setChatFontScale(_ value: ChatFontScale) {
+        guard chatFontScale != value else { return }
+        chatFontScale = value
         persist()
     }
 
@@ -627,7 +651,44 @@ final class AppStore: ObservableObject {
         guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
         guard conversations[index].modelID != entry.id else { return }
         conversations[index].modelID = entry.id
+        let boundSessionID = conversations[index].serverSessionID
         persist()
+        if let boundSessionID, !entry.isCustom {
+            Task { await lockModelOnServer(conversationID: conversationID, sessionID: boundSessionID, entry: entry) }
+        }
+    }
+
+    /// C-05: Requests model lock on a bound server session; failure warns once and never blocks chat.
+    func lockModelOnServer(conversationID: String, sessionID: String, entry: ModelEntry) async {
+        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else { return }
+        do {
+            let updated = try await client.lockServerSessionModel(
+                base: serverURL,
+                token: token,
+                sessionID: sessionID,
+                model: entry.model,
+                provider: entry.provider
+            )
+            if let index = conversations.firstIndex(where: { $0.id == conversationID }) {
+                conversations[index].lockedModelID = entry.id
+            }
+            if let listIdx = serverSessions.firstIndex(where: { $0.id == sessionID }) {
+                if var updated {
+                    updated.modelLocked = true
+                    serverSessions[listIdx] = updated
+                } else {
+                    serverSessions[listIdx].modelLocked = true
+                    serverSessions[listIdx].model = entry.model
+                }
+            }
+            persist()
+            notice = "已锁定当前服务器会话模型：\(entry.displayName)"
+        } catch {
+            if !modelLockWarned {
+                modelLockWarned = true
+                notice = "当前网关暂不支持锁定会话模型，已仅在本地切换"
+            }
+        }
     }
 
     func setDefaultModel(_ entry: ModelEntry) {
@@ -865,6 +926,7 @@ final class AppStore: ObservableObject {
         }
         conversations[index].messages[messageIndex].text = trimmed
         conversations[index].messages[messageIndex].date = Date()
+        conversations[index].messages[messageIndex].edited = true
         if messageIndex == 0, conversations[index].titleLocked != true {
             conversations[index].title = String(trimmed.prefix(14))
         }
@@ -875,6 +937,65 @@ final class AppStore: ObservableObject {
             notice = "部分早期图片超出保留轮数（最近 \(imageTurnBudget) 轮），将以文字占位替代"
         }
         startStream(conversationID: conversationID)
+    }
+
+    /// C-02: Deletes a single message from a conversation without touching other messages.
+    func deleteMessage(conversationID: String, messageID: String) {
+        guard !streaming.contains(conversationID),
+              let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        let before = conversations[index].messages.count
+        conversations[index].messages.removeAll { $0.id == messageID }
+        guard conversations[index].messages.count != before else { return }
+        streamingText.removeValue(forKey: messageID)
+        favorites.removeAll { $0.conversationID == conversationID && $0.messageID == messageID }
+        conversations[index].updatedAt = Date()
+        persist()
+        notice = "已删除该条消息"
+    }
+
+    /// C-03: Forks a conversation up to and including `messageID`.
+    /// Local conversations clone locally; server-bound sessions call `POST /api/sessions/{id}/fork`.
+    func forkConversation(conversationID: String, upToMessageID messageID: String) async {
+        guard let index = conversations.firstIndex(where: { $0.id == conversationID }),
+              let msgIdx = conversations[index].messages.firstIndex(where: { $0.id == messageID }) else { return }
+        let source = conversations[index]
+        if let serverID = source.serverSessionID {
+            guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else { return }
+            do {
+                let fork = try await client.forkServerSession(
+                    base: serverURL,
+                    token: token,
+                    sessionID: serverID,
+                    messageIndex: msgIdx
+                )
+                await refreshServerSessions()
+                await openServerSession(fork)
+                notice = "已从该消息创建服务器会话分支"
+            } catch {
+                lastError = "分叉失败：\(Self.friendly(error))"
+            }
+            return
+        }
+        let sliced = Array(source.messages[...msgIdx]).map { msg -> ChatMessage in
+            var copy = msg
+            copy.id = UUID().uuidString
+            copy.runID = nil
+            copy.approval = nil
+            return copy
+        }
+        let baseTitle = source.title.hasSuffix("（分支）") ? source.title : "\(source.title)（分支）"
+        var forked = Conversation(title: baseTitle)
+        forked.modelID = source.modelID
+        forked.titleLocked = true
+        forked.messages = sliced
+        forked.promptTokens = source.promptTokens
+        forked.completionTokens = source.completionTokens
+        forked.cacheReadTokens = source.cacheReadTokens
+        forked.cacheWriteTokens = source.cacheWriteTokens
+        conversations.insert(forked, at: 0)
+        selectedID = forked.id
+        persist()
+        notice = "已从第 \(msgIdx + 1) 条消息分叉新对话"
     }
 
     private func startStream(conversationID: String, includeAttachments: Bool = true) {
@@ -1214,7 +1335,10 @@ final class AppStore: ObservableObject {
                         }
                     case let .usage(usage):
                         updateUsage(conversationID: conversationID,
-                                    prompt: usage.prompt, completion: usage.completion)
+                                    prompt: usage.prompt,
+                                    completion: usage.completion,
+                                    cacheRead: usage.cacheReadTokens,
+                                    cacheWrite: usage.cacheWriteTokens)
                     case let .completed(output, usage, runtime):
                         flushBuffer()
                         return completeRun(output: output, usage: usage, runtime: runtime,
@@ -1328,7 +1452,11 @@ final class AppStore: ObservableObject {
             conversations[conversationIndex].updatedAt = Date()
         }
         if let usage {
-            updateUsage(conversationID: conversationID, prompt: usage.prompt, completion: usage.completion)
+            updateUsage(conversationID: conversationID,
+                        prompt: usage.prompt,
+                        completion: usage.completion,
+                        cacheRead: usage.cacheReadTokens,
+                        cacheWrite: usage.cacheWriteTokens)
         }
         lastActivity[conversationID] = Date()
         persist()
@@ -1668,8 +1796,6 @@ final class AppStore: ObservableObject {
                 return "请求被拒绝（\(status)）\(detail)"
             case let .transport(message):
                 return message
-            case let .decode(message):
-                return message
             }
         }
         return HermesClient.describe(error)
@@ -1716,6 +1842,7 @@ final class AppStore: ObservableObject {
             stopInactiveBackendPoller()
             handOffToBackground()
             beginBackgroundWork()
+            startLiveActivitiesForRunningTurns()
         case .active:
             endBackgroundWork()
             BackgroundTurnRunner.shared.cancelRunWatches()
@@ -1723,6 +1850,7 @@ final class AppStore: ObservableObject {
             resumeInterruptedTurns()
             refreshPendingApprovals()
             startInactiveBackendPoller()
+            consumePendingShareIfNeeded()
         default:
             break
         }
@@ -1761,10 +1889,21 @@ final class AppStore: ObservableObject {
             "message_id": messageID
         ]
         if let runID, !runID.isEmpty { userInfo["run_id"] = runID }
+        let isMuted = conversations.first(where: { $0.id == conversationID })?.isMuted ?? false
         if approval {
-            LocalNotifications.post(title: title, body: body, identifier: key, userInfo: userInfo, bypassCompletionToggle: true)
+            if !isMuted {
+                LocalNotifications.post(title: title, body: body, identifier: key, userInfo: userInfo, bypassCompletionToggle: true)
+            }
         } else {
-            LocalNotifications.postCompletion(conversationID: conversationID, serverName: resolvedName, body: body, userInfo: userInfo)
+            LocalNotifications.postCompletion(
+                conversationID: conversationID,
+                serverName: resolvedName,
+                body: body,
+                userInfo: userInfo,
+                runID: runID,
+                muted: isMuted
+            )
+            LiveActivityManager.shared.finish(conversationID: conversationID, failed: false)
         }
     }
 
@@ -2343,10 +2482,16 @@ final class AppStore: ObservableObject {
         conversations[conversationIndex].updatedAt = Date()
     }
 
-    private func updateUsage(conversationID: String, prompt: Int, completion: Int) {
+    private func updateUsage(conversationID: String,
+                             prompt: Int,
+                             completion: Int,
+                             cacheRead: Int? = nil,
+                             cacheWrite: Int? = nil) {
         guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
         conversations[index].promptTokens = prompt
         conversations[index].completionTokens = completion
+        if let cacheRead { conversations[index].cacheReadTokens = cacheRead }
+        if let cacheWrite { conversations[index].cacheWriteTokens = cacheWrite }
     }
 
     private func finish(conversationID: String, messageID: String, failure: String?) {
@@ -2473,6 +2618,15 @@ final class AppStore: ObservableObject {
                     }
                 } else {
                     text += "\n\n[文件 \(attachment.name)]"
+                }
+            }
+            for attachment in message.attachments where attachment.kind == .video || attachment.kind == .audio {
+                let kindLabel = attachment.kind == .video ? "视频" : "音频"
+                if let data = attachment.data {
+                    let kb = max(1, data.count / 1024)
+                    text += "\n\n[\(kindLabel)附件 \(attachment.name)（\(kb) KB）]"
+                } else {
+                    text += "\n\n[\(kindLabel)附件 \(attachment.name)]"
                 }
             }
             var imageParts: [[String: Any]] = []
@@ -3269,10 +3423,18 @@ final class AppStore: ObservableObject {
             let page = try await client.listServerSessions(base: serverURL, token: token, limit: 40)
             serverSessions = page.data.filter { $0.archived != true }
             serverSessionsError = nil
+            isShowingOfflineServerCache = false
+            ServerSessionCache.shared.saveSessions(serverSessions, backendID: activeBackendID)
             syncServerSessionTitles()
         } catch is CancellationError {
         } catch {
-            serverSessionsError = Self.friendly(error)
+            if let cached = ServerSessionCache.shared.loadSessions(backendID: activeBackendID), !cached.isEmpty {
+                serverSessions = cached
+                isShowingOfflineServerCache = true
+                serverSessionsError = nil
+            } else {
+                serverSessionsError = Self.friendly(error)
+            }
         }
     }
 
@@ -3336,11 +3498,22 @@ final class AppStore: ObservableObject {
             let rows = try await client.serverSessionMessages(base: serverURL, token: token, sessionID: sessionID)
             guard let index = conversations.firstIndex(where: { $0.id == conversationID }),
                   !streaming.contains(conversationID) else { return }
-            conversations[index].messages = ServerTranscript.messages(from: rows)
+            let msgs = ServerTranscript.messages(from: rows)
+            conversations[index].messages = msgs
+            isShowingOfflineServerCache = false
+            ServerSessionCache.shared.saveMessages(msgs, backendID: activeBackendID, sessionID: sessionID)
             persist()
         } catch is CancellationError {
         } catch {
-            notice = "读取服务器会话失败：\(Self.friendly(error))"
+            if let cached = ServerSessionCache.shared.loadMessages(backendID: activeBackendID, sessionID: sessionID),
+               !cached.isEmpty,
+               let index = conversations.firstIndex(where: { $0.id == conversationID }) {
+                conversations[index].messages = cached
+                isShowingOfflineServerCache = true
+                notice = "离线模式：正在查看已缓存的服务器会话"
+            } else {
+                notice = "读取服务器会话失败：\(Self.friendly(error))"
+            }
         }
     }
 
@@ -3391,6 +3564,322 @@ final class AppStore: ObservableObject {
             notice = "已删除服务器会话"
         } catch {
             lastError = "删除失败：\(Self.friendly(error))"
+        }
+    }
+
+    /// C-04: Toggles pinned state of a server session with optimistic update + rollback on failure.
+    func togglePinServerSession(sessionID: String) async {
+        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount),
+              let idx = serverSessions.firstIndex(where: { $0.id == sessionID }) else { return }
+        let previous = serverSessions[idx]
+        let nextPinned = !(previous.pinned ?? false)
+        serverSessions[idx].pinned = nextPinned
+        sortServerSessions()
+        do {
+            let updated = try await client.updateServerSession(base: serverURL, token: token,
+                                                               sessionID: sessionID, pinned: nextPinned)
+            if let currentIdx = serverSessions.firstIndex(where: { $0.id == sessionID }) {
+                serverSessions[currentIdx] = updated
+                if serverSessions[currentIdx].pinned == nil {
+                    serverSessions[currentIdx].pinned = nextPinned
+                }
+            }
+            sortServerSessions()
+            notice = nextPinned ? "已置顶服务器会话" : "已取消置顶"
+        } catch {
+            if let currentIdx = serverSessions.firstIndex(where: { $0.id == sessionID }) {
+                serverSessions[currentIdx] = previous
+            }
+            sortServerSessions()
+            lastError = "置顶操作失败：\(Self.friendly(error))"
+        }
+    }
+
+    /// C-04: Archives or unarchives a server session with rollback on failure.
+    func toggleArchiveServerSession(sessionID: String, archived: Bool = true) async {
+        guard !serverURL.isEmpty, let token = Keychain.value(account: serverTokenAccount) else { return }
+        let snapshot = serverSessions
+        if archived {
+            serverSessions.removeAll { $0.id == sessionID }
+        }
+        do {
+            _ = try await client.updateServerSession(base: serverURL, token: token,
+                                                     sessionID: sessionID, archived: archived)
+            if let boundIdx = conversations.firstIndex(where: { $0.serverSessionID == sessionID }) {
+                conversations[boundIdx].archived = archived
+                persist()
+            }
+            await refreshServerSessions()
+            notice = archived ? "已归档服务器会话" : "已取消归档"
+        } catch {
+            serverSessions = snapshot
+            lastError = "归档操作失败：\(Self.friendly(error))"
+        }
+    }
+
+    private func sortServerSessions() {
+        serverSessions.sort { lhs, rhs in
+            let lp = lhs.pinned == true
+            let rp = rhs.pinned == true
+            if lp != rp { return lp }
+            return lhs.updatedAt > rhs.updatedAt
+        }
+    }
+
+    /// C-19: Global search across server sessions via `GET /api/sessions?q=...`, with local cache fallback.
+    func searchServerSessions(query: String) async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            serverSearchResults = []
+            serverSearchLoading = false
+            return
+        }
+        guard supportsServerSessions, !serverURL.isEmpty,
+              let token = Keychain.value(account: serverTokenAccount) else {
+            serverSearchResults = []
+            return
+        }
+        serverSearchLoading = true
+        defer { serverSearchLoading = false }
+        do {
+            let page = try await client.listServerSessions(base: serverURL, token: token, limit: 30, offset: 0, query: trimmed)
+            let remote = page.data.filter { $0.archived != true }
+            if !remote.isEmpty {
+                serverSearchResults = remote
+                return
+            }
+        } catch {
+            // Fall back to local title/preview filtering of cached server sessions.
+        }
+        let lower = trimmed.lowercased()
+        serverSearchResults = serverSessions.filter { session in
+            session.displayTitle.lowercased().contains(lower)
+                || (session.preview ?? "").lowercased().contains(lower)
+        }
+    }
+
+    /// C-06: Loads up to 200 server sessions for the Usage Stats page.
+    func loadUsageStatsSessions() async {
+        guard supportsServerSessions, !serverURL.isEmpty,
+              let token = Keychain.value(account: serverTokenAccount) else {
+            allServerSessionsForStats = serverSessions
+            return
+        }
+        usageStatsLoading = true
+        defer { usageStatsLoading = false }
+        do {
+            let page = try await client.listServerSessions(base: serverURL, token: token, limit: 200, offset: 0)
+            allServerSessionsForStats = page.data
+        } catch {
+            allServerSessionsForStats = serverSessions
+        }
+    }
+
+    // MARK: - C-08 Prompt Templates
+
+    var sortedPromptTemplates: [PromptTemplate] {
+        promptTemplates.sorted {
+            if $0.sortOrder != $1.sortOrder { return $0.sortOrder < $1.sortOrder }
+            return $0.title < $1.title
+        }
+    }
+
+    func addPromptTemplate(title: String, content: String) {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty, !cleanContent.isEmpty else { return }
+        let nextOrder = (promptTemplates.map(\.sortOrder).max() ?? -1) + 1
+        promptTemplates.append(PromptTemplate(title: cleanTitle, content: cleanContent, sortOrder: nextOrder))
+        persist()
+    }
+
+    func updatePromptTemplate(id: String, title: String, content: String) {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty, !cleanContent.isEmpty,
+              let idx = promptTemplates.firstIndex(where: { $0.id == id }) else { return }
+        promptTemplates[idx].title = cleanTitle
+        promptTemplates[idx].content = cleanContent
+        persist()
+    }
+
+    func deletePromptTemplate(id: String) {
+        promptTemplates.removeAll { $0.id == id }
+        for idx in promptTemplates.indices {
+            promptTemplates[idx].sortOrder = idx
+        }
+        persist()
+    }
+
+    func movePromptTemplate(id: String, direction: Int) {
+        var ordered = sortedPromptTemplates
+        guard let idx = ordered.firstIndex(where: { $0.id == id }) else { return }
+        let target = idx + direction
+        guard ordered.indices.contains(target) else { return }
+        ordered.swapAt(idx, target)
+        for i in ordered.indices { ordered[i].sortOrder = i }
+        promptTemplates = ordered
+        persist()
+    }
+
+    // MARK: - C-17 Favorites
+
+    func isFavorited(conversationID: String, messageID: String) -> Bool {
+        favorites.contains { $0.conversationID == conversationID && $0.messageID == messageID }
+    }
+
+    func toggleFavorite(conversationID: String, messageID: String) {
+        if let existingIdx = favorites.firstIndex(where: { $0.conversationID == conversationID && $0.messageID == messageID }) {
+            favorites.remove(at: existingIdx)
+            persist()
+            notice = "已取消收藏"
+            return
+        }
+        guard let conv = conversations.first(where: { $0.id == conversationID }),
+              let msg = conv.messages.first(where: { $0.id == messageID }) else { return }
+        let flat = msg.text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        let snippet = flat.isEmpty ? "（附件消息）" : (flat.count > 120 ? String(flat.prefix(120)) + "…" : flat)
+        let item = FavoriteMessage(
+            conversationID: conv.id,
+            conversationTitle: conv.title,
+            messageID: msg.id,
+            role: msg.role,
+            snippet: snippet,
+            savedAt: Date()
+        )
+        favorites.insert(item, at: 0)
+        persist()
+        notice = "已收藏此消息"
+    }
+
+    func removeFavorite(id: String) {
+        favorites.removeAll { $0.id == id }
+        persist()
+    }
+
+    func openFavorite(_ item: FavoriteMessage) {
+        guard conversations.contains(where: { $0.id == item.conversationID }) else {
+            notice = "原对话已被删除"
+            return
+        }
+        selectedID = item.conversationID
+        highlightedMessageID = item.messageID
+        scrollToMessageNonce &+= 1
+        notificationRouteNonce &+= 1
+        let targetID = item.messageID
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            if self?.highlightedMessageID == targetID {
+                self?.highlightedMessageID = nil
+            }
+        }
+    }
+
+    // MARK: - C-13 Per-conversation Mute, C-14 Tag Color, C-11/C-12 Deep Links, E-01 Live Activity
+
+    func toggleMuteNotifications(_ conversation: Conversation) {
+        guard let idx = conversations.firstIndex(where: { $0.id == conversation.id }) else { return }
+        let next = !(conversations[idx].notificationsMuted ?? false)
+        conversations[idx].notificationsMuted = next
+        persist()
+        notice = next ? "已静音此对话通知" : "已恢复此对话通知"
+    }
+
+    func setBackendTagColor(backendID: String, hex: String?) {
+        guard let idx = backends.firstIndex(where: { $0.id == backendID }) else { return }
+        backends[idx].tagColorHex = hex
+        _ = BackendStore.save(.init(backends: backends, activeID: activeBackendID, defaultID: defaultBackendID))
+    }
+
+    var activeBackend: Backend? {
+        backends.first(where: { $0.id == activeBackendID })
+    }
+
+    func syncWidgetSnapshot() {
+        let hidePreviews = UserDefaults.standard.bool(forKey: AppGroupStore.hideWidgetPreviewsKey)
+        let recent = activeConversations.prefix(3).map { conv -> AppGroupStore.ConversationSummary in
+            let lastText = conv.messages.last?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return AppGroupStore.ConversationSummary(
+                id: conv.id,
+                title: conv.title,
+                preview: hidePreviews ? "" : String(lastText.prefix(60)),
+                updatedAt: conv.updatedAt,
+                isServer: conv.serverSessionID != nil
+            )
+        }
+        let firstJob = jobs.first
+        let snapshot = AppGroupStore.WidgetSnapshot(
+            updatedAt: Date(),
+            recentConversations: recent,
+            activeRunCount: streaming.count,
+            lastJobName: firstJob?.name,
+            lastJobStatus: firstJob?.statusTitle,
+            lastJobNextRun: firstJob?.nextRunText,
+            hidePreviews: hidePreviews
+        )
+        AppGroupStore.saveSnapshot(snapshot)
+    }
+
+    /// C-11 & C-12: Handles `hermespanel://chat/<id>`, `hermespanel://new`, `hermespanel://share`.
+    func handleIncomingURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "hermespanel" else { return }
+        switch url.host?.lowercased() {
+        case "new":
+            startNewConversation()
+            notificationRouteNonce &+= 1
+        case "chat":
+            let id = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !id.isEmpty, conversations.contains(where: { $0.id == id }) {
+                select(id)
+                notificationRouteNonce &+= 1
+            }
+        case "share":
+            consumePendingShareIfNeeded()
+        default:
+            break
+        }
+    }
+
+    func consumePendingShareIfNeeded() {
+        guard let payload = AppGroupStore.consumePendingShare() else { return }
+        if let targetID = payload.targetConversationID,
+           conversations.contains(where: { $0.id == targetID }) {
+            select(targetID)
+        } else if currentConversation == nil {
+            startNewConversation()
+        }
+        var parts: [String] = []
+        if let t = payload.text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            parts.append(t)
+        }
+        if let u = payload.urlString?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty {
+            parts.append(u)
+        }
+        let combined = parts.joined(separator: "\n")
+        var atts: [ChatAttachment] = []
+        if let b64 = payload.imageBase64, let data = Data(base64Encoded: b64) {
+            atts.append(ChatAttachment(name: payload.imageName ?? "shared.jpg", kind: .image, data: data))
+        }
+        guard !combined.isEmpty || !atts.isEmpty else { return }
+        send(text: combined, attachments: atts)
+        notificationRouteNonce &+= 1
+    }
+
+    private func startLiveActivitiesForRunningTurns() {
+        guard LiveActivityManager.isEnabled else { return }
+        for convID in streaming {
+            guard let conv = conversations.first(where: { $0.id == convID }) else { continue }
+            let runID = conv.messages.last?.runID ?? convID
+            let modelName = model(for: conv)?.displayName ?? "Hermes"
+            let waiting = conv.messages.last?.approval != nil
+            LiveActivityManager.shared.startOrUpdate(
+                runID: runID,
+                conversationID: convID,
+                conversationTitle: conv.title,
+                modelName: modelName,
+                status: waiting ? "waiting_approval" : "running",
+                statusLabel: waiting ? "等待审批" : "正在生成"
+            )
         }
     }
 
@@ -3710,9 +4199,13 @@ final class AppStore: ObservableObject {
                                    modelOrder: modelOrder,
                                    imageTurnBudget: imageTurnBudget,
                                    drafts: drafts.isEmpty ? nil : drafts,
-                                   queuedMessages: queuedMessages.isEmpty ? nil : queuedMessages)
+                                   queuedMessages: queuedMessages.isEmpty ? nil : queuedMessages,
+                                   promptTemplates: promptTemplates.isEmpty ? nil : promptTemplates,
+                                   favorites: favorites.isEmpty ? nil : favorites,
+                                   chatFontScale: chatFontScale == .standard ? nil : chatFontScale.rawValue)
         do {
             try Persistence.save(state, backendID: activeBackendID)
+            syncWidgetSnapshot()
         } catch {
             Diagnostics.shared.record(.persistence)
             lastError = "本地存储失败"
@@ -3753,6 +4246,12 @@ final class AppStore: ObservableObject {
             }
             drafts = state.drafts ?? [:]
             queuedMessages = state.queuedMessages ?? []
+            promptTemplates = state.promptTemplates ?? []
+            favorites = state.favorites ?? []
+            chatFontScale = ChatFontScale(rawValue: state.chatFontScale ?? "standard") ?? .standard
+            if appearance == .oledBlack {
+                ChunUIBridge.configure(oledBlack: true)
+            }
             hasToken = Keychain.value(account: serverTokenAccount) != nil
             adoptLegacyBackendIfNeeded()
             let pendingItems = Persistence.loadPendingResults(backendID: activeBackendID)

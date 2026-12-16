@@ -77,6 +77,16 @@ jobs:
           TEST_END=$(date +%s)
           echo "Unit test duration: $((TEST_END - TEST_START))s"
 
+      - name: Report code coverage summary
+        if: always()
+        run: |
+          if [ -d build/unit-tests.xcresult ]; then
+            echo "### Unit Test Coverage" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            xcrun xccov view --report --only-targets build/unit-tests.xcresult | tee -a "$GITHUB_STEP_SUMMARY" || true
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Verify strict concurrency setting
         run: "grep -q 'SWIFT_STRICT_CONCURRENCY: complete' project.yml"
 

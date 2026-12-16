@@ -92,6 +92,9 @@ struct HermesPanelApp: App {
                 .onAppear {
                     ChunUIBridge.attachActiveSceneIfNeeded()
                 }
+                .onOpenURL { url in
+                    store.handleIncomingURL(url)
+                }
         }
     }
 }

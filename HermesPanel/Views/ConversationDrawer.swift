@@ -153,6 +153,7 @@ struct ConversationDrawer: View {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 guard !Task.isCancelled else { return }
                 await MainActor.run { debouncedQuery = newValue }
+                await store.searchServerSessions(query: newValue)
             }
         }
         .task {
@@ -185,14 +186,48 @@ struct ConversationDrawer: View {
                 .padding(.bottom, 8)
             } else {
                 VStack(spacing: 8) {
+                    if store.backends.count > 1, let active = store.activeBackend {
+                        Menu {
+                            ForEach(store.backends) { backend in
+                                Button {
+                                    store.switchBackend(to: backend.id)
+                                } label: {
+                                    if backend.id == active.id {
+                                        Label(backend.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(backend.name)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(Theme.tagColor(hex: active.tagColorHex))
+                                    .frame(width: 8, height: 8)
+                                Text(active.name)
+                                    .ccText(font: .cc.smBold, color: .cc.foreground)
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Color.cc.mutedForeground)
+                            }
+                            .padding(.horizontal, 14)
+                            .frame(height: 36)
+                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.cc.card))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
+                        }
+                        .accessibilityIdentifier("drawer.server.switcher")
+                        .accessibilityLabel("快速切换服务器，当前 \(active.name)")
+                    }
+
                     Button(action: onOpenSettings) {
                         HStack(spacing: 8) {
-                            PikaIcon(PikaIcon.Name.settings, size: 15, color: .cc.foreground)
                             Text("系统设置")
                                 .ccText(font: .cc.baseBold, color: .cc.foreground)
                             Spacer(minLength: 0)
                         }
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 14)
                         .frame(height: 42)
                         .background(
                             RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card)
@@ -332,6 +367,26 @@ struct ConversationDrawer: View {
     private var normalListContent: some View {
         let pinned = store.pinnedConversations
         let regular = store.unpinnedConversations
+        let totalLocal = pinned.count + regular.count
+
+        // F-03: Always-visible unified local section header matching 服务器会话
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text("本地对话")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(Color.cc.foreground)
+            Text("\(totalLocal)")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Color.cc.mutedForeground)
+            Text("仅保存在本机")
+                .font(.system(size: 12))
+                .foregroundStyle(Color.cc.mutedForeground)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 6)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
+        .accessibilityIdentifier("drawer.section.local")
 
         if !pinned.isEmpty {
             sectionLabel("已置顶")
@@ -360,7 +415,8 @@ struct ConversationDrawer: View {
 
     @ViewBuilder
     private var searchResultsContent: some View {
-        if searchGroups.isEmpty {
+        let serverHits = store.serverSearchResults
+        if searchGroups.isEmpty && serverHits.isEmpty && !store.serverSearchLoading {
             VStack(spacing: 6) {
                 PikaIcon(PikaIcon.Name.search, size: 20, color: .cc.mutedForeground)
                 Text("没有找到与“\(trimmedQuery)”相关的对话")
@@ -372,24 +428,44 @@ struct ConversationDrawer: View {
             .padding(.vertical, 28)
             .accessibilityIdentifier("drawer.search.empty")
         } else {
-            ForEach(searchGroups) { group in
-                if searchGroups.count > 1 || group.backendID != store.activeBackendID {
-                    sectionLabel(group.backendName)
-                }
-                ForEach(group.hits) { hit in
-                    DrawerRow(conversation: hit.conversation,
-                              selected: group.backendID == store.activeBackendID && store.selectedID == hit.conversation.id,
-                              highlightQuery: trimmedQuery,
-                              snippet: hit.snippet,
-                              showArchivedBadge: hit.isArchived)
-                        .onTapGesture {
-                            if let onSelectSearchHit {
-                                onSelectSearchHit(hit)
-                            } else {
-                                store.openSearchHit(hit)
-                                onSelect(hit.conversation.id)
+            if !searchGroups.isEmpty {
+                sectionLabel("本地对话")
+                ForEach(searchGroups) { group in
+                    if searchGroups.count > 1 || group.backendID != store.activeBackendID {
+                        sectionLabel(group.backendName)
+                    }
+                    ForEach(group.hits) { hit in
+                        DrawerRow(conversation: hit.conversation,
+                                  selected: group.backendID == store.activeBackendID && store.selectedID == hit.conversation.id,
+                                  highlightQuery: trimmedQuery,
+                                  snippet: hit.snippet,
+                                  showArchivedBadge: hit.isArchived)
+                            .onTapGesture {
+                                if let onSelectSearchHit {
+                                    onSelectSearchHit(hit)
+                                } else {
+                                    store.openSearchHit(hit)
+                                    onSelect(hit.conversation.id)
+                                }
                             }
-                        }
+                    }
+                }
+            }
+            if store.supportsServerSessions && (store.serverSearchLoading || !serverHits.isEmpty) {
+                HStack(spacing: 6) {
+                    sectionLabel("服务器会话")
+                    if store.serverSearchLoading {
+                        ProgressView().controlSize(.mini)
+                    }
+                    Spacer(minLength: 0)
+                }
+                ForEach(serverHits) { session in
+                    let boundID = boundConversationID(for: session.id)
+                    ServerSessionRow(session: session,
+                                     bound: boundID != nil,
+                                     selected: boundID != nil && boundID == store.selectedID,
+                                     snippetOverride: session.matchSnippet)
+                        .onTapGesture { onOpenServer(session) }
                 }
             }
         }
@@ -502,11 +578,18 @@ struct ConversationDrawer: View {
     @ViewBuilder
     private var serverSection: some View {
         VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("服务器会话")
-                    .ccText(font: .cc.smBold, color: .cc.mutedForeground)
-                Text("与 Telegram / CLI 共用")
-                    .ccText(font: .cc.sm, color: .cc.mutedForeground.opacity(0.75))
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(Color.cc.foreground)
+                if !store.serverSessions.isEmpty {
+                    Text("\(store.serverSessions.count)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.cc.mutedForeground)
+                }
+                Text(store.isShowingOfflineServerCache ? "离线缓存" : "与 Telegram / CLI 共用")
+                    .font(.system(size: 12))
+                    .foregroundStyle(store.isShowingOfflineServerCache ? Theme.warning : Color.cc.mutedForeground)
                     .lineLimit(1)
                 Spacer(minLength: 0)
                 Button {
@@ -561,6 +644,17 @@ struct ConversationDrawer: View {
                                 Label("重命名", pika: PikaIcon.Name.edit)
                             }
                             Button {
+                                Task { await store.togglePinServerSession(sessionID: session.id) }
+                            } label: {
+                                Label(session.pinned == true ? "取消置顶" : "置顶",
+                                      systemImage: session.pinned == true ? "pin.slash" : "pin")
+                            }
+                            Button {
+                                Task { await store.toggleArchiveServerSession(sessionID: session.id, archived: true) }
+                            } label: {
+                                Label("归档", systemImage: "archivebox")
+                            }
+                            Button {
                                 onForkServer(session)
                             } label: {
                                 Label("创建分支", systemImage: "arrow.triangle.branch")
@@ -593,18 +687,31 @@ struct ServerSessionRow: View {
     let session: ServerSession
     let bound: Bool
     let selected: Bool
+    var snippetOverride: String? = nil
 
     var body: some View {
         HStack(spacing: 9) {
             PikaIcon(PikaIcon.Name.save, size: 15, color: bound ? .cc.primary : .cc.mutedForeground)
                 .frame(width: 16)
             VStack(alignment: .leading, spacing: 2) {
-                Text(session.displayTitle)
-                    .font(selected ? .cc.baseBold : .cc.base)
-                    .foregroundStyle(selected ? Color.cc.foreground : Color.cc.mutedForeground)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Text(subtitle)
+                HStack(spacing: 4) {
+                    if session.pinned == true {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Color.cc.primary)
+                    }
+                    Text(session.displayTitle)
+                        .font(selected ? .cc.baseBold : .cc.base)
+                        .foregroundStyle(selected ? Color.cc.foreground : Color.cc.mutedForeground)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if session.modelLocked == true {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(Color.cc.mutedForeground)
+                    }
+                }
+                Text(snippetOverride ?? subtitle)
                     .ccText(font: .cc.sm, color: .cc.mutedForeground.opacity(0.8))
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -737,6 +844,8 @@ struct DrawerRow: View {
 struct ConversationMenuCard: View {
     var isPinned: Bool = false
     var onTogglePin: (() -> Void)? = nil
+    var isMuted: Bool = false
+    var onToggleMute: (() -> Void)? = nil
     let onRename: () -> Void
     let onDelete: () -> Void
     let onArchive: () -> Void
@@ -748,6 +857,13 @@ struct ConversationMenuCard: View {
                       icon: isPinned ? "pin.slash" : "pin",
                       color: Color.cc.primary,
                       action: onTogglePin)
+                divider
+            }
+            if let onToggleMute {
+                sfRow(title: isMuted ? "取消静音" : "通知静音",
+                      icon: isMuted ? "bell" : "bell.slash",
+                      color: Color.cc.foreground,
+                      action: onToggleMute)
                 divider
             }
 

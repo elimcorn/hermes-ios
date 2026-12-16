@@ -117,6 +117,8 @@ struct ChatAttachment: Identifiable, Codable, Hashable {
     enum Kind: String, Codable {
         case image
         case file
+        case video
+        case audio
     }
 
     var id: String = UUID().uuidString
@@ -137,6 +139,21 @@ struct ChatAttachment: Identifiable, Codable, Hashable {
 enum AttachmentPrep {
     static let maxTextChars = 20_000
     static let maxBinaryReadBytes = 5 * 1024 * 1024
+    static let maxVideoBytes = 20 * 1024 * 1024
+    static let maxAudioBytes = 10 * 1024 * 1024
+
+    /// C-09: Validates size & constructs video (<=20MB) or audio (<=10MB) attachments.
+    static func classifyMedia(name: String, data: Data, kind: ChatAttachment.Kind) -> (attachment: ChatAttachment?, warning: String?) {
+        guard !data.isEmpty else {
+            return (nil, "「\(name)」是空文件，无法发送")
+        }
+        let limit = kind == .video ? maxVideoBytes : maxAudioBytes
+        let limitMB = limit / (1024 * 1024)
+        if data.count > limit {
+            return (nil, "「\(name)」超过 \(limitMB)MB 上限，已跳过")
+        }
+        return (ChatAttachment(name: name, kind: kind, data: data, textBody: nil), nil)
+    }
 
     static func utf8Prefix(_ text: String, limit: Int) -> String {
         var bytes = Array(text.utf8.prefix(max(0, limit)))
@@ -217,6 +234,8 @@ struct ChatMessage: Identifiable, Codable, Hashable {
     /// Model reasoning / chain-of-thought streamed via `reasoning.available`.
     /// Shown in a collapsible section; never replayed as history.
     var reasoning: String? = nil
+    /// C-02: Marked true when this user message was edited and resent.
+    var edited: Bool? = nil
 
     /// Non-optional view over `activity`.
     var steps: [TurnActivity] { activity ?? [] }
@@ -297,6 +316,11 @@ struct Conversation: Identifiable, Codable, Hashable {
     var messages: [ChatMessage] = []
     var promptTokens: Int = 0
     var completionTokens: Int = 0
+    /// F-02: Last server-reported cache token usage.
+    var cacheReadTokens: Int? = nil
+    var cacheWriteTokens: Int? = nil
+    /// C-05: Model ID locked on the server session (`POST /api/sessions/{id}/model`).
+    var lockedModelID: String? = nil
     /// Set once this conversation is bound to a server session (`/api/sessions`),
     /// so the same history is visible to Telegram, CLI and the desktop app.
     var serverSessionID: String? = nil
@@ -306,8 +330,11 @@ struct Conversation: Identifiable, Codable, Hashable {
     /// R-06: Pinned conversation flag and stable ordering (smaller = higher).
     var pinned: Bool? = nil
     var pinnedOrder: Int? = nil
+    /// C-13: Per-conversation notification mute flag.
+    var notificationsMuted: Bool? = nil
 
     var isPinned: Bool { pinned == true }
+    var isMuted: Bool { notificationsMuted == true }
     var usedTokens: Int { promptTokens + completionTokens }
 
     /// Two-character fallback used by older builds and accessibility labels.
@@ -354,6 +381,7 @@ enum AppAppearance: String, CaseIterable, Identifiable {
     case system
     case light
     case dark
+    case oledBlack
 
     var id: String { rawValue }
 
@@ -362,6 +390,44 @@ enum AppAppearance: String, CaseIterable, Identifiable {
         case .system: return "跟随系统"
         case .light: return "浅色"
         case .dark: return "深色"
+        case .oledBlack: return "纯黑"
+        }
+    }
+}
+
+/// C-15: User-selectable chat body & code font size scale.
+enum ChatFontScale: String, CaseIterable, Identifiable, Codable {
+    case small
+    case standard
+    case large
+    case extraLarge
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .small: return "小"
+        case .standard: return "标准"
+        case .large: return "大"
+        case .extraLarge: return "特大"
+        }
+    }
+
+    var bodySize: CGFloat {
+        switch self {
+        case .small: return 14.5
+        case .standard: return 16.0
+        case .large: return 18.0
+        case .extraLarge: return 20.0
+        }
+    }
+
+    var codeSize: CGFloat {
+        switch self {
+        case .small: return 12.5
+        case .standard: return 13.5
+        case .large: return 15.0
+        case .extraLarge: return 16.5
         }
     }
 }
@@ -598,12 +664,114 @@ enum ConversationExport {
         return sections.joined(separator: "\n\n")
     }
 
-    static func markdown(for conversation: Conversation) -> String {
+    static func markdown(for conversation: Conversation, includeImages: Bool = false) -> String {
         var blocks: [String] = ["# \(conversation.title)"]
         for message in conversation.messages {
-            blocks.append(markdown(for: message))
+            var block = markdown(for: message)
+            if includeImages {
+                let imageLines = message.attachments.compactMap { att -> String? in
+                    guard att.kind == .image else { return nil }
+                    if let data = att.data, !data.isEmpty {
+                        return "![\(att.name)](data:image/jpeg;base64,\(data.base64EncodedString()))"
+                    }
+                    if let remote = att.remoteURL, !remote.isEmpty {
+                        return "![\(att.name)](\(remote))"
+                    }
+                    return nil
+                }
+                if !imageLines.isEmpty {
+                    block += "\n\n" + imageLines.joined(separator: "\n")
+                }
+            }
+            blocks.append(block)
         }
         return blocks.joined(separator: "\n\n")
+    }
+
+    /// C-07: Exports the conversation as pretty-printed JSON.
+    static func json(for conversation: Conversation, includeImages: Bool = false) -> Data? {
+        struct ExportAttachment: Encodable {
+            let name: String
+            let kind: String
+            let remoteURL: String?
+            let base64: String?
+        }
+        struct ExportMessage: Encodable {
+            let id: String
+            let role: String
+            let text: String
+            let date: Date
+            let servedModel: String?
+            let edited: Bool?
+            let attachments: [ExportAttachment]
+        }
+        struct ExportPayload: Encodable {
+            let id: String
+            let title: String
+            let createdAt: Date
+            let updatedAt: Date
+            let serverSessionID: String?
+            let exportedAt: Date
+            let messages: [ExportMessage]
+        }
+        let messages = conversation.messages.map { msg in
+            ExportMessage(
+                id: msg.id,
+                role: msg.role.rawValue,
+                text: msg.text,
+                date: msg.date,
+                servedModel: msg.servedModel,
+                edited: msg.edited,
+                attachments: msg.attachments.map { att in
+                    ExportAttachment(
+                        name: att.name,
+                        kind: att.kind.rawValue,
+                        remoteURL: att.remoteURL,
+                        base64: includeImages && att.kind == .image ? att.data?.base64EncodedString() : nil
+                    )
+                }
+            )
+        }
+        let payload = ExportPayload(
+            id: conversation.id,
+            title: conversation.title,
+            createdAt: conversation.createdAt,
+            updatedAt: conversation.updatedAt,
+            serverSessionID: conversation.serverSessionID,
+            exportedAt: Date(),
+            messages: messages
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try? encoder.encode(payload)
+    }
+
+    /// C-07: Safe filename `标题-YYYYMMDD-HHmm.<ext>`.
+    static func filename(for conversation: Conversation, ext: String, date: Date = Date()) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmm"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        let stamp = formatter.string(from: date)
+        let invalid = CharacterSet(charactersIn: "/\\:*?\"<>|\n\r\t")
+        let cleanTitle = conversation.title
+            .components(separatedBy: invalid)
+            .joined(separator: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = cleanTitle.isEmpty ? "对话" : String(cleanTitle.prefix(32))
+        let cleanExt = ext.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return "\(prefix)-\(stamp).\(cleanExt)"
+    }
+
+    /// Writes exported data to a temporary file URL with the target filename for UIActivityViewController.
+    static func writeTempFile(data: Data, filename: String) -> URL? {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
+        do {
+            try data.write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
+        }
     }
 }
 

@@ -44,11 +44,20 @@ struct ChatView: View {
     /// C-08 (R-17): number of newest messages currently rendered when conversation exceeds 200 messages.
     @State private var visibleMessageCount = ChatPagination.pageSize
     @State private var showFilePicker = false
+    /// C-09: Camera, video, and audio pickers.
+    @State private var showCameraPicker = false
+    @State private var showVideoPicker = false
+    @State private var showAudioPicker = false
     @StateObject private var voice = VoiceInputController()
     /// True while the list should follow new content. Only the user changes it:
     /// a growing message must not be mistaken for "scrolled up".
     @State private var isNearBottom = true
     @State private var distanceBox = DistanceBox()
+    /// C-01: In-chat message search state.
+    @State private var showInChatSearch = false
+    @State private var inChatSearchQuery = ""
+    @State private var inChatMatchIndex = 0
+    @FocusState private var inChatSearchFocused: Bool
 
     private let bottomAnchor = "chat.bottom"
     private let typingAnchor = "chat.typing"
@@ -72,6 +81,30 @@ struct ChatView: View {
 
     private var attachmentsAllowed: Bool {
         conversation?.serverSessionID == nil || store.gatewayCapabilities.runsMultimodal
+    }
+
+    private var inChatMatches: [ChatMessage] {
+        let q = inChatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, let conversation else { return [] }
+        return conversation.messages.filter { $0.text.localizedCaseInsensitiveContains(q) }
+    }
+
+    private var currentInChatMatchID: String? {
+        let matches = inChatMatches
+        guard !matches.isEmpty else { return nil }
+        let idx = min(max(inChatMatchIndex, 0), matches.count - 1)
+        return matches[idx].id
+    }
+
+    private var filteredSlashTemplates: [PromptTemplate] {
+        let templates = store.sortedPromptTemplates
+        guard !templates.isEmpty else { return [] }
+        guard draft.hasPrefix("/") else { return [] }
+        let query = String(draft.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if query.isEmpty { return Array(templates.prefix(8)) }
+        return templates.filter {
+            $0.title.lowercased().contains(query) || $0.content.lowercased().contains(query)
+        }
     }
 
     /// Picker rows keep the user's order so the "顺延" priority stays visible.
@@ -137,6 +170,9 @@ struct ChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             topBar
+            if showInChatSearch {
+                inChatSearchBar
+            }
             Rectangle().fill(Theme.hairline).frame(height: 1)
             messageList
         }
@@ -150,6 +186,9 @@ struct ChatView: View {
             pending = []
             failedPhotoNames = []
             visibleMessageCount = ChatPagination.pageSize
+            showInChatSearch = false
+            inChatSearchQuery = ""
+            inChatMatchIndex = 0
             voice.stopPreservingDraft()
             SpeechSpeaker.shared.stop()
         }
@@ -186,6 +225,28 @@ struct ChatView: View {
                       allowedContentTypes: [.data, .text, .image],
                       allowsMultipleSelection: true) { result in
             loadFiles(result)
+        }
+        .fileImporter(isPresented: $showVideoPicker,
+                      allowedContentTypes: [.movie, .mpeg4Movie, .quickTimeMovie],
+                      allowsMultipleSelection: false) { result in
+            loadMediaFile(result, kind: .video)
+        }
+        .fileImporter(isPresented: $showAudioPicker,
+                      allowedContentTypes: [.audio, .mp3, .mpeg4Audio, .wav],
+                      allowsMultipleSelection: false) { result in
+            loadMediaFile(result, kind: .audio)
+        }
+        .fullScreenCover(isPresented: $showCameraPicker) {
+            CameraPickerView { image in
+                if let jpeg = image.jpegData(compressionQuality: 0.82) {
+                    if jpeg.count > AttachmentPrep.maxBinaryReadBytes {
+                        store.notice = "拍摄照片超过 5MB，请重试"
+                    } else {
+                        pending.append(ChatAttachment(name: "camera-\(Int(Date().timeIntervalSince1970)).jpg", kind: .image, data: jpeg))
+                    }
+                }
+            }
+            .ignoresSafeArea()
         }
         .onAppear {
             if let saved = store.draft(for: store.selectedID) {
@@ -291,13 +352,33 @@ struct ChatView: View {
         ZStack {
             VStack(spacing: 2) {
                 AvatarView(size: 32, isStreaming: isStreaming)
-                Text(conversation?.title ?? "新对话")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .truncationMode(.tail)
-                    .accessibilityIdentifier("chat.title")
+                HStack(spacing: 5) {
+                    Text(conversation?.title ?? "新对话")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .truncationMode(.tail)
+                        .accessibilityIdentifier("chat.title")
+                    if store.backends.count > 1, let active = store.activeBackend {
+                        Text(active.name)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Theme.tagColor(hex: active.tagColorHex)))
+                            .lineLimit(1)
+                    }
+                    if store.isShowingOfflineServerCache && conversation?.serverSessionID != nil {
+                        Text("离线缓存")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Theme.warning)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Theme.warning.opacity(0.16)))
+                            .lineLimit(1)
+                    }
+                }
                 Button {
                     presentContextBreakdownSheet()
                 } label: {
@@ -339,6 +420,28 @@ struct ChatView: View {
                 }
 
                 Spacer(minLength: 8)
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showInChatSearch.toggle()
+                        if !showInChatSearch {
+                            inChatSearchQuery = ""
+                            inChatMatchIndex = 0
+                            inChatSearchFocused = false
+                        } else {
+                            inChatSearchFocused = true
+                        }
+                    }
+                } label: {
+                    Image(systemName: showInChatSearch ? "xmark.circle.fill" : "magnifyingglass")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(showInChatSearch ? Theme.accent : Theme.textSecondary)
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("chat.search.toggle")
+                .accessibilityLabel(showInChatSearch ? "关闭会话内搜索" : "搜索本会话消息")
             }
         }
         .padding(.horizontal, 10)
@@ -347,6 +450,66 @@ struct ChatView: View {
             LinearGradient(colors: [Theme.barBG, Theme.barBG.opacity(0.96)],
                            startPoint: .top, endPoint: .bottom)
         )
+    }
+
+    // MARK: - C-01 In-Chat Search Bar
+
+    private var inChatSearchBar: some View {
+        let matches = inChatMatches
+        return HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.textSecondary)
+            TextField("搜索本会话消息…", text: $inChatSearchQuery)
+                .font(.system(size: 14))
+                .foregroundStyle(Theme.textPrimary)
+                .focused($inChatSearchFocused)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .accessibilityIdentifier("chat.search.input")
+                .onChange(of: inChatSearchQuery) { _, _ in
+                    inChatMatchIndex = max(0, inChatMatches.count - 1)
+                }
+            if !inChatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(matches.isEmpty ? "0 / 0" : "第 \(min(inChatMatchIndex + 1, matches.count)) / \(matches.count) 条")
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+                    .accessibilityIdentifier("chat.search.count")
+                Button {
+                    guard !matches.isEmpty else { return }
+                    inChatMatchIndex = (inChatMatchIndex - 1 + matches.count) % matches.count
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(matches.isEmpty)
+                .accessibilityLabel("上一条匹配")
+                .accessibilityIdentifier("chat.search.prev")
+
+                Button {
+                    guard !matches.isEmpty else { return }
+                    inChatMatchIndex = (inChatMatchIndex + 1) % matches.count
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(matches.isEmpty)
+                .accessibilityLabel("下一条匹配")
+                .accessibilityIdentifier("chat.search.next")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Color.cc.panel)
     }
 
     // MARK: - Messages
@@ -426,12 +589,38 @@ struct ChatView: View {
                                         ChunUIBridge.presentShareSheet(items: [formatted])
                                     },
                                     onExportConversation: {
-                                        let formatted = ConversationExport.markdown(for: conversation)
-                                        ChunUIBridge.presentShareSheet(items: [formatted])
+                                        let formatted = ConversationExport.markdown(for: conversation, includeImages: false)
+                                        let fname = ConversationExport.filename(for: conversation, ext: "md")
+                                        if let data = formatted.data(using: .utf8),
+                                           let fileURL = ConversationExport.writeTempFile(data: data, filename: fname) {
+                                            ChunUIBridge.presentShareSheet(items: [fileURL])
+                                        } else {
+                                            ChunUIBridge.presentShareSheet(items: [formatted])
+                                        }
                                     },
+                                    onExportJSON: {
+                                        let fname = ConversationExport.filename(for: conversation, ext: "json")
+                                        if let data = ConversationExport.json(for: conversation, includeImages: false),
+                                           let fileURL = ConversationExport.writeTempFile(data: data, filename: fname) {
+                                            ChunUIBridge.presentShareSheet(items: [fileURL])
+                                        } else {
+                                            store.notice = "导出 JSON 失败"
+                                        }
+                                    },
+                                    onDelete: {
+                                        store.deleteMessage(conversationID: conversation.id, messageID: message.id)
+                                    },
+                                    onFork: {
+                                        Task { await store.forkConversation(conversationID: conversation.id, upToMessageID: message.id) }
+                                    },
+                                    isFavorited: store.isFavorited(conversationID: conversation.id, messageID: message.id),
+                                    onToggleFavorite: {
+                                        store.toggleFavorite(conversationID: conversation.id, messageID: message.id)
+                                    },
+                                    fontScale: store.chatFontScale,
                                     baseURL: store.serverURL,
                                     authToken: store.activeAuthToken,
-                                    highlighted: store.highlightedMessageID == message.id
+                                    highlighted: store.highlightedMessageID == message.id || currentInChatMatchID == message.id
                                 )
                                 .id(message.id)
                             }
@@ -482,6 +671,21 @@ struct ChatView: View {
                     guard isNearBottom else { return }
                     withAnimation(.easeOut(duration: 0.15)) {
                         proxy.scrollTo(bottomAnchor, anchor: .bottom)
+                    }
+                }
+                .onChange(of: currentInChatMatchID) { _, targetID in
+                    guard let targetID, let conversation,
+                          let targetIdx = conversation.messages.firstIndex(where: { $0.id == targetID }) else { return }
+                    visibleMessageCount = ChatPagination.expandedVisibleCount(
+                        totalCount: conversation.messages.count,
+                        currentVisible: visibleMessageCount,
+                        targetIndex: targetIdx
+                    )
+                    isNearBottom = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            proxy.scrollTo(targetID, anchor: .center)
+                        }
                     }
                 }
                 .onChange(of: store.scrollToMessageNonce) { _, _ in
@@ -587,6 +791,57 @@ struct ChatView: View {
 
             if !pending.isEmpty || !failedPhotoNames.isEmpty { pendingStrip }
 
+            if !filteredSlashTemplates.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(filteredSlashTemplates) { tpl in
+                            Button {
+                                draft = tpl.content
+                                inputFocused = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "text.badge.star")
+                                        .font(.system(size: 11))
+                                    Text("/\(tpl.title)")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(Theme.accent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(Theme.accent.opacity(0.12)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 2)
+                }
+                .accessibilityIdentifier("chat.templates.slash")
+            } else if draft.isEmpty && !store.sortedPromptTemplates.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(store.sortedPromptTemplates.prefix(5)) { tpl in
+                            Button {
+                                draft = tpl.content
+                                inputFocused = true
+                            } label: {
+                                Text(tpl.title)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Capsule().fill(Color.cc.card))
+                                    .overlay(Capsule().stroke(Color.cc.border, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 2)
+                }
+                .accessibilityIdentifier("chat.templates.quick")
+            }
+
             if voice.isListening || voice.isFinalizing {
                 voiceStatusStrip
             }
@@ -612,7 +867,7 @@ struct ChatView: View {
             VStack(spacing: 6) {
                 TextField("给 Hermes 发消息…", text: $draft, axis: .vertical)
                     .accessibilityIdentifier("chat.input")
-                    .font(.system(size: 15.5))
+                    .font(.system(size: max(16, store.chatFontScale.bodySize)))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(2...6)
                     .focused($inputFocused)
@@ -635,32 +890,54 @@ struct ChatView: View {
                                 Label("照片", systemImage: "photo")
                             }
                             Button {
+                                if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                                    showCameraPicker = true
+                                } else {
+                                    store.notice = "当前设备不支持相机"
+                                }
+                            } label: {
+                                Label("拍照", systemImage: "camera")
+                            }
+                            Button {
+                                showVideoPicker = true
+                            } label: {
+                                Label("视频", systemImage: "video")
+                            }
+                            Button {
+                                showAudioPicker = true
+                            } label: {
+                                Label("音频", systemImage: "waveform")
+                            }
+                            Button {
                                 showFilePicker = true
                             } label: {
                                 Label("文件", systemImage: "folder")
                             }
                         } label: {
                             Image(systemName: "plus")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.system(size: 19, weight: .semibold))
                                 .foregroundStyle(Theme.textPrimary)
-                                .frame(width: 32, height: 32)
+                                .frame(width: 40, height: 40)
                                 .background(Circle().fill(Color.cc.card))
                                 .overlay(Circle().stroke(Color.cc.border, lineWidth: 1))
+                                .contentShape(Rectangle())
                         }
                         .accessibilityLabel("添加图片或文件")
                     } else {
+                        // F-04: Never grey out "+" in server sessions; render full normal style and explain on tap.
                         Button {
-                            store.notice = "服务器会话暂不支持图片或文件，只能发送文字"
+                            store.notice = "当前网关尚未开启服务器会话多模态附件（runs_multimodal），更新网关后即可发送图片与文件"
                         } label: {
                             Image(systemName: "plus")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(Theme.textSecondary.opacity(0.5))
-                                .frame(width: 32, height: 32)
-                                .background(Circle().fill(Color.cc.card.opacity(0.6)))
-                                .overlay(Circle().stroke(Color.cc.border.opacity(0.6), lineWidth: 1))
+                                .font(.system(size: 19, weight: .semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                                .frame(width: 40, height: 40)
+                                .background(Circle().fill(Color.cc.card))
+                                .overlay(Circle().stroke(Color.cc.border, lineWidth: 1))
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("当前服务器会话暂不支持附件")
+                        .accessibilityLabel("添加图片或文件")
                     }
 
                     Button {
@@ -672,24 +949,30 @@ struct ChatView: View {
                             showModelPicker.toggle()
                         }
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 5) {
                             Circle()
                                 .fill(Theme.accent)
-                                .frame(width: 5, height: 5)
+                                .frame(width: 6, height: 6)
                             Text(pillTitle)
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(Theme.textSecondary)
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(Theme.textPrimary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
+                            if conversation?.serverSessionID != nil && conversation?.lockedModelID != nil {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(Theme.accent)
+                            }
                             Image(systemName: showModelPicker ? "chevron.down" : "chevron.up")
-                                .font(.system(size: 8, weight: .bold))
+                                .font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(Theme.textSecondary)
                         }
-                        .padding(.horizontal, 9)
-                        .frame(height: 28)
-                        .frame(maxWidth: 132)
+                        .padding(.horizontal, 11)
+                        .frame(height: 36)
+                        .frame(maxWidth: 160)
                         .background(Capsule().fill(Color.cc.card))
                         .overlay(Capsule().stroke(Color.cc.border, lineWidth: 1))
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("model.pill")
@@ -701,10 +984,11 @@ struct ChatView: View {
                         Button {
                             inputFocused = false
                         } label: {
-                            PikaIcon(PikaIcon.Name.keyboardDown, size: 15, color: .cc.mutedForeground)
-                                .frame(width: 32, height: 32)
+                            PikaIcon(PikaIcon.Name.keyboardDown, size: 19, color: .cc.foreground)
+                                .frame(width: 40, height: 40)
                                 .background(Circle().fill(Color.cc.card))
                                 .overlay(Circle().stroke(Color.cc.border, lineWidth: 1))
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("收起键盘")
@@ -715,15 +999,16 @@ struct ChatView: View {
                         toggleVoiceInput()
                     } label: {
                         Image(systemName: voice.isListening ? "stop.circle.fill" : "mic.fill")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(voice.isListening ? .white : Theme.textSecondary)
-                            .frame(width: 32, height: 32)
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(voice.isListening ? .white : Theme.textPrimary)
+                            .frame(width: 40, height: 40)
                             .background(
                                 Circle().fill(voice.isListening ? Theme.danger : Color.cc.card)
                             )
                             .overlay(
                                 Circle().stroke(voice.isListening ? Color.clear : Color.cc.border, lineWidth: 1)
                             )
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(isStreaming || voice.isFinalizing)
@@ -733,12 +1018,13 @@ struct ChatView: View {
 
                     Button(action: sendOrStop) {
                         Image(systemName: isStreaming ? "stop.fill" : "arrow.up")
-                            .font(.system(size: 15, weight: .bold))
+                            .font(.system(size: 19, weight: .bold))
                             .foregroundStyle(.white)
-                            .frame(width: 34, height: 34)
+                            .frame(width: 40, height: 40)
                             .background(
                                 Circle().fill(canSend || isStreaming ? Theme.accent : Theme.accent.opacity(0.35))
                             )
+                            .contentShape(Rectangle())
                     }
                     .disabled((!canSend && !isStreaming) || voice.isFinalizing)
                     .accessibilityLabel(isStreaming ? "停止" : "发送")
@@ -853,7 +1139,7 @@ struct ChatView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(pending) { attachment in
-                    if attachment.kind == .image, let data = attachment.data, let uiImage = UIImage(data: data) {
+                    if attachment.kind == .image, let uiImage = UIImage(data: attachment.data) {
                         ZStack(alignment: .topTrailing) {
                             Image(uiImage: uiImage)
                                 .resizable()
@@ -1164,6 +1450,19 @@ struct ChatView: View {
         }
     }
 
+    private func loadMediaFile(_ result: Result<[URL], Error>, kind: ChatAttachment.Kind) {
+        guard case let .success(urls) = result, let url = urls.first else { return }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else {
+            store.notice = "无法读取所选媒体文件"
+            return
+        }
+        let res = AttachmentPrep.classifyMedia(name: url.lastPathComponent, data: data, kind: kind)
+        if let warning = res.warning { store.notice = warning }
+        if let att = res.attachment { pending.append(att) }
+    }
+
     private func loadFiles(_ result: Result<[URL], Error>) {
         guard case let .success(urls) = result else { return }
         Task { @MainActor in
@@ -1252,15 +1551,15 @@ enum ImagePrep {
 
     /// C-06: Validates that combined image attachments do not exceed 5 MB, naming oversized items.
     static func validateBatchSize(_ attachments: [ChatAttachment], maxTotalBytes: Int = maxBatchBytes) -> String? {
-        let images = attachments.filter { $0.kind == .image && $0.data != nil }
+        let images = attachments.filter { $0.kind == .image }
         guard !images.isEmpty else { return nil }
-        let total = images.reduce(0) { $0 + ($1.data?.count ?? 0) }
+        let total = images.reduce(0) { $0 + $1.data.count }
         guard total > maxTotalBytes else { return nil }
         let totalMB = String(format: "%.1f", Double(total) / 1_048_576.0)
         let largest = images
-            .sorted { ($0.data?.count ?? 0) > ($1.data?.count ?? 0) }
+            .sorted { $0.data.count > $1.data.count }
             .prefix(2)
-            .map { "\($0.name)（\(String(format: "%.1f", Double($0.data?.count ?? 0) / 1_048_576.0))MB）" }
+            .map { "\($0.name)（\(String(format: "%.1f", Double($0.data.count) / 1_048_576.0))MB）" }
             .joined(separator: "、")
         return "待发图片总大小 \(totalMB) MB 超过 5 MB 上限（较大：\(largest)），请移除部分图片后重试"
     }
@@ -1431,7 +1730,7 @@ private struct ContextBreakdownSheet: View {
                         }
                         ProgressView(value: min(1.0, info.usagePercent / 100.0))
                             .tint(info.usagePercent > 80 ? Color.cc.warning : Color.cc.primary)
-                        Text("窗口上限：\(ContextLimits.grouped(info.limit)) tokens（\(ContextLimits.kValue(info.limit))）")
+                        Text("窗口上限：\(ContextLimits.abbreviated(info.limit))")
                             .ccText(font: .cc.sm, color: .cc.mutedForeground)
                     }
                     .padding(14)
@@ -1442,8 +1741,12 @@ private struct ContextBreakdownSheet: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("最近一轮服务端实际用量")
                                 .ccText(font: .cc.smBold, color: .cc.mutedForeground)
-                            breakdownRow("输入（Prompt）", tokens: info.actualPromptTokens)
-                            breakdownRow("输出（Completion）", tokens: info.actualCompletionTokens)
+                            breakdownRow("输入", tokens: info.actualPromptTokens)
+                            breakdownRow("输出", tokens: info.actualCompletionTokens)
+                            breakdownTextRow("缓存命中", value: info.cacheHitText)
+                            if info.actualCacheWriteTokens > 0 {
+                                breakdownRow("缓存写入", tokens: info.actualCacheWriteTokens)
+                            }
                             Rectangle().fill(Color.cc.border).frame(height: 0.5)
                             breakdownRow("合计", tokens: info.actualTotal, bold: true)
                         }
@@ -1486,11 +1789,15 @@ private struct ContextBreakdownSheet: View {
     }
 
     private func breakdownRow(_ label: String, tokens: Int, bold: Bool = false) -> some View {
+        breakdownTextRow(label, value: ContextLimits.abbreviated(tokens), bold: bold)
+    }
+
+    private func breakdownTextRow(_ label: String, value: String, bold: Bool = false) -> some View {
         HStack {
             Text(label)
                 .ccText(font: bold ? .cc.smBold : .cc.sm, color: .cc.foreground)
             Spacer()
-            Text("\(ContextLimits.grouped(tokens))")
+            Text(value)
                 .ccText(font: bold ? .cc.smBold : .cc.sm, color: bold ? .cc.foreground : .cc.mutedForeground)
         }
     }

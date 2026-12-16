@@ -29,6 +29,12 @@ struct MessageBubble: View {
     var onEdit: (() -> Void)? = nil
     var onShareMessage: (() -> Void)? = nil
     var onExportConversation: (() -> Void)? = nil
+    var onExportJSON: (() -> Void)? = nil
+    var onDelete: (() -> Void)? = nil
+    var onFork: (() -> Void)? = nil
+    var isFavorited: Bool = false
+    var onToggleFavorite: (() -> Void)? = nil
+    var fontScale: ChatFontScale = .standard
     var baseURL: String = ""
     var authToken: String? = nil
     var highlighted: Bool = false
@@ -70,7 +76,7 @@ struct MessageBubble: View {
                 if !message.steersList.isEmpty { steersBlock }
 
                 if !effectiveText.isEmpty {
-                    MarkdownMessageView(text: effectiveText, isStreaming: isStreaming, baseURL: baseURL, authToken: authToken)
+                    MarkdownMessageView(text: effectiveText, isStreaming: isStreaming, baseURL: baseURL, authToken: authToken, fontScale: fontScale)
                         .foregroundStyle(Theme.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
@@ -119,6 +125,15 @@ struct MessageBubble: View {
                     } label: {
                         Label("复制全文", systemImage: "doc.on.doc")
                     }
+                    let plain = SpeechSpeaker.plainTextForSpeech(effectiveText)
+                    if !plain.isEmpty && plain != effectiveText {
+                        Button {
+                            UIPasteboard.general.string = plain
+                            onCopy?()
+                        } label: {
+                            Label("复制纯文本", systemImage: "text.alignleft")
+                        }
+                    }
                 }
                 if !MarkdownBlocks.code(in: effectiveText).isEmpty {
                     Button("复制代码") { UIPasteboard.general.string = MarkdownBlocks.code(in: effectiveText) }
@@ -150,9 +165,29 @@ struct MessageBubble: View {
                         Label("分享此消息", systemImage: "square.and.arrow.up")
                     }
                 }
+                if let onToggleFavorite {
+                    Button(action: onToggleFavorite) {
+                        Label(isFavorited ? "取消收藏" : "收藏", systemImage: isFavorited ? "star.slash" : "star")
+                    }
+                }
+                if !isStreaming, let onFork {
+                    Button(action: onFork) {
+                        Label("从此处分叉", systemImage: "arrow.triangle.branch")
+                    }
+                }
                 if let onExportConversation {
                     Button(action: onExportConversation) {
                         Label("导出对话 (Markdown)", systemImage: "doc.text")
+                    }
+                }
+                if let onExportJSON {
+                    Button(action: onExportJSON) {
+                        Label("导出对话 (JSON)", systemImage: "curlybraces")
+                    }
+                }
+                if !isStreaming, let onDelete {
+                    Button(role: .destructive, action: onDelete) {
+                        Label("删除此消息", systemImage: "trash")
                     }
                 }
             }
@@ -697,6 +732,16 @@ struct MessageBubble: View {
     private var metadataRow: some View {
         HStack(spacing: 4) {
             Spacer(minLength: 0)
+            if message.edited == true {
+                Text("已编辑")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            if isFavorited {
+                Image(systemName: "star.fill")
+                    .font(.system(size: 9))
+                    .foregroundStyle(Theme.warning)
+            }
             if let served = message.servedModel,
                ModelDisplay.pretty(served) != selectedDisplayName {
                 Text("实际 \(ModelDisplay.pretty(served))")
@@ -774,8 +819,15 @@ struct MessageBubble: View {
                     imageFallbackChip(attachment.name)
                 }
             } else {
-                HStack(spacing: 7) {
-                    Image(systemName: "doc.fill")
+                let iconName: String = {
+                    switch attachment.kind {
+                    case .video: return "video.fill"
+                    case .audio: return "waveform"
+                    default: return "doc.fill"
+                    }
+                }()
+                let chip = HStack(spacing: 7) {
+                    Image(systemName: iconName)
                         .font(.system(size: 13))
                         .foregroundStyle(Theme.accent)
                     Text(attachment.name)
@@ -793,6 +845,11 @@ struct MessageBubble: View {
                             .foregroundStyle(Theme.warning)
                     }
                     Spacer(minLength: 0)
+                    if attachment.data != nil {
+                        Image(systemName: "eye")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 7)
@@ -800,6 +857,25 @@ struct MessageBubble: View {
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .fill(Theme.stroke.opacity(0.06))
                 )
+
+                if let rawData = attachment.data {
+                    Button {
+                        let safeName = attachment.name.replacingOccurrences(of: "/", with: "_")
+                        let url = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("ql-\(attachment.id)-\(safeName)")
+                        if (try? rawData.write(to: url, options: .atomic)) != nil {
+                            AppHelper.shared.presentSheet(.sheet) {
+                                QuickLookPreviewView(url: url)
+                            }
+                        }
+                    } label: {
+                        chip
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("预览附件 \(attachment.name)")
+                } else {
+                    chip
+                }
             }
         }
     }

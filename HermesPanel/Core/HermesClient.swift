@@ -12,7 +12,6 @@ enum HermesError: LocalizedError {
     case badURL
     case server(status: Int, message: String)
     case transport(String)
-    case decode(String)
 
     var errorDescription: String? {
         switch self {
@@ -22,8 +21,6 @@ enum HermesError: LocalizedError {
             let detail = message.isEmpty ? "请求失败" : message
             return "服务器返回 \(status)：\(detail)"
         case let .transport(message):
-            return message
-        case let .decode(message):
             return message
         }
     }
@@ -631,8 +628,13 @@ final class HermesClient {
         return "/api/sessions/\(escaped)"
     }
 
-    func listServerSessions(base: String, token: String, limit: Int = 40, offset: Int = 0) async throws -> ServerSessionsPage {
-        guard let url = Self.endpointURL(base: base, path: "/api/sessions?limit=\(limit)&offset=\(offset)") else {
+    func listServerSessions(base: String, token: String, limit: Int = 40, offset: Int = 0, query: String? = nil) async throws -> ServerSessionsPage {
+        var path = "/api/sessions?limit=\(limit)&offset=\(offset)"
+        if let q = query?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
+            let escaped = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q
+            path += "&q=\(escaped)"
+        }
+        guard let url = Self.endpointURL(base: base, path: path) else {
             throw HermesError.badURL
         }
         let data = try await sessionSend(request(url: url, token: token))
@@ -652,26 +654,42 @@ final class HermesClient {
         var session: ServerSession
     }
 
-    func forkServerSession(base: String, token: String, sessionID: String) async throws -> ServerSession {
+    func forkServerSession(base: String, token: String, sessionID: String, messageIndex: Int? = nil) async throws -> ServerSession {
         guard let url = Self.endpointURL(base: base, path: Self.sessionPath(sessionID) + "/fork") else {
             throw HermesError.badURL
         }
-        let body = try JSONSerialization.data(withJSONObject: [String: Any]())
+        var payload: [String: Any] = [:]
+        if let messageIndex { payload["message_index"] = messageIndex }
+        let body = try JSONSerialization.data(withJSONObject: payload)
         let data = try await sessionSend(request(url: url, token: token, method: "POST", body: body))
         return try decode(SessionEnvelope.self, from: data).session
     }
 
     func updateServerSession(base: String, token: String, sessionID: String,
-                             title: String? = nil, archived: Bool? = nil) async throws -> ServerSession {
+                             title: String? = nil, archived: Bool? = nil, pinned: Bool? = nil) async throws -> ServerSession {
         guard let url = Self.endpointURL(base: base, path: Self.sessionPath(sessionID)) else {
             throw HermesError.badURL
         }
         var payload: [String: Any] = [:]
         if let title { payload["title"] = title }
         if let archived { payload["archived"] = archived }
+        if let pinned { payload["pinned"] = pinned }
         let body = try JSONSerialization.data(withJSONObject: payload)
         let data = try await sessionSend(request(url: url, token: token, method: "PATCH", body: body))
         return try decode(SessionEnvelope.self, from: data).session
+    }
+
+    /// C-05: Locks a server session to a specific model (`POST /api/sessions/{id}/model`).
+    func lockServerSessionModel(base: String, token: String, sessionID: String,
+                                model: String, provider: String? = nil) async throws -> ServerSession? {
+        guard let url = Self.endpointURL(base: base, path: Self.sessionPath(sessionID) + "/model") else {
+            throw HermesError.badURL
+        }
+        var payload: [String: Any] = ["model": model]
+        if let provider, !provider.isEmpty { payload["provider"] = provider }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let data = try await sessionSend(request(url: url, token: token, method: "POST", body: body))
+        return try? decode(SessionEnvelope.self, from: data).session
     }
 
     func deleteServerSession(base: String, token: String, sessionID: String) async throws {

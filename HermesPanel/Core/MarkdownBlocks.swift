@@ -257,7 +257,10 @@ enum MarkdownBlocks {
         if supportedAudioExts.contains(ext) {
             return .audio(source: .url(raw), title: label)
         }
-        if supportedImageExts.contains(ext) && lower.hasPrefix("/v1/media/") {
+        if supportedImageExts.contains(ext) && (lower.hasPrefix("/v1/media/") || lower.contains("/v1/media/")) {
+            return .image(source: .url(raw), alt: label)
+        }
+        if ext.isEmpty && (lower.hasPrefix("/v1/media/") || lower.contains("/v1/media/")) {
             return .image(source: .url(raw), alt: label)
         }
         return nil

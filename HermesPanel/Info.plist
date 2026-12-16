@@ -33,6 +33,23 @@
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>拍摄照片发送给 Hermes。</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>com.example.hermespanel</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>hermespanel</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>选择图片发送给 Hermes。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>

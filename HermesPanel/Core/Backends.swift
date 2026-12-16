@@ -11,6 +11,12 @@ struct Backend: Codable, Identifiable, Equatable {
     var defaultModelID: String? = nil
     /// R-09: optional capability flag overrides exported/imported with server config.
     var capabilityOverrides: [String: Bool]? = nil
+    /// C-14: optional server tag color hex (e.g. "#2C8BE8").
+    var tagColorHex: String? = nil
+
+    static let tagColorPalette: [String] = [
+        "#2C8BE8", "#22C55E", "#F59E0B", "#EF4444", "#A855F7", "#EC4899"
+    ]
 }
 
 /// The list of gateways and which one is active. The list lives next to the state

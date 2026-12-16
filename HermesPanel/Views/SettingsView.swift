@@ -20,6 +20,10 @@ struct SettingsView: View {
     // R-10 Notifications
     @AppStorage(LocalNotifications.enabledKey) private var notificationsEnabled = true
     @AppStorage(LocalNotifications.jobFailureKey) private var jobFailureNotifications = true
+    @AppStorage(LocalNotifications.jobCompletionKey) private var jobCompletionNotifications = false
+    @AppStorage(LocalNotifications.showPreviewKey) private var notificationShowPreview = true
+    @AppStorage(LiveActivityManager.enabledKey) private var liveActivityEnabled = false
+    @AppStorage(AppGroupStore.hideWidgetPreviewsKey) private var hideWidgetPreviews = false
     @AppStorage(LocalNotifications.quietEnabledKey) private var quietEnabled = false
     @AppStorage(LocalNotifications.quietStartKey) private var quietStart = "23:00"
     @AppStorage(LocalNotifications.quietEndKey) private var quietEnd = "08:00"
@@ -42,6 +46,9 @@ struct SettingsView: View {
         case storage
         case notifications
         case diagnostics
+        case usageStats
+        case favorites
+        case promptTemplates
     }
 
     var body: some View {
@@ -86,6 +93,15 @@ struct SettingsView: View {
                 notificationsSubpage
             case .diagnostics:
                 diagnosticsSubpage
+            case .usageStats:
+                UsageStatsView(onBack: { route = .root })
+                    .environmentObject(store)
+            case .favorites:
+                FavoritesView(onBack: { route = .root })
+                    .environmentObject(store)
+            case .promptTemplates:
+                PromptTemplatesView(onBack: { route = .root })
+                    .environmentObject(store)
             }
         }
         .fileImporter(isPresented: $showBackupPicker, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
@@ -179,7 +195,8 @@ struct SettingsView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .ccText(font: .cc.baseBold, color: destructive ? .cc.destructive : .cc.foreground)
+                    .font(.body)
+                    .foregroundStyle(destructive ? Color.cc.destructive : Color.cc.foreground)
                     .lineLimit(1)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
@@ -248,6 +265,17 @@ struct SettingsView: View {
                             items: AppAppearance.allCases.map { ($0, $0.title) }
                         )
                         .accessibilityIdentifier("settings.appearance")
+
+                        SectionTitle("聊天字号")
+                            .padding(.top, 4)
+                        CCSegmentedControl(
+                            selection: Binding(
+                                get: { store.chatFontScale },
+                                set: { store.setChatFontScale($0) }
+                            ),
+                            items: ChatFontScale.allCases.map { ($0, $0.title) }
+                        )
+                        .accessibilityIdentifier("settings.fontScale")
                     }
 
                     if appLock.canUseAppLock {
@@ -259,7 +287,8 @@ struct SettingsView: View {
                                     .frame(width: 24, height: 24)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("应用锁")
-                                        .ccText(font: .cc.baseBold, color: .cc.foreground)
+                                        .font(.body)
+                                        .foregroundStyle(Color.cc.foreground)
                                     Text("切回前台时使用 \(appLock.biometricLabel) 验证")
                                         .ccText(font: .cc.sm, color: .cc.mutedForeground)
                                 }
@@ -332,12 +361,38 @@ struct SettingsView: View {
                         settingsRow(
                             "对话设置",
                             systemImage: "bubble.left.and.bubble.right",
-                            value: "保留 \(store.imageTurnBudget) 轮图片",
-                            divider: false
+                            value: "保留 \(store.imageTurnBudget) 轮图片"
                         ) {
                             route = .conversation
                         }
                         .accessibilityIdentifier("settings.conversation")
+
+                        settingsRow(
+                            "提示词模板",
+                            systemImage: "text.badge.star",
+                            value: "\(store.promptTemplates.count)"
+                        ) {
+                            route = .promptTemplates
+                        }
+                        .accessibilityIdentifier("settings.promptTemplates")
+
+                        settingsRow(
+                            "收藏消息",
+                            systemImage: "star",
+                            value: "\(store.favorites.count)"
+                        ) {
+                            route = .favorites
+                        }
+                        .accessibilityIdentifier("settings.favorites")
+
+                        settingsRow(
+                            "用量统计",
+                            systemImage: "chart.bar",
+                            divider: false
+                        ) {
+                            route = .usageStats
+                        }
+                        .accessibilityIdentifier("settings.usageStats")
                     }
 
                     // 4. 功能（智能体 / MCP / 记忆按 capabilities 门控显示）
@@ -550,6 +605,87 @@ struct SettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     notificationsSection
+
+                    CCFormSection("高级通知与实时活动") {
+                        VStack(spacing: 0) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("通知显示回复摘要")
+                                        .font(.body)
+                                        .foregroundStyle(Color.cc.foreground)
+                                    Text("关闭后仅提示“有一条新回复”，隐藏正文前 80 字")
+                                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                                }
+                                Spacer(minLength: 8)
+                                Toggle("", isOn: $notificationShowPreview)
+                                    .labelsHidden()
+                                    .tint(Color.cc.primary)
+                                    .accessibilityValue(notificationShowPreview ? "已开启" : "已关闭")
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+
+                            Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
+
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("定时任务完成通知")
+                                        .font(.body)
+                                        .foregroundStyle(Color.cc.foreground)
+                                    Text("定时任务成功完成时也发送本地通知")
+                                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                                }
+                                Spacer(minLength: 8)
+                                Toggle("", isOn: $jobCompletionNotifications)
+                                    .labelsHidden()
+                                    .tint(Color.cc.primary)
+                                    .accessibilityValue(jobCompletionNotifications ? "已开启" : "已关闭")
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+
+                            Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
+
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("后台运行灵动岛 / 实时活动")
+                                        .font(.body)
+                                        .foregroundStyle(Color.cc.foreground)
+                                    Text("切后台时在锁屏与灵动岛显示生成进度（默认关闭）")
+                                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                                }
+                                Spacer(minLength: 8)
+                                Toggle("", isOn: $liveActivityEnabled)
+                                    .labelsHidden()
+                                    .tint(Color.cc.primary)
+                                    .accessibilityValue(liveActivityEnabled ? "已开启" : "已关闭")
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+
+                            Rectangle().fill(Color.cc.border).frame(height: 0.5).padding(.leading, 16)
+
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("桌面小组件隐藏正文预览")
+                                        .font(.body)
+                                        .foregroundStyle(Color.cc.foreground)
+                                    Text("仅显示对话标题，不展示最近消息内容")
+                                        .ccText(font: .cc.sm, color: .cc.mutedForeground)
+                                }
+                                Spacer(minLength: 8)
+                                Toggle("", isOn: $hideWidgetPreviews)
+                                    .labelsHidden()
+                                    .tint(Color.cc.primary)
+                                    .onChange(of: hideWidgetPreviews) { _, _ in
+                                        store.syncWidgetSnapshot()
+                                    }
+                                    .accessibilityValue(hideWidgetPreviews ? "已开启" : "已关闭")
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                        }
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 16)

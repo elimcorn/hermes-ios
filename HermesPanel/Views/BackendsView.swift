@@ -172,6 +172,11 @@ struct BackendsView: View {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
+                            if let tagColor = Theme.tagColor(hex: backend.tagColorHex) {
+                                Circle()
+                                    .fill(tagColor)
+                                    .frame(width: 8, height: 8)
+                            }
                             Text(backend.name.isEmpty ? "未命名服务器" : backend.name)
                                 .ccText(font: .cc.baseBold, color: .cc.foreground)
                                 .lineLimit(1)
@@ -345,6 +350,7 @@ struct EditBackendView: View {
     @State private var address: String
     @State private var token = ""
     @State private var selectedDefaultModelID: String
+    @State private var selectedTagColorHex: String?
     @State private var error: String?
     @State private var busy = false
 
@@ -353,6 +359,7 @@ struct EditBackendView: View {
         let address: String
         let token: String
         let defaultModelID: String
+        let tagColorHex: String?
     }
 
     private let baseline: Draft
@@ -363,11 +370,12 @@ struct EditBackendView: View {
         _name = State(initialValue: backend.name)
         _address = State(initialValue: backend.url)
         _selectedDefaultModelID = State(initialValue: defModel)
-        self.baseline = Draft(name: backend.name, address: backend.url, token: "", defaultModelID: defModel)
+        _selectedTagColorHex = State(initialValue: backend.tagColorHex)
+        self.baseline = Draft(name: backend.name, address: backend.url, token: "", defaultModelID: defModel, tagColorHex: backend.tagColorHex)
     }
 
     private var currentDraft: Draft {
-        Draft(name: name, address: address, token: token, defaultModelID: selectedDefaultModelID)
+        Draft(name: name, address: address, token: token, defaultModelID: selectedDefaultModelID, tagColorHex: selectedTagColorHex)
     }
 
     var body: some View {
@@ -402,6 +410,43 @@ struct EditBackendView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.cc.card))
                             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.cc.border, lineWidth: 1))
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("标签颜色（多服务器区分）")
+                            .ccText(font: .cc.smBold, color: .cc.mutedForeground)
+                        HStack(spacing: 10) {
+                            Button {
+                                selectedTagColorHex = nil
+                            } label: {
+                                Text("无")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(selectedTagColorHex == nil ? Color.cc.primaryForeground : Color.cc.mutedForeground)
+                                    .frame(width: 28, height: 28)
+                                    .background(Circle().fill(selectedTagColorHex == nil ? Color.cc.primary : Color.cc.card))
+                                    .overlay(Circle().stroke(Color.cc.border, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+
+                            ForEach(Backend.tagColorPalette, id: \.self) { hex in
+                                let swatch = Theme.tagColor(hex: hex) ?? Color.cc.primary
+                                let isSelected = selectedTagColorHex == hex
+                                Button {
+                                    selectedTagColorHex = hex
+                                } label: {
+                                    Circle()
+                                        .fill(swatch)
+                                        .frame(width: 28, height: 28)
+                                        .overlay(
+                                            Circle()
+                                                .stroke(Color.cc.foreground, lineWidth: isSelected ? 2.5 : 0)
+                                                .padding(-2)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("标签色 \(hex)")
+                            }
                         }
                     }
 
@@ -449,6 +494,7 @@ struct EditBackendView: View {
             return false
         }
         store.setBackendDefaultModel(selectedDefaultModelID.isEmpty ? nil : selectedDefaultModelID, for: backend.id)
+        store.setBackendTagColor(backendID: backend.id, hex: selectedTagColorHex)
         token = ""
         return true
     }
